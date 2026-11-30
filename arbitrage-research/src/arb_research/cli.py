@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from decimal import Decimal
 from pathlib import Path
 
@@ -10,8 +11,13 @@ from .strategy import LastWindowThresholdConfig, LastWindowThresholdStrategy
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "research":
+        from .research.cli import main as research_main
+        return research_main(argv[1:])
     parser = argparse.ArgumentParser(prog="arb-research")
     subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("research", help="Register, run, compare and revalidate research experiments.")
 
     backtest = subparsers.add_parser("backtest", help="Run a prediction-market backtest.")
     backtest.add_argument("--events", required=True, type=Path, help="Standard MarketEvent NDJSON file.")

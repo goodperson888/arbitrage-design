@@ -11,6 +11,9 @@ import sqlite3
 
 import analyze_martingale_candidates as base
 
+# Shared kernels; this script retains its original command and report paths.
+from arb_research.features.distance import distance_time_score
+
 OUT = base.ROOT / 'outputs/research_tests/t070_supertrend_direction_20261120'
 VERSION = 'supertrend-v1-closed-minute-exact-binance-open'
 CONFIGS = {'primary': (14, 3.), 'n10': (10, 3.), 'k2': (14, 2.)}
@@ -81,13 +84,6 @@ def build_indicators(bars):
                'supertrends': {name: rows[i] for name, rows in variants.items()}}
               for i, at in enumerate(times)]
     return times, values
-
-
-def distance_time_score(spot, anchor, atr, remaining, side):
-    if spot <= 0 or anchor <= 0 or atr is None or atr <= 0 or remaining <= 0:
-        return None
-    sign = 1 if side == 'UP' else -1
-    return sign * (spot - anchor) / (atr * math.sqrt(remaining / 60))
 
 
 def make_signal_callback(opens):

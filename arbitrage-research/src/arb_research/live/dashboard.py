@@ -108,7 +108,7 @@ class DashboardServer:
                     self._send(json.dumps(payload, ensure_ascii=False).encode(), "application/json")
                     return
                 name = "index.html" if self.path in {"/", "/index.html"} else self.path.lstrip("/")
-                if name not in {"index.html", "monitor.css", "monitor.js", "candidates.js"}:
+                if name not in {"index.html", "monitor.css", "monitor.js", "candidates.js", "inventory.js"}:
                     self.send_error(404)
                     return
                 path = STATIC_DIR / name

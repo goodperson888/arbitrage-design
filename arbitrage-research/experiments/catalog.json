@@ -1,0 +1,1696 @@
+{
+  "schema_version": 1,
+  "source": "docs/研究测试总索引.md",
+  "experiments": [
+    {
+      "id": "T001",
+      "title": "历史价格区间与最后窗口",
+      "scope": "0.70–0.88、多个剩余秒数、UP/DOWN、手续费",
+      "dataset": "拉取的官方历史成交与结算，包含351市场主样本",
+      "status": "已完成",
+      "reports": [
+        {
+          "title": "历史回测统计汇总",
+          "path": "docs/历史回测统计汇总_中文版.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T002",
+      "title": "当日实时数据与历史策略对照",
+      "scope": "把实时采集样本按既有80–85等策略重新计算",
+      "dataset": "实时盘口/成交，不与历史分钟数据混写",
+      "status": "已完成",
+      "reports": [
+        {
+          "title": "今日实时数据与历史策略对照",
+          "path": "outputs/今日实时数据与历史策略对照_20260822.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T003",
+      "title": "实时增量策略矩阵",
+      "scope": "方向、价格、秒数、10份VWAP、quote/buy_trade触发",
+      "dataset": "增量SQLite，当前持续更新",
+      "status": "持续更新",
+      "reports": [
+        {
+          "title": "实时策略增量验证",
+          "path": "outputs/live_incremental_strategy_validation/实时策略增量验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T004",
+      "title": "入场条件组合",
+      "scope": "45–60/5–60秒、0.70–0.90区间、三市场同向、盘口稳定",
+      "dataset": "实时逐盘口和跨市场快照",
+      "status": "已完成首版",
+      "reports": [
+        {
+          "title": "入场条件回测",
+          "path": "outputs/cross_market_validation/入场条件回测_20260822.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T005",
+      "title": "Binance Spot/Futures领先过滤",
+      "scope": "1秒/3秒收益方向、0.25bps及宽松阈值、80–85可成交入场",
+      "dataset": "实时盘口与跨市场快照",
+      "status": "样本积累中",
+      "reports": [
+        {
+          "title": "Spot/Futures领先过滤回测",
+          "path": "outputs/cross_market_validation/Spot_Futures领先过滤回测_20260822.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T006",
+      "title": "外部价格领先/滞后",
+      "scope": "Spot、Futures、Hyperliquid、RTDS、Chainlink未来1/2/3/5秒",
+      "dataset": "精简100ms事件与Polymarket逐秒盘口",
+      "status": "已完成首版",
+      "reports": [
+        {
+          "title": "领先性初测",
+          "path": "outputs/cross_market_validation/领先性初测_5到60秒_20260822.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T007",
+      "title": "Gate与Polymarket入场/输赢差异",
+      "scope": "同市场+同方向逐笔对齐，区分1份卖一与10份VWAP",
+      "dataset": "两边同步实时纸上记录",
+      "status": "持续更新",
+      "reports": [
+        {
+          "title": "Gate与Polymarket对照分析",
+          "path": "outputs/cross_market_validation/Gate与Polymarket对照分析_20260822.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T008",
+      "title": "历史跨市场预测关系",
+      "scope": "Binance/Hyperliquid/Deribit历史价格与官方结算",
+      "dataset": "可回填历史源，精度低于实时",
+      "status": "已完成首版",
+      "reports": [
+        {
+          "title": "历史跨市场预测关系",
+          "path": "outputs/cross_market_validation/历史跨市场预测关系验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T009",
+      "title": "实时跨市场预测关系",
+      "scope": "固定剩余240/180/120/100/90/60/30秒冻结特征",
+      "dataset": "实时前瞻采集与官方结算",
+      "status": "持续更新",
+      "reports": [
+        {
+          "title": "实时跨市场预测验证",
+          "path": "outputs/cross_market_validation/realtime/实时跨市场预测验证报告.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T010",
+      "title": "纸上成交与跨市场指标交叉",
+      "scope": "每笔成交只匹配入场前最后快照，最大年龄3秒",
+      "dataset": "已结算纸上成交",
+      "status": "持续更新",
+      "reports": [
+        {
+          "title": "纸上交易与跨市场指标交叉验证",
+          "path": "outputs/cross_market_validation/paper/纸上交易与跨市场指标交叉验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T011",
+      "title": "中途区间买入与盘前卖出",
+      "scope": "180–30秒、0.55–0.85、10份、止盈止损及剩余5秒退出",
+      "dataset": "378个已结算实时盘口市场",
+      "status": "已完成首版",
+      "reports": [
+        {
+          "title": "中途区间入场与盘前退出回测",
+          "path": "outputs/research_tests/中途区间入场与盘前退出回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T012",
+      "title": "时段、平稳度与失败样本差异",
+      "scope": "实际VWAP 0.80–0.85、90–30秒、小时/15秒波动/5秒动量/MFE/MAE",
+      "dataset": "137笔标准化实时成交",
+      "status": "已完成首版（持续增量）",
+      "reports": [
+        {
+          "title": "时段平稳度与失败样本差异",
+          "path": "outputs/research_tests/时段平稳度与失败样本差异.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T013",
+      "title": "失败原因过滤回测",
+      "scope": "入场前5秒逆向回落、同方向动量、剩余45–60秒",
+      "dataset": "基于T012的137笔可分析成交",
+      "status": "探索性首版，待新增数据验证",
+      "reports": [
+        {
+          "title": "失败原因过滤回测",
+          "path": "outputs/research_tests/失败原因过滤回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T014",
+      "title": "失败过滤扩展到10–90秒",
+      "scope": "实际VWAP 0.80–0.85、主动成交≥10份、剩余10–90秒、入场前动量",
+      "dataset": "144笔可分析成交",
+      "status": "探索性首版，待样本外验证",
+      "reports": [
+        {
+          "title": "失败原因过滤回测（10–90秒）",
+          "path": "outputs/research_tests/失败原因过滤回测_10_90.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T015",
+      "title": "最坏成交价上限0.90",
+      "scope": "其它条件保持90–30秒和VWAP 0.80–0.85，只放宽最坏成交价",
+      "dataset": "394个已结算市场、UP/DOWN分开",
+      "status": "已完成首版",
+      "reports": [
+        {
+          "title": "最坏成交价上限0.90回测",
+          "path": "outputs/research_tests/最坏成交价上限0.90回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T016",
+      "title": "上一局输赢顺逆势与中途止盈",
+      "scope": "严格相邻市场、开局第一份完整10份成交、顺势/逆势、相对或绝对止盈",
+      "dataset": "385个相邻市场、770个方向样本",
+      "status": "探索性首版",
+      "reports": [
+        {
+          "title": "上一局输赢顺逆势与中途止盈回测",
+          "path": "outputs/research_tests/上一局输赢顺逆势与中途止盈回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T017",
+      "title": "大周期指标与5分钟市场方向",
+      "scope": "Binance 1分钟K线构造5/15/30/60分钟收益、EMA、多周期多数方向",
+      "dataset": "349个官方结算市场",
+      "status": "探索性首版，待实际入场交叉验证",
+      "reports": [
+        {
+          "title": "大周期指标与5分钟市场回测",
+          "path": "outputs/research_tests/大周期指标与5分钟市场回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T018",
+      "title": "大周期/盘中动量与实际入场过滤",
+      "scope": "基线实际10份VWAP 0.80–0.85、90–30秒，加Binance Spot最近5分钟同向",
+      "dataset": "166笔可对齐实际入场",
+      "status": "探索性首版，待新增样本外验证",
+      "reports": [
+        {
+          "title": "大周期动量与实际入场过滤回测",
+          "path": "outputs/research_tests/大周期动量与实际入场过滤回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T019",
+      "title": "DOWN Spot5分钟与逆向回落联合过滤",
+      "scope": "DOWN基线加Spot最近5分钟同向、入场前5秒不逆向回落",
+      "dataset": "61笔双特征可比样本",
+      "status": "探索性首版，待新增样本外验证",
+      "reports": [
+        {
+          "title": "DOWN Spot5m与逆向回落联合过滤",
+          "path": "outputs/research_tests/DOWN Spot5m与逆向回落联合过滤回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T020",
+      "title": "买入后反转与中途止损",
+      "scope": "价格回撤、5/15秒逆向动量、Spot/Futures反向、单/双信号组合",
+      "dataset": "237笔严格基线入场，DOWN/UP分开",
+      "status": "探索性首版，待样本外验证",
+      "reports": [
+        {
+          "title": "买入后反转与中途止损回测",
+          "path": "outputs/research_tests/买入后反转与中途止损回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T021",
+      "title": "已有特征筛选与新候选方向",
+      "scope": "价格带、5/15秒动量、剩余时间、波动、深度、价差、成交量",
+      "dataset": "237笔严格实际入场，旧137/新增100时间外分段",
+      "status": "探索性筛选，待新增多日验证",
+      "reports": [
+        {
+          "title": "已有特征筛选与新候选方向",
+          "path": "outputs/research_tests/已有特征筛选与新候选方向.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T022",
+      "title": "候选 A–D 离线验证",
+      "scope": "价格带、5/15秒动量组合、反转退出、跨市场领先/同向、quote与buy_trade",
+      "dataset": "严格237笔 + 增量策略 + 跨市场已结算缓存",
+      "status": "已完成首轮，继续样本外",
+      "reports": [
+        {
+          "title": "候选A到D离线验证",
+          "path": "outputs/research_tests/候选A到D离线验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T023",
+      "title": "成功/失败入场共性与Binance辅助指标",
+      "scope": "急涨急跌、横盘、时间段、盘口/成交量、Binance 1分钟/5分钟和跨市场信号",
+      "dataset": "严格237笔 + 历史349市场 + 166笔可对齐入场",
+      "status": "探索性首版，待多日验证",
+      "reports": [
+        {
+          "title": "成功失败入场共性与Binance辅助指标",
+          "path": "outputs/research_tests/成功失败入场共性与Binance辅助指标.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T024",
+      "title": "固定5U风险限额与部分成交口径",
+      "scope": "每笔最多5U、最小2.5U、每日2笔亏损或10U即停",
+      "dataset": "严格237笔完整成交，固定金额近似；无历史FAK部分成交",
+      "status": "已完成首轮，待真实部分成交验证",
+      "reports": [
+        {
+          "title": "固定5U风险限额回测",
+          "path": "outputs/research_tests/固定5U风险限额回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T025",
+      "title": "VWAP下限对比",
+      "scope": "DOWN、主动买入≥10份、90–30秒、最坏成交价≤0.85；比较无下限与VWAP≥0.80",
+      "dataset": "776个已结算市场、385个完整覆盖市场",
+      "status": "已完成首轮，待新增样本外验证",
+      "reports": [
+        {
+          "title": "VWAP下限对比",
+          "path": "outputs/vwap_floor_comparison_20260824/VWAP下限对比_20260824.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T026",
+      "title": "VWAP下限加同向动量",
+      "scope": "在VWAP 0.80–0.85严格基线上增加入场前5秒同方向上涨≥0.01",
+      "dataset": "782个已结算市场、387个完整覆盖市场；DOWN主动成交",
+      "status": "已加入实盘配置，持续样本外验证",
+      "reports": [
+        {
+          "title": "VWAP下限加同向动量对比",
+          "path": "outputs/vwap_momentum_comparison_20260824/VWAP下限加同向动量对比_20260824.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T027",
+      "title": "当前实盘完全口径复核",
+      "scope": "在T026基础上加入Binance Spot最近5分钟同向、5U动态金额和2.5U最低有效成交",
+      "dataset": "T026的169笔动量成交；110笔有可对齐Spot信号",
+      "status": "已完成首轮，持续样本外验证",
+      "reports": [
+        {
+          "title": "实盘策略完全口径回测",
+          "path": "outputs/exact_live_strategy_20260824/实盘策略完全口径回测_20260824.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T028",
+      "title": "当前实盘候选亏损时段",
+      "scope": "按北京时间日期、白天/夜间、小时和半小时统计官方结算失败",
+      "dataset": "当前实盘候选110笔、14笔亏损",
+      "status": "探索性首版，待多日验证",
+      "reports": [
+        {
+          "title": "亏损时段分析",
+          "path": "outputs/exact_live_strategy_20260824/亏损时段分析_20260825.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T029",
+      "title": "新增数据盘点与待验证清单",
+      "scope": "汇总新增日期、纸上成交净收益、跨市场交叉和未完成验证",
+      "dataset": "2026-08-25新增58个已结算市场、397笔累计纸上结算",
+      "status": "已完成盘点，按优先级继续样本外验证",
+      "reports": [
+        {
+          "title": "新增数据盘点与待验证清单",
+          "path": "outputs/research_tests/新增数据盘点与待验证清单_20260825.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T030",
+      "title": "新策略想法逐项验证执行计划",
+      "scope": "E0锚定概率、低价目标退出、早期稳定入场、高位反转、低胜率反向、跨市场复验、Maker/FAK执行对照",
+      "dataset": "统一基线，按E0–E6逐项执行",
+      "status": "E0–E6首轮全部完成",
+      "reports": [
+        {
+          "title": "策略想法逐项验证执行计划",
+          "path": "docs/策略想法逐项验证执行计划_20260825.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E0",
+        "E6"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T031",
+      "title": "E0 Chainlink锚定距离概率",
+      "scope": "终点TWAP流值、累计区间、锚定距离、剩余时间、盘口基线",
+      "dataset": "875市场、5698观察；按市场70/30时间切分",
+      "status": "已完成，未优于盘口",
+      "reports": [
+        {
+          "title": "E0锚定距离概率模型验证",
+          "path": "outputs/research_tests/e0_anchor_probability_20260826/E0_锚定距离概率模型验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E0"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T032",
+      "title": "E1低价入场目标退出",
+      "scope": "0.20–0.50入场、0.50/0.60/0.70退出、恢复确认、退出延迟",
+      "dataset": "1104已结算市场；前772探索、后332验证",
+      "status": "已完成，跨日期未通过",
+      "reports": [
+        {
+          "title": "E1低价入场目标退出回测",
+          "path": "outputs/research_tests/e1_low_price_target_exit_20260826/E1_低价入场目标退出回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E1"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T033",
+      "title": "E2早期稳定提前入场",
+      "scope": "0/10/30/60秒稳定、0.80–0.90、提前窗口与90–30秒对照",
+      "dataset": "1104已结算市场；时间外332市场",
+      "status": "已完成，样本不足100",
+      "reports": [
+        {
+          "title": "E2早期稳定提前入场",
+          "path": "outputs/research_tests/e2_early_stability_20260826/E2_早期稳定提前入场回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E2"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T034",
+      "title": "E3高位快速反向入场",
+      "scope": "高位后5/10/15秒回落，买反方向并叠加Spot/Futures确认",
+      "dataset": "1104已结算市场；1021市场可对齐跨市场",
+      "status": "已完成，未通过",
+      "reports": [
+        {
+          "title": "E3高位快速反向入场",
+          "path": "outputs/research_tests/e3_high_price_reversal_20260826/E3_高位快速反向入场回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E3"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T035",
+      "title": "E4低胜率条件严格反向",
+      "scope": "E3同一时刻重新读取原高位方向10份盘口，不用1−胜率推算",
+      "dataset": "E3时间外信号，UP/DOWN分别计算",
+      "status": "已完成，跨日期未通过",
+      "reports": [
+        {
+          "title": "E4低胜率条件反向",
+          "path": "outputs/research_tests/e4_reverse_low_win_20260826/E4_低胜率条件反向回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E3",
+        "E4"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T036",
+      "title": "E5跨市场与时段组合",
+      "scope": "Spot/Futures/Hyperliquid/Deribit/Chainlink和6小时时段固定过滤",
+      "dataset": "1240候选行、1134行可对齐、821市场",
+      "status": "首轮完成；最终策略领先性验证暂缓",
+      "reports": [
+        {
+          "title": "E5跨市场与时段组合复验",
+          "path": "outputs/research_tests/e5_cross_market_time_20260826/E5_跨市场与时段组合复验.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E5"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T037",
+      "title": "E6 FAK与Maker成交对照",
+      "scope": "当前固定信号，最高买价/0.80/0.82/0.84挂单，等待0.5/1/2/5秒",
+      "dataset": "最新216个固定策略信号；65笔时间外验证",
+      "status": "历史模拟完成，待真实订单A/B",
+      "reports": [
+        {
+          "title": "E6 FAK与Maker成交对照",
+          "path": "outputs/research_tests/e6_maker_fak_20260826/E6_FAK与Maker成交对照.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E6"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T038",
+      "title": "E0–E6逐项验证总报告",
+      "scope": "统一汇总样本、收益、通过标准、当前策略影响和下一步",
+      "dataset": "1104已结算市场及对应跨市场/成交缓存",
+      "status": "已完成",
+      "reports": [
+        {
+          "title": "E0到E6逐项验证总报告",
+          "path": "outputs/research_tests/E0到E6逐项验证总报告_20260826.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E0",
+        "E6"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T039",
+      "title": "E7完整生命周期与扩大回落区间补测",
+      "scope": "E1/E2覆盖300–0秒、E2稳定5秒补测、E3/E4独立回落网格、中途退出与结算对照",
+      "dataset": "1281已结算市场、1134792条逐规则明细",
+      "status": "已完成首轮，未改变策略",
+      "reports": [
+        {
+          "title": "E7完整生命周期与扩大回落区间补测",
+          "path": "outputs/research_tests/e7_full_lifecycle_reversal_20260826/E7完整生命周期与扩大回落区间补测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E7"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T040",
+      "title": "E8扩大回落幅度反向验证",
+      "scope": "在E7基础上把反向回落阈值扩展至0.15/0.20/0.30/0.40/0.50/0.60，先跑时间外汇总",
+      "dataset": "385个时间外已结算市场、292452条汇总明细",
+      "status": "已完成首轮，极大回落样本稀疏",
+      "reports": [
+        {
+          "title": "E8扩大回落幅度反向验证",
+          "path": "outputs/research_tests/e8_expanded_reversal_20260826/E8扩大回落幅度反向验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E7",
+        "E8"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T041",
+      "title": "E9短周期回落动能验证",
+      "scope": "比较1/2/3/4秒与5/10/15/30秒回落速度，并交叉0.01–0.60回落幅度、反方向与继续高位方向",
+      "dataset": "385个时间外已结算市场、460980条汇总明细",
+      "status": "已完成首轮；短周期未改变反向结论，极端幅度样本稀疏",
+      "reports": [
+        {
+          "title": "E9短周期回落动能验证",
+          "path": "outputs/research_tests/e9_short_horizon_momentum_20260826/E9短周期回落动能验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E9"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T042",
+      "title": "E10固定策略交叉对照与失败单过滤",
+      "scope": "以DOWN、VWAP0.80–0.85、剩余90–30秒为基线，逐一加入5秒/15秒动量、双动量、Binance Spot、E0概率",
+      "dataset": "最新390条已分析成交，DOWN基线204笔；含失败/成功被过滤统计",
+      "status": "已完成首轮；动量有增量，E0覆盖不足且未改善",
+      "reports": [
+        {
+          "title": "E10固定策略交叉对照与失败单过滤",
+          "path": "outputs/research_tests/e10_fixed_strategy_ablation_20260826/E10固定策略交叉对照与失败单过滤.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E0",
+        "E10"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T043",
+      "title": "实盘候选策略组合V1",
+      "scope": "将E0–E10结果整理为一个主执行组合、严格影子组合和只记录辅助字段",
+      "dataset": "主候选DOWN、实际VWAP0.80–0.85、剩余90–30秒、5秒动量≥0.01",
+      "status": "候选待新增多日样本外验证，未自动启用",
+      "reports": [
+        {
+          "title": "实盘候选策略组合V1",
+          "path": "docs/实盘候选策略组合_v1.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E0",
+        "E10"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T044",
+      "title": "失败单共性与Binance大周期辅助分析",
+      "scope": "当前DOWN主候选的5/15秒动量、Binance 60/120秒方向、危险组合和失败排除候选",
+      "dataset": "204笔DOWN基线，188笔可对齐Binance大周期快照",
+      "status": "探索性完成；下一轮固定验证大周期+短动量",
+      "reports": [
+        {
+          "title": "失败单共性与大周期辅助分析",
+          "path": "outputs/research_tests/失败单共性与大周期辅助分析_20260826.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T045",
+      "title": "价格≥0.50与尾盘固定时点网格",
+      "scope": "0.50–0.99分档、剩余60/50/40/30秒、UP/DOWN及同一快照高价侧对照",
+      "dataset": "1281个已结算市场、3101条可执行观察；目标时点±5秒",
+      "status": "已完成首轮；严格突破与退出已转T046",
+      "reports": [
+        {
+          "title": "E11价格时间网格验证",
+          "path": "outputs/research_tests/e11_price_time_grid_20260828/E11_价格时间网格验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E11"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T046",
+      "title": "严格向上首次突破、退出与Chainlink锚定距离",
+      "scope": "最先向上突破0.50–0.90、剩余90/60秒、5秒力度、持有/中途退出、Chainlink方向化距离",
+      "dataset": "1477个已结算市场、5776条方向突破；650个有信号市场按70/30时间切分",
+      "status": "已完成首轮；0.65/90秒与Chainlink支持仅为候选，待新增样本外",
+      "reports": [
+        {
+          "title": "E12严格向上首次突破、退出与Chainlink验证",
+          "path": "outputs/research_tests/e12_strict_upcross_20260828/E12_严格向上首次突破_退出与Chainlink验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E12"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T047",
+      "title": "独立策略与成熟基线逐一叠加回测",
+      "scope": "E1低价目标退出、E2早期稳定、E6 Maker/FAK、E10辅助条件、E12严格突破；UP/DOWN分开",
+      "dataset": "刷新后的1477个已结算市场；成熟基线428笔；E1/E2/E6/E10/E12分别使用对应完整缓存",
+      "status": "已完成首轮；探索性最优需新日期样本外复验，未自动改动监控",
+      "reports": [
+        {
+          "title": "E13独立策略与成熟基线叠加回测汇总",
+          "path": "outputs/research_tests/e13_strategy_matrix_20260828/E13独立策略与成熟基线叠加回测汇总.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E1",
+        "E2",
+        "E6",
+        "E10",
+        "E12",
+        "E13"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T048",
+      "title": "成熟策略一/二/三因子组合矩阵",
+      "scope": "5秒/15秒动量、Binance Spot、10秒买量、15秒波动、价差的预注册单/双/三因子组合",
+      "dataset": "同一428笔成熟基线，UP/DOWN分开；前70%训练、后30%时间外验证",
+      "status": "已完成探索性首轮；只冻结少量组合，待新日期验证",
+      "reports": [
+        {
+          "title": "E14成熟策略因子组合回测",
+          "path": "outputs/research_tests/e14_factor_combo_matrix_20260828/E14成熟策略因子组合回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E14"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T049",
+      "title": "Binance距离开盘与剩余时间概率",
+      "scope": "Binance Spot相对五分钟开盘距离、剩余240–30秒、保序概率校准；再叠加成熟策略及5秒动量",
+      "dataset": "1496个官方标签、1486个市场/10099条特征；前70%训练、后30%验证",
+      "status": "已完成首轮；概率本身有效，策略增量样本仍不足",
+      "reports": [
+        {
+          "title": "E15 Binance距离开盘与剩余时间概率",
+          "path": "outputs/research_tests/e15_binance_distance_probability_20260828/E15_Binance距离开盘与剩余时间概率验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E15"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T050",
+      "title": "UP/DOWN动量与Binance 5分钟严格方向",
+      "scope": "对比5秒动量≥0.01，及5秒不回落≥0+Binance本轮5分钟相对开盘同向；同时保留历史综合Spot信号对照",
+      "dataset": "UP/DOWN成熟基线428笔；严格Binance入场前≤2秒对齐387笔；各方向前70%/后30%执行时间切分",
+      "status": "已完成首轮；严格Binance叠加未稳定优于5秒动量基线",
+      "reports": [
+        {
+          "title": "T050 UP/DOWN动量与Binance 5分钟方向对照",
+          "path": "outputs/research_tests/t050_down_momentum_binance_20260828/T050_DOWN动量与Binance5分钟方向对照.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T051",
+      "title": "当前策略高区分度因子及时段",
+      "scope": "比较5秒动量、Binance Spot、主动买量、平稳/价差，以及中国白天、美国白盘、星期与周末",
+      "dataset": "E13成熟基线428笔；DOWN主候选124笔",
+      "status": "探索性参考；时段样本不足，不改硬条件",
+      "reports": [
+        {
+          "title": "T051 当前策略因子与时段参考",
+          "path": "outputs/research_tests/t051_strategy_time_factors_20260828/T051_当前策略因子与时段参考.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E13"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T052",
+      "title": "E16全时间轴正向首次突破",
+      "scope": "剩余300–0秒每20秒一档，10份VWAP从下向上首次突破0.50–0.90；严格排除回落触碰，UP/DOWN及最先突破侧分开",
+      "dataset": "刷新至2026-08-30的1785个已结算市场、35525条方向突破；后30%验证491个有信号市场",
+      "status": "已完成首轮；80–60秒0.80/0.85与300–280秒0.75冻结为新增日期候选",
+      "reports": [
+        {
+          "title": "E16全时间轴正向首次突破网格",
+          "path": "outputs/research_tests/e16_positive_upcross_probability_20260830/E16_全时间轴正向首次突破网格.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E16"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T053",
+      "title": "E17历史幅度与本场幅度概率计算器",
+      "scope": "E15时间距离概率逐层加入历史五分钟波动、本场高低幅、短动量和预测市场正向突破，输出含费净概率边际",
+      "dataset": "首版1787标签、11148特征行；时间外3143行/499市场；成熟策略精确对齐16笔",
+      "status": "已完成首版；仅用于研究，不作为通用实时组件",
+      "reports": [
+        {
+          "title": "E17方案与首版结果",
+          "path": "docs/E17_历史幅度与本场幅度概率计算器方案.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E15",
+        "E17"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T054",
+      "title": "回落后恢复正向入场影响",
+      "scope": "回落1–3秒/3–5秒、恢复时间、回落幅度0.01–0.03/≥0.03，剩余90–30秒，UP/DOWN分开",
+      "dataset": "1785个已结算市场；预测市场10份可执行VWAP；持有结算与剩余5秒退出",
+      "status": "已完成首轮；中等回落+快速恢复的DOWN出现候选，但小样本且未跨日期确认",
+      "reports": [
+        {
+          "title": "回落后恢复正向入场影响回测",
+          "path": "outputs/research_tests/reversal_reentry_20260901/回落后恢复正向入场影响回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T055",
+      "title": "成熟策略叠加回落恢复因子",
+      "scope": "完整主动成交+VWAP+时间+盘口年龄+5秒同向动量基线，逐一加入T054四个路径因子",
+      "dataset": "最新475笔完整主动成交基线；253笔成熟动量信号；UP/DOWN按时间70/30",
+      "status": "已完成首轮；仅DOWN出现两个高置信度候选，暂不改硬条件",
+      "reports": [
+        {
+          "title": "成熟策略叠加回落恢复因子",
+          "path": "outputs/research_tests/t055_mature_reversal_overlay_20260901/成熟策略叠加回落恢复因子.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T056",
+      "title": "方向停留时间叠加成熟策略",
+      "scope": "入场前UP/DOWN可执行VWAP停留占比、最长连续时间、切换次数逐一叠加完整成熟基线",
+      "dataset": "475笔主动成交；253笔完整成熟信号；UP/DOWN按前70%/后30%",
+      "status": "已完成首轮；UP占比≥60%、DOWN占比≥70%出现候选，样本外仍需积累",
+      "reports": [
+        {
+          "title": "方向停留时间叠加成熟策略回测",
+          "path": "outputs/research_tests/t056_direction_dwell_20260901/方向停留时间叠加成熟策略回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T057",
+      "title": "成熟策略 + 回落恢复 + 方向停留组合",
+      "scope": "固定叠加T055候选回落条件与T056停留占比，UP/DOWN分开，前70%/后30%",
+      "dataset": "253笔完整成熟信号；3个预注册组合",
+      "status": "已完成首轮；组合保留率低且样本外不足，未形成可直接升级的联合硬条件",
+      "reports": [
+        {
+          "title": "成熟策略回落恢复方向停留组合",
+          "path": "outputs/research_tests/t057_reversal_dwell_combo_20260901/成熟策略回落恢复方向停留组合.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T058",
+      "title": "时间、动量、深度、退出与跨市场因子验证总览",
+      "scope": "时间×价格、短周期回落、方向停留、深度/价差/波动/成交流、中途退出、Binance概率与领先性",
+      "dataset": "E11/E15/E17/T054–T058；1785个已结算市场及253笔成熟逐笔样本",
+      "status": "已完成首轮；部分分组改善但样本外和盘口稳定字段不足，未改实盘",
+      "reports": [
+        {
+          "title": "本轮因子验证总览",
+          "path": "outputs/research_tests/t058_factor_overlay_20260901/T058本轮因子验证总览.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E11",
+        "E15",
+        "E17"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T059",
+      "title": "Binance实时盘口因子叠加",
+      "scope": "买卖一深度不平衡、微观价格偏移、1/3/5秒收益、60秒主动成交不平衡与成熟策略逐笔对齐",
+      "dataset": "T055成熟253笔；成功对齐70笔，Binance快照最大年龄5秒",
+      "status": "已完成首轮；方向和主动成交出现候选增益，但样本覆盖不足，未改实盘",
+      "reports": [
+        {
+          "title": "Binance实时盘口因子叠加验证",
+          "path": "outputs/research_tests/t059_binance_orderbook_20260902/T059_Binance实时盘口因子叠加验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T060",
+      "title": "15分钟可成交入场价与封盘过滤",
+      "scope": "逐秒 Polymarket 10份买入VWAP/最坏价、0.50–0.99价格带、720–30秒目标时点、盘口年龄≤2秒；单独列出0.99/1.00临界报价",
+      "dataset": "354个15分钟市场；1749条可成交观察；官方结算标签；UP/DOWN均纳入",
+      "status": "已完成首轮；可用于价格/时间筛选，细分区间继续样本外验证",
+      "reports": [
+        {
+          "title": "15分钟入场价与剩余时间可成交回测",
+          "path": "outputs/research_tests/e19_15m_entry_price_grid_20260911/15分钟入场价与剩余时间可成交回测.md",
+          "exists": true
+        }
+      ],
+      "aliases": [
+        "E19"
+      ],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T061",
+      "title": "失败倍投、波动率与逐笔失败诊断",
+      "scope": "固定10份对照失败×2倍投；BTC 60秒波动≥3.5bps时半仓/跳过影子回测；入场前指标与入场后失败路径",
+      "dataset": "3310个已结算市场；6组策略、3073笔可对齐信号延迟；跨市场特征按source/received时间对齐",
+      "status": "已完成首轮；固定仓位为主，倍投仅保留2倍影子；高波动仓位规则待新增日期复验",
+      "reports": [
+        {
+          "title": "失败倍投与波动验证",
+          "path": "outputs/research_tests/t061_loss_sizing_volatility_20261001/失败倍投与波动验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T062",
+      "title": "入场后回撤止损网格",
+      "scope": "0.02/0.03/0.05/0.08/0.10/0.15回撤触发；卖出折价0/0.01/0.02/0.05/0.10敏感性；成功单误杀与失败单挽损同时计入",
+      "dataset": "3310笔策略成交；逐秒同方向卖一报价路径；只作为报价触发上界，缓存无买一档",
+      "status": "已完成首轮；0.08–0.10值得影子复验，暂不升级主策略，需补买一档/真实卖出成交",
+      "reports": [
+        {
+          "title": "入场后回撤止损网格验证",
+          "path": "outputs/research_tests/t062_stop_loss_20261001/入场后回撤止损网格验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T063",
+      "title": "更大周期 BTC 波动率",
+      "scope": "入场前 BTC 现货60/120/240秒实现波动与高低幅；训练段P90与P67两种切分，后30%留后验证",
+      "dataset": "3310笔策略成交；跨市场文件430个；120秒实现波动可用876笔，240秒637笔",
+      "status": "120秒波动在主UP/DOWN出现同向风险信号，值得影子记录；240秒覆盖与稳定性不足，不做硬过滤",
+      "reports": [
+        {
+          "title": "更大周期BTC波动率验证",
+          "path": "outputs/research_tests/t063_long_volatility_20261003/更大周期BTC波动率验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T064",
+      "title": "成熟策略1U起投、失败翻倍最多11单",
+      "scope": "UP/DOWN分开；真实主动成交、90–30秒、实际VWAP0.80–0.85、5秒动量≥0.01；1/2/4…1024U本金，费用另计，按当时深度重放",
+      "dataset": "T061冻结盘口；严格合格UP86笔、DOWN121笔，按1U重放DOWN再剔除1笔；北京时间2026-08-21至09-06",
+      "status": "已完成历史对照；利润略增但回撤扩大，仅实际触及4U，第4–11单风险未获验证",
+      "reports": [
+        {
+          "title": "成熟策略1U起投11单倍投验证",
+          "path": "outputs/research_tests/t064_one_dollar_doubling_20261117/成熟策略1U起投11单倍投验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T065",
+      "title": "六类低价信号与有限马丁",
+      "scope": "RSI持续反向/回穿、顺势回撤、突破失败、Spot短动量滞后、概率折价；UP/DOWN独立；决策价0.30–0.50，含费净赔率对照；固定1U及3/5/11单倍投",
+      "dataset": "3752个官方结算市场，2026-08-21至10-03；补录61251根官方1分钟K线；实际结果到达后才推进资金状态；60/20/20时间切分",
+      "status": "六项固定规则完成首轮；未形成可升级实盘的稳定优势，持续反向存在11级打穿；逐项报告与数据审计已归档",
+      "reports": [
+        {
+          "title": "六类低价策略与有限马丁验证",
+          "path": "outputs/research_tests/t065_martingale_candidates_20261118/六类低价策略与有限马丁验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T066",
+      "title": "RSI回穿后持续方向",
+      "scope": "M7下穿80开始DOWN、上穿20开始UP、其余穿越保持方向；M8另加极值区暂停；沿用T065费用/延迟/深度/官方结果到达规则，固定金额与有限倍投分开",
+      "dataset": "T065相同3752市场；23123条候选成交情景，544组统计，不能当作独立市场数",
+      "status": "两版末段UP48/128、-17.341U，DOWN21/58、-10.518U；未改善固定金额表现，11级DOWN仍打穿；不改实盘",
+      "reports": [
+        {
+          "title": "RSI回穿持续方向验证",
+          "path": "outputs/research_tests/t066_rsi_persistent_crossings_20261118/RSI回穿持续方向验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T067",
+      "title": "行情过滤三类马丁候选",
+      "scope": "震荡ADX<20+RSI回穿80/20；70/30预设敏感性；趋势ADX≥25+顺势回撤；震荡ADX<20+布林带收回；均有无ADX对照；UP/DOWN、固定金额、3/5/11级有限倍投",
+      "dataset": "同一3752市场；补充1081根ADX预热K线；2691条候选成交情景，2176组统计；原M2/M3控制情景349条逐字段一致；时间/预算/限价违规0",
+      "status": "80/20震荡样本过少；70/30跨段仍不稳定；趋势恢复全段仅UP6、DOWN10笔且固定盈利，未达到样本门槛；布林带无稳定跨段优势；不改实盘",
+      "reports": [
+        {
+          "title": "行情过滤三候选验证",
+          "path": "outputs/research_tests/t067_regime_martingale_candidates_20261118/行情过滤三候选验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T068",
+      "title": "ATR波动率与锚定距离候选",
+      "scope": "M3叠加ATR分位过滤；Spot相对本场开盘距离除以ATR的0.5/1.0/1.5阈值；ATR突破延续；ATR急变后反转；UP/DOWN与有限倍投分开",
+      "dataset": "同一3752市场；6037条唯一候选成交情景，2448组统计；M3控制情景与T065交集272条；时间/预算/盘口限价违规0",
+      "status": "ATR过滤候选机会过少且未跨段稳定；ATR距离1.0/1.5全段正但末段转弱；突破延续UP负收益；急变反转末段小样本盈利、验证段亏损；不改实盘",
+      "reports": [
+        {
+          "title": "ATR波动率与锚定距离候选验证",
+          "path": "outputs/research_tests/t068_atr_candidates_20261118/ATR波动率与锚定距离候选验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T069",
+      "title": "固定全UP/全DOWN有限倍投",
+      "scope": "同一成熟策略严格入场机会，方向拆成固定UP账户与固定DOWN账户；比较固定1U、最多3/5/11单翻倍及100U/2047U本金",
+      "dataset": "沿用T064冻结逐笔盘口与官方结算；UP86笔、DOWN120笔；北京时间2026-08-21至09-06，有数据缺口",
+      "status": "倍投不改变胜率；本段最长仅2连败，3/5/11级结果相同；UP固定1U净+3.240U、×2净+4.908U，DOWN固定1U净+10.493U、×2净+11.295U；回撤上升，11级未被历史覆盖，不升级实盘",
+      "reports": [
+        {
+          "title": "固定全UP全DOWN有限倍投验证",
+          "path": "outputs/research_tests/t069_fixed_direction_martingale_20261118/固定全UP全DOWN有限倍投验证.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T070",
+      "title": "Supertrend线上做多线下做空",
+      "scope": "已收盘1分钟ATR(14)×3主参数，另测(10)×3与(14)×2；持续方向、翻转后60秒、Spot同覆盖、开盘同侧、距离/剩余时间过滤；0.30–0.50入场，UP/DOWN独立与双向共享账户、固定金额及有限倍投",
+      "dataset": "同一3752个官方结算市场，2026-08-21至10-03有缺口；80093条唯一候选成交情景、6120组资金统计；因果/预算/限价/重复审计违规0",
+      "status": "持续方向共享账户固定金额1017笔净-50.205U；翻转触发50笔净+16.390U但1秒延迟末段转负；距离时间DOWN为23/24胜、净+20.458U但末段仅2笔；无组通过跨段样本门槛；持续方向11级/2047U发生打穿，不改实盘",
+      "reports": [
+        {
+          "title": "Supertrend线上做多线下做空验证",
+          "path": "outputs/research_tests/t070_supertrend_direction_20261120/Supertrend线上做多线下做空验证.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "docs/Supertrend线上做多线下做空验证计划_20261120.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T071",
+      "title": "Supertrend候选延迟与距离独立对照",
+      "scope": "S1翻转、S3趋势加距离、S13交集、D1纯距离；K线晚到0/500/1000/2000ms、下单0/300/1000ms；UP/DOWN独立与BOTH共享，固定1U及11级资金压力；另核对完整11连亏与连续官方涨跌段",
+      "dataset": "同一3752市场，2607条候选成交情景、2304组资金统计；T070的S1/S3零发布延迟393条逐字段一致；所有时序/信号/预算/限价审计违规0",
+      "status": "S1共享50笔31胜净+16.390U，但1秒订单延迟末段净-0.353U；S3共享28笔26胜，末段仅3笔；D1共享52笔40胜净+29.691U，末段净-1.023U；S13仅7笔全胜；均不升级。S0打穿为方向切换后的11笔连亏，非连续11场下跌",
+      "reports": [
+        {
+          "title": "候选严格复核",
+          "path": "outputs/research_tests/t071_supertrend_robustness_20261120/Supertrend候选严格复核.md",
+          "exists": true
+        },
+        {
+          "title": "11级打穿逐笔",
+          "path": "outputs/research_tests/t071_supertrend_robustness_20261120/11级打穿逐笔说明.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "docs/Supertrend候选严格复核计划_20261120.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T072",
+      "title": "Supertrend多周期与ATR倍数完整矩阵",
+      "scope": "ATR14，1/5/15分钟×3/2/1.5倍；持续P、翻转F及5/15分钟方向＋1分钟翻转C，共24规则；K线晚到0/1秒、订单0/300/1000ms；UP/DOWN/BOTH、固定1U与11级资金压力",
+      "dataset": "同一3752市场，2026-08-21至10-03有缺口；223040条候选成交情景、10368组资金统计；T070的23997条候选逐字段一致；121项相关测试通过、时序/信号/预算/限价违规0",
+      "status": "9组持续方向共享固定金额全部亏损；1分钟×3翻转30/49胜净+15.459U，但订单1秒末段转负；5分钟×3翻转全段+4.041U、末段12笔+4.670U；两组合候选样本仍少；5/15分钟部分11级路径盈利但最大单注1024U、回撤约1023U，未达到升级门槛",
+      "reports": [
+        {
+          "title": "完整回测",
+          "path": "outputs/research_tests/t072_supertrend_timeframes_20261120/Supertrend多周期与倍数验证.md",
+          "exists": true
+        },
+        {
+          "title": "结果解读与候选比较",
+          "path": "outputs/research_tests/t072_supertrend_timeframes_20261120/结果解读与候选比较.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "docs/Supertrend多周期与倍数验证计划_20261120.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T073",
+      "title": "低连亏正收益候选与大周期EMA过滤",
+      "scope": "汇总T065–T072固定金额正收益、最长≤3/≤5连亏候选；9个固定原信号加15分钟/1小时EMA20，价格方向及斜率、同覆盖X和NONE；UP/DOWN独立与BOTH共享，固定1U/有限11级；拒绝原机会不补找",
+      "dataset": "同一3752市场，非11月新样本；27124条原候选引用、3974个事前时刻、13608组资金统计；NONE的1728组×12字段完全一致；所有时序审计违规0",
+      "status": "A6 DOWN原39笔+20.405U、最长3连亏，加EMA反而变弱；5分钟翻转＋1小时EMA共享19笔+9.975U、最长2连亏，但末段仅4笔+0.154U；无组达跨段样本门槛；同根价格/EMA斜率数学等价；不改实盘",
+      "reports": [
+        {
+          "title": "结果解读",
+          "path": "outputs/research_tests/t073_ema_filters_20261120/结果解读与候选比较.md",
+          "exists": true
+        },
+        {
+          "title": "历史低连亏清单",
+          "path": "outputs/research_tests/t073_ema_filters_20261120/历史低连亏正收益候选汇总.md",
+          "exists": true
+        },
+        {
+          "title": "完整EMA对照",
+          "path": "outputs/research_tests/t073_ema_filters_20261120/大周期EMA过滤验证.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "docs/低连亏候选汇总与大周期EMA过滤验证计划_20261120.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T074",
+      "title": "翻转与D1入场范围放宽",
+      "scope": "ATR10×3翻转/D1双向共享；原条件、仅去0.30下限、仅放开时间、全部放开；0/1秒公布、300/1000ms订单；名义/含费≤0.50，固定与11级100/2047U",
+      "dataset": "原冻结3752市场，非新增行情；4648条候选，768组资金统计；原80组×10项复现一致",
+      "status": "严格翻转原条件49笔+18.930U，全部放开64笔+10.620U但末段亏；D1全部放开固定238笔−90.905U，2047U倍投发生11级失败和资金停止；保留盘口新鲜/深度，不改实盘",
+      "reports": [
+        {
+          "title": "T074入场范围对照",
+          "path": "outputs/research_tests/t074_entry_scope_20261121/入场范围放宽对照.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "docs/入场范围放宽对照计划_T074_20261121.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T075",
+      "title": "T075四个候选策略每周成交次数",
+      "scope": "见原报告",
+      "dataset": "见原报告",
+      "status": "历史索引正文引用，未重新验证",
+      "reports": [
+        {
+          "title": "T075四个候选策略每周成交次数",
+          "path": "outputs/research_tests/t075_weekly_candidate_counts_20261121/四个候选策略每周成交次数.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-prose",
+      "runnable": false
+    },
+    {
+      "id": "T076",
+      "title": "连续涨跌与幅度回归统计",
+      "scope": "官方相邻5分钟结果、精确连续次数、近6/12局涨跌失衡、近3局净位移/5分钟ATR14；18个预设方向规则；按日期60/20/20分段、整日重抽样与分块随机重排",
+      "dataset": "本地3752个官方结算市场，2026-08-21至10-03、20个有记录日期、3510对严格相邻局；币安方向与官方结果分开；非11月新数据",
+      "status": "连续≥2局后反向全段887/1697=52.3%、后段140/271=51.7%；≥5局后反向全段47.6%；全局重排p=0.352；没有稳定回归证据。本轮未建入场价/手续费模型，不等同盈利回测",
+      "reports": [
+        {
+          "title": "T076连续涨跌与幅度回归统计",
+          "path": "outputs/research_tests/t076_round_reversion_20261125/20261125T142018903323Z/连续涨跌与幅度回归统计.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T077",
+      "title": "上局跟随低价买入与次数幅度状态联合",
+      "scope": "12条件各跟随/反向24条规则；官方标签因果可用及币安已收盘方向代理分列；严格低于0.50、含费固定1U、全时间；300/1000ms、允许0.50及K线5秒可用压力",
+      "dataset": "原3752官方市场、3510相邻对；官方及时标签仅423对；7场景、672组分段账户、55044条可成交明细；没有11月新增行情",
+      "status": "单纯官方跟随方向49.0%；官方及时低价205机会−136.642U。币安代理跟随2431机会38.3%、−190.999U；100U共享981笔−99.362U、最长连亏14。联合弱候选115笔+1.881U但去最佳单转亏且全部机会−3.000U；不升级、不加倍投",
+      "reports": [
+        {
+          "title": "T077完整验证",
+          "path": "outputs/research_tests/t077_previous_round_20261125/20261125T145249571983Z/上局跟随与联合因子验证.md",
+          "exists": true
+        },
+        {
+          "title": "计划及追加说明",
+          "path": "docs/上局跟随与次数幅度联合验证计划_T077.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T078",
+      "title": "连续2/3局反买至首胜与首次换向只跟一次",
+      "scope": "固定反方向跨局持有轮次状态、首胜停止等待新触发；首次换向仅下一局跟一次；币安及实际已收到官方标签分列；严格低于0.50、固定1U和最多11档逐档验深度、300/1000ms压力",
+      "dataset": "同一3752官方市场、3510相邻目标局，2026-08-21至10-03有缺口；168组账户、21273条跨场景逐笔、时序预算轮次审计违规0；非11月新数据",
+      "status": "币安R2/R3固定分别−99.511/−99.249U，2047U倍投分别−1966.594/−2030.649U且各一次11档失败；首次换向664笔−53.775U。官方R2固定+43.824U但去最佳单转负；官方R3倍投+1040.037U但1秒延迟−1325.842U；不升级",
+      "reports": [
+        {
+          "title": "完整回测",
+          "path": "outputs/research_tests/t078_round_cycles_20261126/20261126T145452306721Z/反买至首胜与首次换向单次跟随验证.md",
+          "exists": true
+        },
+        {
+          "title": "解读与失败实例",
+          "path": "outputs/research_tests/t078_round_cycles_20261126/20261126T145452306721Z/结果解读与失败实例.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "docs/反买至首胜与首次换向单次跟随计划_T078.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T079",
+      "title": "连续4至7局反买与首次换向连续性",
+      "scope": "从完整k+1根已收盘K线/官方历史重建首次连续4/5/6/7局触发，固定反买至首胜；原R2/R3/F1对照；严格低于0.50，固定1U与最多11档、300/1000ms、分连续记录统计连亏",
+      "dataset": "同一3752市场、3510相邻目标、57个连续区间，非新增11月数据；456组账户、32976条跨场景交易审计通过；42120项旧触发和168组旧账户逐笔/逐轮/汇总完全复现",
+      "status": "币安R4倍投−1835.648U且11档失败；R5+1887.424U但去最佳单−65.458U、1秒延迟−1556.757U；R6+101.297U但压力单注达1024U；R7+66.162U、压力+74.904U但固定1U仅52笔+0.819U且末段亏；F1连续记录内12连亏、49相邻市场无缺口，官方F1为16；暂不升级",
+      "reports": [
+        {
+          "title": "完整回测",
+          "path": "outputs/research_tests/t079_extended_round_cycles_20261128/20261128T082237586770Z/连续4至7局反买与首次换向连续性验证.md",
+          "exists": true
+        },
+        {
+          "title": "结果解读与连续性",
+          "path": "outputs/research_tests/t079_extended_round_cycles_20261128/20261128T082237586770Z/结果解读与连续性结论.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "docs/连续4至7局反买与首次换向连续性验证计划_T079.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T080",
+      "title": "首次换向单次跟随跨机会有限倍投",
+      "scope": "F1每个新换向仅下一局跟一次；亏后下一合格新机会加倍、方向随新信号，赢后回1U；最多11档、100/2047U本金，固定1U控制；300/1000ms与K线1/5秒、官方/币安分列",
+      "dataset": "同一3752市场、3510相邻目标、57连续区间，非新行情；72账户、10802条跨场景交易、4610资金链审计通过；24固定控制逐笔/机会/原汇总复现T078",
+      "status": "币安2047U版663笔259胜、−1286.046U，9月2日至3日46连续市场中11档失败；100U版459笔+93.822U但余额193.822不足下一档512U停止。1秒压力分别−1378.179/+11.174U；官方2047U−1357.578U且资金不足；不升级",
+      "reports": [
+        {
+          "title": "完整回测",
+          "path": "outputs/research_tests/t080_f1_martingale_20261128/20261128T135241384871Z/首次换向单次跟随有限倍投验证.md",
+          "exists": true
+        },
+        {
+          "title": "结果解读与11档失败",
+          "path": "outputs/research_tests/t080_f1_martingale_20261128/20261128T135241384871Z/结果解读与11档失败.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "docs/首次换向单次跟随有限倍投验证计划_T080.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T081",
+      "title": "连续两三局同向后只跟一次有限倍投",
+      "scope": "F2/F3首次连续同向2/3局，下一局只顺势跟一次；亏后下个新机会加倍、赢后回1U，不反复追单；严格低于0.50、固定1U及最多11档100/2047U、300/1000ms与K线1/5秒、官方/币安分列",
+      "dataset": "同一3752市场、3510相邻目标、57连续区间，2026-08-21至10-03有缺口；216账户、20818条跨场景交易、8930资金链审计通过；72个F1控制完整复现T080，非11月新行情",
+      "status": "币安F2固定511笔−20.736U，2047U倍投509笔+2747.695U，但1秒下单−1904.707U且11档失败；100U版59笔−92.607U资金停。F3固定274笔−29.307U、2047U版88笔−2030.781U且11档失败；失败链无跨缺口、非末尾未完成；不升级",
+      "reports": [
+        {
+          "title": "结果解读与连续性",
+          "path": "outputs/research_tests/t081_streak_follow_martingale_20261130/20261130T071333144487Z/结果解读与倍投连续性.md",
+          "exists": true
+        },
+        {
+          "title": "完整回测",
+          "path": "outputs/research_tests/t081_streak_follow_martingale_20261130/20261130T071333144487Z/连续两三局同向单次跟随有限倍投验证.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "docs/连续两三局同向单次跟随倍投验证计划_T081.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T082",
+      "title": "连续四五六局同向后只跟一次有限倍投",
+      "scope": "F4/F5/F6完整k+1根历史重建首次阈值，下一局只顺势跟一次；亏后下个新信号加倍、赢后回1U；严格低于0.50、固定1U及11档100/2047U、300/1000ms与K线1/5秒、官方/币安分列",
+      "dataset": "同一3752市场、3510相邻目标、57连续区间，非11月新行情；432账户、24437跨场景交易、10968资金链审计通过；42120触发及216个旧控制完整复现T081，95项测试通过",
+      "status": "币安F4固定139笔−21.427U，2047U倍投135笔−1996.089U且11档失败、0缺口；F5固定59笔+6.390U、倍投+70.578U但去最佳单−3.553U；F6固定23笔+4.368U、倍投+16.865U，后段仅2笔且主组全亏；五六连延迟压力全段正，保留小样本研究候选，不升级",
+      "reports": [
+        {
+          "title": "结果解读与候选",
+          "path": "outputs/research_tests/t082_long_streak_follow_martingale_20261130/20261130T072809854101Z/结果解读与低连亏候选.md",
+          "exists": true
+        },
+        {
+          "title": "完整回测",
+          "path": "outputs/research_tests/t082_long_streak_follow_martingale_20261130/20261130T072809854101Z/连续四五六局同向单次跟随有限倍投验证.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "docs/连续四五六局同向单次跟随倍投验证计划_T082.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T083",
+      "title": "五六连跟随禁止最后30/60秒入场",
+      "scope": "F5/F6全时间与决策/执行均禁止最后30/60秒，从头重放资金链；只保留固定1U和11档1至1024U，统一2047U本金；300/1000ms及K线1/5秒、官方/币安分列",
+      "dataset": "同一本地3752市场、3510相邻目标、57连续区间，非新增行情；288账户、2960跨场景交易、2028资金链审计通过；96旧控制复现，108项测试通过",
+      "status": "币安F5三窗均59笔、45.76%，固定+6.390U、倍投+70.578U，原成交最晚剩85.7秒；F6禁30不变，禁60避一笔失败成22笔54.55%，固定+5.368U，倍投因后续降档略降至+16.344U；样本/集中度问题未解决，保留研究候选",
+      "reports": [
+        {
+          "title": "结果解读与影响",
+          "path": "outputs/research_tests/t083_follow_entry_deadline_20261130/20261130T075307742253Z/结果解读与尾盘影响.md",
+          "exists": true
+        },
+        {
+          "title": "完整回测",
+          "path": "outputs/research_tests/t083_follow_entry_deadline_20261130/20261130T075307742253Z/五六连跟随禁止尾盘入场验证.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "docs/五六连跟随禁止尾盘入场验证计划_T083.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T084",
+      "title": "实体吞没首次换向与十字星反买至首胜",
+      "scope": "实体覆盖前根才跟一次；10%/20%有方向十字星固定反买至首胜，另加前根同向；固定1U与11档2047U，主禁末60秒、0/30秒对照、300/1000ms及K线1/5秒；F1/F5/F6控制",
+      "dataset": "同一本地3752市场、3510相邻目标、57连续片段，非新增数据；576账户、102798跨场景成交审计，168旧账户完整复现，126项相关测试通过；另汇总252条少于12连亏的历史主组记录（含资金/方向/窗口变体）",
+      "status": "吞没固定336笔−12.936U、10连亏，倍投−530.548U；四个十字星版固定均负、最长15连亏，倍投均一次11档失败且资金停单；10月1日02:02–04:01连续记录中失败，非末尾未完。未新增盈利候选；保留F5/F6与旧D1/ATR/Supertrend候选并标明小样本/压力/末段问题",
+      "reports": [
+        {
+          "title": "低于12连亏候选与本次结论",
+          "path": "outputs/research_tests/t084_candle_pattern_cycles_20261130/20261130T081739192948Z/低于12连亏候选与本次结论.md",
+          "exists": true
+        },
+        {
+          "title": "完整回测",
+          "path": "outputs/research_tests/t084_candle_pattern_cycles_20261130/20261130T081739192948Z/实体吞没首次换向与十字星反买验证.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "docs/实体吞没首次换向与十字星反买验证计划_T084.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T085",
+      "title": "倍投轮次核对与少于11连亏候选",
+      "scope": "仅核对已归档双向2047U账户，1U起步最多11单；正常赢后归1U、结尾未完成、11单失败、资金停单及缺口中断分别统计；不新回测、不调参",
+      "dataset": "同一2026-08-21至10-03有缺口历史；1188个分组账户核对，109个币安全段主组，72个符合少于11连亏且无失败停单（含重复对照及窗口）",
+      "status": "找回A6＋1小时EMA：完成轮+30.440U、结尾6连亏−62.986U、账户−32.547U；吞没版完成轮+560.377U但缺口中断−1090.925U，不能剔除后称盈利；旧版未按缺口截断资金链，单列时序、最大注额和延迟压力，不改策略",
+      "reports": [
+        {
+          "title": "完整轮次核对与候选表",
+          "path": "outputs/research_tests/t085_martingale_round_audit_20261130/轮次核对与少于11连亏候选.md",
+          "exists": true
+        },
+        {
+          "title": "核对口径",
+          "path": "docs/倍投轮次核对与少于11连亏候选_T085.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T086",
+      "title": "连续同向阈值后固定方向最多跟随1至5局",
+      "scope": "N=1至6与H=1至5交叉，赢一次即停；窗口到期等待新信号且承接倍投档位；固定1U及11档2047U，主禁末60秒、300/1000ms与K线1/5秒，另H=1全时窗控制；解释吞没缺口损益",
+      "dataset": "同一本地2026-08-21至10-03、3510相邻目标、57连续片段；864账户、132802条跨场景成交、57368条资金链及138975窗口核对；144个H1控制完整复现T082、72个截止摘要复现T083/T084",
+      "status": "六连最多跟2/3局固定净+10.070/+11.051U、倍投+30.982/+30.066U，最长4连亏且1秒压力正，但后段仅4/5笔；五连H1至5均无11档失败及资金停单；四连H2倍投+1221.993U但固定负、1秒−64.980U且利润集中；首次换向/两连/三连所有H均有11档失败；吞没1090.925U为21条链缺口前已亏，不是额外扣款，不改实盘",
+      "reports": [
+        {
+          "title": "结果解读与候选",
+          "path": "outputs/research_tests/t086_bounded_follow_20261130/20261130T124342280632Z/结果解读与候选比较.md",
+          "exists": true
+        },
+        {
+          "title": "完整回测",
+          "path": "outputs/research_tests/t086_bounded_follow_20261130/20261130T124342280632Z/固定方向跟随一至五局验证.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "docs/同向阈值后固定方向最多跟随一至五局验证计划_T086.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T087",
+      "title": "全部少于11连亏倍投候选汇总",
+      "scope": "合并T085/T086冻结结果，赢后归1U、缺口、尾部、停止和截止收益分列；共享2047U主组，独立方向附录；核对N5/N6的H1控制去重，不新增回测",
+      "dataset": "同一旧历史；137条双向主参数，严格账本不足11次80条，片段内不足11次1条，资金停止2条；另12条官方触发、165条旧独立方向及2条原成熟模型；旧20/27项输入指纹核对通过",
+      "status": "4／2连续片段8但跨缺口串接11，主净+1221.993U、1秒订单−64.980U；5／5为108笔40完成轮净+76.416U，5／2为68笔31轮净+113.425U；保留所有净亏候选，次数更多不保证利润更多，不改策略",
+      "reports": [
+        {
+          "title": "全部候选与轮次收益",
+          "path": "outputs/research_tests/t087_martingale_candidate_inventory_20261130/全部少于11连亏倍投候选汇总.md",
+          "exists": true
+        },
+        {
+          "title": "旧单方向附录",
+          "path": "outputs/research_tests/t087_martingale_candidate_inventory_20261130/单方向及原成熟模型附录.md",
+          "exists": true
+        },
+        {
+          "title": "整理口径",
+          "path": "docs/全部少于11连亏倍投候选整理口径_T087.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    }
+  ]
+}

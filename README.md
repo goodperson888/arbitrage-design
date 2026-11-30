@@ -5,6 +5,7 @@
 ## 项目入口
 
 - [研究监控与纸上交易](arbitrage-research/README.md)：数据采集、历史回测、候选策略和监控页面。
+- [研究工作台](arbitrage-research/docs/研究工作台.md)：长期验证新想法的统一入口、历史档案、回测与增量复验。
 - [实盘执行器](arbitrage-live/README.md)：独立的交易执行与风控程序。
 - [实时辅助指标](arbitrage-realtime/README.md)：独立的实时指标网页。
 - [总体设计](00-总设计文档.md)。

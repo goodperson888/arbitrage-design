@@ -10,7 +10,8 @@
   const stamp = (us) => us ? new Date(Number(us) / 1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "—";
   let latest = null;
   let sizing = "fixed";
-  const tabs = [get("tab-original"), get("tab-candidates")];
+  const tabs = [get("tab-original"), get("tab-candidates"), get("tab-inventory")];
+  const hashes = ["#original", "#candidates", "#inventory"];
   function selectTab(index, focus = false) {
     tabs.forEach((tab, i) => {
       tab.setAttribute("aria-selected", String(i === index));
@@ -18,19 +19,20 @@
       get(tab.getAttribute("aria-controls")).hidden = i !== index;
     });
     if (focus) tabs[index].focus();
-    if (index === 0) hideHelp();
-    history.replaceState(null, "", index === 1 ? "#candidates" : "#original");
+    if (index !== 1) hideHelp();
+    history.replaceState(null, "", hashes[index]);
   }
   tabs.forEach((tab, index) => {
     tab.addEventListener("click", () => selectTab(index));
     tab.addEventListener("keydown", (event) => {
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();
-      selectTab(event.key === "Home" ? 0 : event.key === "End" ? 1 : 1 - index, true);
+      selectTab(event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length, true);
     });
   });
-  if (location.hash === "#candidates") selectTab(1);
-  window.addEventListener("hashchange", () => selectTab(location.hash === "#candidates" ? 1 : 0));
+  // Defer until all help state is initialized, including deep links on reload.
+  queueMicrotask(() => selectTab(Math.max(0, hashes.indexOf(location.hash))));
+  window.addEventListener("hashchange", () => selectTab(Math.max(0, hashes.indexOf(location.hash))));
   document.querySelectorAll('input[name="candidate-sizing"]').forEach((input) => {
     input.addEventListener("change", () => { sizing = input.value; if (latest) render(latest); });
   });

@@ -1,0 +1,200 @@
+<div id="round-reversion-t076">
+  <style>
+    #round-reversion-t076 { color:var(--foreground); position:relative; }
+    #round-reversion-t076 .section { margin-top:calc(var(--font-size-base) * 1.4); }
+    #round-reversion-t076 .subtitle { margin-top:calc(var(--font-size-base) * .5); }
+    #round-reversion-t076 .chart { position:relative; width:100%; }
+    #round-reversion-t076 svg { display:block; width:100%; overflow:visible; }
+    #round-reversion-t076 svg text { fill:var(--foreground); font-size:12px; font-weight:400; }
+    #round-reversion-t076 .legend { display:flex; flex-wrap:wrap; gap:calc(var(--font-size-base) * 1); margin-top:calc(var(--font-size-base) * .5); }
+    #round-reversion-t076 .legend button { background:transparent; border:0; color:var(--foreground); padding:0; font:inherit; }
+    #round-reversion-t076 .legend button[aria-pressed="false"] { opacity:.45; }
+    #round-reversion-t076 .swatch { display:inline-block; width:10px; height:10px; margin-right:6px; }
+    #round-reversion-t076 .tooltip { position:absolute; display:none; pointer-events:none; background:var(--popover); color:var(--popover-foreground); border:1px solid var(--border); padding:8px; z-index:3; max-width:260px; white-space:pre-line; }
+    #round-reversion-t076 .meta { margin-top:calc(var(--font-size-base) * .5); }
+  </style>
+  <h2>五分钟涨跌：次数与幅度</h2>
+  <div class="subtitle text-small" data-summary></div>
+  <div class="section">
+    <h3>最近120个已记录历史市场 · 币安涨跌幅</h3>
+    <div class="meta text-small" data-recent-range></div>
+    <div class="chart" data-recent></div>
+  </div>
+  <div class="section">
+    <h3>每天涨跌各有多少局</h3>
+    <div class="chart" data-daily></div>
+    <div class="legend" data-legend>
+      <button type="button" aria-pressed="true" data-side="UP"><span class="swatch" style="background:var(--viz-series-1)"></span>UP / 涨</button>
+      <button type="button" aria-pressed="true" data-side="DOWN"><span class="swatch" style="background:var(--viz-series-2)"></span>DOWN / 跌</button>
+    </div>
+  </div>
+  <div class="section">
+    <h3>已连续几局同方向后，下一局反向比例</h3>
+    <div class="viz-controls subtitle">
+      <label class="form-label">目标局时间分段
+        <select class="form-select" data-split>
+          <option value="all">全段</option>
+          <option value="train">前段60%观测日期</option>
+          <option value="validation">中段20%观测日期</option>
+          <option value="test">后段20%观测日期</option>
+        </select>
+      </label>
+    </div>
+    <div class="meta text-small" data-split-range></div>
+    <div class="chart" data-probability></div>
+    <div class="text-small">误差线：名义95%区间 · 虚线：50%参考 · 9+：尾部合并</div>
+  </div>
+  <div class="tooltip" role="tooltip"></div>
+  <div class="sr-only" aria-live="polite" data-accessible></div>
+  <script type="application/json" data-round-data>__ROUND_DATA__</script>
+  <script src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"></script>
+  <script>
+    (() => {
+      const root = document.getElementById('round-reversion-t076');
+      const data = JSON.parse(root.querySelector('[data-round-data]').textContent);
+      if (!window.d3) { root.querySelector('[data-summary]').textContent = '图表依赖未加载；完整统计见配套研究报告。'; return; }
+      const $ = s => root.querySelector(s);
+      const colors = {UP:'var(--viz-series-1)', DOWN:'var(--viz-series-2)'};
+      const visible = {UP:true, DOWN:true};
+      const formatTime = us => new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false}).format(new Date(us/1000));
+      const pct = n => n == null ? '无样本' : (100*n).toFixed(1)+'%';
+      const num = n => n == null ? '缺失' : n.toFixed(2);
+      const tip = $('.tooltip');
+      const s = data.summary;
+      $('[data-summary]').textContent = `历史数据：${formatTime(s.firstUs)}—${formatTime(s.lastUs)}（2026年，北京时间） · ${s.settledMarkets}局 · ${s.adjacentPairs}对相邻局 · 缺口处断开`;
+      $('[data-recent-range]').textContent = `${formatTime(data.recent[0].start_us)}—${formatTime(data.recent.at(-1).end_us)} · 空白处可能缺数据 · 100bps≈1%`;
+      const selection = $('[data-split]');
+      const saved = window.openai?.widgetState?.modelContent;
+      if (saved && ['all','train','validation','test'].includes(saved.split)) selection.value = saved.split;
+      function frame(selector, label, height, yLabel, xLabel) {
+        const host = $(selector); host.replaceChildren();
+        const width = Math.max(280, host.getBoundingClientRect().width);
+        const bounds = {left:68, right:width-16, top:28, bottom:height-52};
+        const svg = d3.select(host).append('svg').attr('viewBox', `0 0 ${width} ${height}`).attr('role','img').attr('aria-label',label);
+        svg.append('title').text(label);
+        svg.append('rect').attr('data-chart-frame','').attr('x',bounds.left).attr('y',bounds.top)
+          .attr('width',bounds.right-bounds.left).attr('height',bounds.bottom-bounds.top).attr('fill','none').attr('stroke','var(--border)');
+        svg.append('text').attr('class','axis-title').attr('data-axis','y').attr('x',bounds.left).attr('y',14).text(yLabel);
+        svg.append('text').attr('class','axis-title').attr('data-axis','x').attr('x',bounds.right).attr('y',height-4).attr('text-anchor','end').text(xLabel);
+        return {host,svg,width,...bounds};
+      }
+      function axes(f,x,y,xf,yf) {
+        const ticks = f.width < 420 ? 3 : 5;
+        f.svg.append('g').attr('transform',`translate(0,${f.bottom})`).call(d3.axisBottom(x).ticks(ticks).tickSize(0).tickPadding(10).tickFormat(xf));
+        f.svg.append('g').attr('transform',`translate(${f.left},0)`).call(d3.axisLeft(y).ticks(4).tickSize(0).tickPadding(8).tickFormat(yf));
+        f.svg.selectAll('.domain').remove();
+        f.svg.selectAll('.tick text').attr('fill','var(--foreground)');
+        const hostBox = f.host.getBoundingClientRect();
+        f.svg.selectAll('g .tick text').each(function() {
+          const box = this.getBoundingClientRect();
+          if (box.right > hostBox.right - 4) this.setAttribute('text-anchor','end');
+          else if (box.left < hostBox.left + 4) this.setAttribute('text-anchor','start');
+        });
+        // Drop optional edge ticks if their measured boxes would cross the frame.
+        const labels = f.svg.selectAll('g .tick text').nodes();
+        const seen = [];
+        for (const node of labels) {
+          const box = node.getBoundingClientRect();
+          const conflict = seen.some(b => box.left < b.right+4 && box.right+4 > b.left && box.top < b.bottom+4 && box.bottom+4 > b.top);
+          if (conflict) node.style.visibility='hidden'; else seen.push(box);
+        }
+      }
+      function hover(f, x, rows, value, seriesInfo) {
+        const guide = f.svg.append('line').attr('data-chart-hover-guide','').attr('stroke','var(--border)').attr('y1',f.top).attr('y2',f.bottom).style('display','none');
+        const overlay = f.svg.append('rect').attr('data-chart-hit','').attr('data-chart-hover-overlay','cross-series')
+          .attr('x',f.left).attr('y',f.top).attr('width',f.right-f.left).attr('height',f.bottom-f.top).attr('fill','transparent');
+        let pinned = false;
+        function show(event) {
+          const [px] = d3.pointer(event, f.svg.node());
+          const closest = rows.reduce((best,r) => Math.abs(x(value(r))-px) < Math.abs(x(value(best))-px) ? r:best, rows[0]);
+          if (!closest) return;
+          guide.attr('x1',px).attr('x2',px).style('display',null);
+          tip.textContent = seriesInfo(closest);
+          tip.style.display='block';
+          const bounds=root.getBoundingClientRect(), point=event.touches?.[0] || event;
+          tip.style.left=Math.max(0,Math.min(bounds.width-tip.offsetWidth-4,point.clientX-bounds.left+10))+'px';
+          tip.style.top=(point.clientY-bounds.top+12)+'px';
+        }
+        overlay.on('pointermove', e => {if(!pinned)show(e);}).on('pointerleave',()=>{if(!pinned){tip.style.display='none'; guide.style('display','none');}})
+          .on('click',e=>{pinned=!pinned;show(e);});
+      }
+      function recentChart() {
+        const f=frame('[data-recent]','最近120个历史市场的币安5分钟涨跌幅，空白为缺失',260,'涨跌幅（bps）','北京时间');
+        const rows=data.recent;
+        const x=d3.scaleUtc().domain([new Date(rows[0].start_us/1000-30000),new Date(rows.at(-1).end_us/1000+30000)]).range([f.left+4,f.right-4]);
+        const values=rows.filter(r=>r.returnBps!=null).map(r=>r.returnBps);
+        const extent=d3.extent([...values,0]); const pad=Math.max(1,(extent[1]-extent[0])*.12);
+        const y=d3.scaleLinear().domain([extent[0]-pad,extent[1]+pad]).range([f.bottom-4,f.top+4]);
+        axes(f,x,y,d=>new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',hour12:false}).format(d),d3.format('.0f'));
+        f.svg.append('line').attr('x1',f.left).attr('x2',f.right).attr('y1',y(0)).attr('y2',y(0)).attr('stroke','var(--border)');
+        for(const side of ['UP','DOWN']) {
+          if(!visible[side])continue;
+          f.svg.selectAll('line.return-'+side).data(rows.filter(r=>r.returnBps!=null && (r.returnBps>=0?'UP':'DOWN')===side)).join('line')
+            .attr('x1',r=>x(new Date(r.start_us/1000))).attr('x2',r=>x(new Date(r.start_us/1000)))
+            .attr('y1',y(0)).attr('y2',r=>y(r.returnBps)).attr('stroke',colors[side]).attr('stroke-width',2);
+        }
+        hover(f,x,rows,r=>new Date(r.start_us/1000),r=>`${formatTime(r.start_us)}\n币安涨跌幅 ${num(r.returnBps)}bps\n官方结果 ${r.winner}\n当时已连续 ${r.runLength} 局${r.winner}\n本局高低幅 ${num(r.rangeBps)}bps`);
+      }
+      function dailyChart() {
+        const f=frame('[data-daily]','每天已记录UP和DOWN局数；无记录日期保留空白',240,'已记录局数','北京时间日期');
+        const rows=data.daily.map(r=>({...r,time:new Date(r.date+'T12:00:00+08:00')}));
+        const span=d3.extent(rows,r=>r.time); const day=86400000;
+        const x=d3.scaleUtc().domain([new Date(+span[0]-day*.6),new Date(+span[1]+day*.6)]).range([f.left+4,f.right-4]);
+        const y=d3.scaleLinear().domain([0,Math.max(...rows.map(r=>r.markets))*1.1]).range([f.bottom-2,f.top+2]);
+        axes(f,x,y,d=>new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit'}).format(d),d3.format('.0f'));
+        const bar=Math.max(2,Math.min(18,x(new Date(+span[0]+day))-x(span[0]))*.7);
+        for(const r of rows) {
+          let bottom=0;
+          for(const side of ['UP','DOWN']) {
+            if(!visible[side])continue;
+            const count=side==='UP'?r.up:r.markets-r.up;
+            f.svg.append('rect').attr('x',x(r.time)-bar/2).attr('y',y(bottom+count)).attr('width',bar).attr('height',y(bottom)-y(bottom+count)).attr('fill',colors[side]);
+            bottom+=count;
+          }
+        }
+        hover(f,x,rows,r=>r.time,r=>`${r.date}（${r.split}）\nUP ${visible.UP?r.up:'隐藏'} / DOWN ${visible.DOWN?r.markets-r.up:'隐藏'}\n记录 ${r.markets}/288局\n平均绝对涨跌 ${num(r.meanAbsoluteReturnBps)}bps\n均方根涨跌 ${num(r.rmsReturnBps)}bps`);
+      }
+      function probabilityChart() {
+        const split=selection.value;
+        const days=Object.keys(data.days).filter(d=>split==='all'||data.days[d]===split);
+        $('[data-split-range]').textContent=`${days[0]}—${days.at(-1)} · ${days.length}个观测日期`;
+        const rows=data.streakTables[split];
+        const f=frame('[data-probability]','连续上涨或下跌后下一局反向的频率与名义95%区间',290,'下一局反向比例','此前连续同方向局数');
+        const x=d3.scaleLinear().domain([.5,9.5]).range([f.left+7,f.right-7]);
+        const y=d3.scaleLinear().domain([-.08,1.08]).range([f.bottom-5,f.top+5]);
+        f.svg.append('g').attr('transform',`translate(0,${f.bottom})`).call(d3.axisBottom(x).tickValues(f.width<420?[1,3,5,7,9]:[1,2,3,4,5,6,7,8,9]).tickSize(0).tickPadding(10).tickFormat(k=>k===9?'9+':k));
+        f.svg.append('g').attr('transform',`translate(${f.left},0)`).call(d3.axisLeft(y).tickValues([0,.25,.5,.75,1]).tickSize(0).tickPadding(8).tickFormat(d3.format('.0%')));
+        f.svg.selectAll('.domain').remove();
+        f.svg.append('line').attr('x1',f.left).attr('x2',f.right).attr('y1',y(.5)).attr('y2',y(.5)).attr('stroke','var(--border)').attr('stroke-dasharray','4 4');
+        const offset=Math.min(5,(f.right-f.left)/9*.12);
+        for(const side of ['UP','DOWN']) {
+          if(!visible[side])continue;
+          const group=f.svg.append('g');
+          const vals=rows.filter(r=>r.side===side&&r.n);
+          for(const r of vals) {
+            const px=x(r.streak)+(side==='UP'?-offset:offset);
+            group.append('line').attr('x1',px).attr('x2',px).attr('y1',y(r.wilson95[0])).attr('y2',y(r.wilson95[1])).attr('stroke',colors[side]).attr('stroke-width',1.5);
+            group.append('circle').attr('cx',px).attr('cy',y(r.accuracy)).attr('r',3.5).attr('fill',colors[side]);
+          }
+        }
+        const buckets=Array.from({length:9},(_,i)=>({streak:i+1}));
+        hover(f,x,buckets,r=>r.streak,r=>{
+          const vals=rows.filter(v=>v.streak===r.streak&&visible[v.side]);
+          return `此前连续 ${r.streak===9?'9+':r.streak} 局\n`+vals.map(v=>`${v.side}后反向 ${pct(v.accuracy)}（${v.correct}/${v.n}）\n95%区间 ${v.wilson95?v.wilson95.map(pct).join('—'):'无样本'}`).join('\n');
+        });
+        $('[data-accessible]').textContent=rows.filter(r=>r.n).map(r=>`${r.side}连续${r.label}局，下一局反向${r.correct}/${r.n}，比例${pct(r.accuracy)}`).join('；');
+      }
+      function draw(){tip.style.display='none';recentChart();dailyChart();probabilityChart();}
+      root.querySelectorAll('[data-side]').forEach(button=>button.addEventListener('click',()=>{
+        const side=button.dataset.side;visible[side]=!visible[side];button.setAttribute('aria-pressed',String(visible[side]));draw();
+      }));
+      selection.addEventListener('change',()=>{
+        probabilityChart();
+        window.openai?.setWidgetState({modelContent:{experiment:'T076',split:selection.value},privateContent:null}).catch(()=>{});
+      });
+      let scheduled=false;
+      new ResizeObserver(()=>{if(!scheduled){scheduled=true;requestAnimationFrame(()=>{scheduled=false;draw();});}}).observe(root);
+      draw();
+    })();
+  </script>
+</div>

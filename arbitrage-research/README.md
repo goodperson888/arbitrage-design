@@ -1,6 +1,6 @@
 # Arbitrage Research
 
-预测市场 5 分钟 BTC UP/DOWN 的数据采集、可回放回测和纸上验证项目。它不负责真实下单；实盘执行仍由同级的 `mexc-polymarket-arb` 项目负责。
+预测市场 BTC UP/DOWN 的数据采集、可回放回测和纸上验证项目，包含5分钟与15分钟市场研究。真实下单由同级 `arbitrage-live` 独立负责。
 
 ## 快速开始
 
@@ -31,6 +31,9 @@
 
 ## 研究入口
 
+离线研究在本目录执行 `./arb-study catalog` 查询历史，`./arb-study show T068` 查看旧报告，`./arb-study run T071_D1_REPLAY` 重放已冻结的D1机会。后续新想法用 `./arb-study new` 登记，运行和复验会保留独立版本，不覆盖历史结果。
+
+- [研究工作台](docs/研究工作台.md)：登记想法、统一运行、比较归档、新数据增量复验，以及以后代码放哪里。
 - [研究测试总索引](docs/研究测试总索引.md)：全部历史回测、实时验证和策略报告。
 - [历史回测统计汇总](docs/历史回测统计汇总_中文版.md)：价格、时间、UP/DOWN、失败原因等历史结果。
 - [实时策略增量验证](outputs/live_incremental_strategy_validation/实时策略增量验证.md)：新增已结算市场的快速比较。
@@ -38,9 +41,10 @@
 - [实时纸上监控说明](docs/live_paper_monitor.md)：Polymarket 纸上账本和数据结构。
 - [日志压缩与磁盘管理](docs/日志压缩与磁盘管理.md)：无损压缩、历史日志整理和页面磁盘余量提醒。
 - [候选策略并行纸上验证](docs/候选策略并行纸上验证.md)：六候选（含A5/A6）、十二本独立虚拟账户；标题悬浮查看开仓逻辑，随`start paper`启用。
+- [全部低连亏候选实时统计](docs/全部候选实时纸上统计.md)：80条严格参数及4／2条件候选，分类Tab；固定与倍投共162本新账户，共享行情，独立保存，不改旧账本。
 - [Gate 低频监控说明](docs/gate_low_frequency_monitor.md)：Gate WebSocket、10 秒聚合和磁盘边界。
 - [15 分钟市场验证方案](docs/15分钟市场验证方案.md)：独立采集、不可拼接 5 分钟市场和低磁盘方案。
-- [实盘自动交易方案](docs/实盘自动交易方案.md)：真实执行器的隔离目录、订单语义、风控和数据账本；当前仅方案评审。
+- [实盘执行器](../arbitrage-live/README.md)：独立应用、订单、风控和账本；研究命令不会启动实盘。
 - [实盘上线前预演](docs/PreMortem-polymarket-live-execution-20260824.md)：重复下单、滑点、断线、策略失效和密钥边界风险。
 - [归档研究：末段入场](experiments/archive/btc_5m_last_window_entry_20260821/REPORT.md)。
 
@@ -81,17 +85,17 @@
 
 ```text
 configs/        策略参数和数据源配置
-src/            统一事件模型、回放、回测库
+src/            数据、指标、策略、成交、资金、统计和研究调度模块
 scripts/        fetch / monitor / analysis / validation 命令
 data/           本地原始、聚合、索引和状态数据（不进 Git）
 outputs/        已生成的回测结果和中文报告
 docs/           运行手册、研究规范、跨市场说明
-experiments/    可复现实验及归档报告
+experiments/    历史目录、实验参数、可复现实验及原归档报告
 tests/          单元测试和数据契约测试
 ```
 
 ## 维护边界
 
-本项目只做研究、采集、回放、回测和纸上交易；真实资金、钱包、私钥和交易执行不在这里。研究进程即使崩溃，也不应影响 `mexc-polymarket-arb` 的实盘链路。
+本项目只做研究、采集、回放、回测和纸上交易；真实资金、钱包、私钥和交易执行不在这里。离线研究不导入或启动实盘执行器。
 
 通用、无历史依赖的实时概率计算器已独立放在同级目录 [`../arbitrage-realtime`](../arbitrage-realtime/README.md)；实盘执行器仍独立放在 [`../arbitrage-live`](../arbitrage-live/README.md)。

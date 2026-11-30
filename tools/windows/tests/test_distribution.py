@@ -17,6 +17,10 @@ def test_customer_boundary_excludes_current_and_future_research_documents():
         "arbitrage-live/design-system/console/MASTER.md",
         "arbitrage-research/scripts/analysis/new_strategy.py",
         "arbitrage-research/configs/research/new_experiment.json",
+        "arbitrage-research/experiments/catalog.json",
+        "arbitrage-research/experiments/BASELINE_MATURE/config.json",
+        "arbitrage-research/experiments/T071_D1_REPLAY/README.md",
+        "arbitrage-research/arb-study",
         "tools/windows/build.py", "tools/windows/requirements-test.txt",
         "arbitrage-research/src/arb_research/new-design.md",
         "arbitrage-research/src/arb_research/docs/design.py",
@@ -47,8 +51,9 @@ def test_unsafe_index_entries_are_rejected_even_outside_allowlist(name):
 
 
 def test_application_copy_from_actual_repository_preserves_sources(tmp_path):
-    # Include newly added tracked files during local pre-commit validation too.
-    names = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
+    # Include new source files before staging/committing, as well as tracked files.
+    names = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                                    cwd=ROOT).decode().split("\0")
     names = sorted(set(filter(None, names)) | set(distribution.FILES))
     original = (ROOT / "00-总设计文档.md").read_bytes()
     app = tmp_path / "customer"
@@ -64,6 +69,15 @@ def test_application_copy_from_actual_repository_preserves_sources(tmp_path):
                  "arbitrage-live/src/live_trader/static/index.html",
                  "arbitrage-research/src/arb_research/live/static/index.html"):
         assert b"<html" in (app / page).read_bytes().lower()
+    # The packaged live inventory is independent of local research outputs.
+    import os
+    import sys
+    env = {**os.environ, "PYTHONPATH": str(app / "arbitrage-research/src")}
+    result = subprocess.check_output([sys.executable, "-c",
+        "from arb_research.live.candidates.inventory import REGISTRY; print(len(REGISTRY['strategies']))"],
+        cwd=app, env=env, text=True)
+    assert result.strip() == "81"
+    assert (app / "arbitrage-research/src/arb_research/live/static/inventory.js").is_file()
     # Every Python package and static resource is available at the same path.
     for source, target in distribution.select_files(names):
         assert (app / target).read_bytes() == (ROOT / source).read_bytes()

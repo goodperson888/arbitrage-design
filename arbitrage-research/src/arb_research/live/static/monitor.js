@@ -278,6 +278,7 @@ function render(state) {
   renderOutcomeStats(state, "DOWN");
   renderGate(state);
   if (window.renderCandidates) window.renderCandidates(state);
+  if (window.renderInventory) window.renderInventory(state);
 
   const storage = state.storage || {};
   $("storage-status").textContent = storage.freeBytes == null
@@ -313,6 +314,7 @@ async function refresh() {
     $("status-dot").dataset.tone = "error";
     $("last-message").textContent = String(error);
     if (window.candidateConnectionLost) window.candidateConnectionLost();
+    if (window.inventoryConnectionLost) window.inventoryConnectionLost();
   }
 }
 

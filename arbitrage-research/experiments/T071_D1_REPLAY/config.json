@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "id": "T071_D1_REPLAY",
+  "title": "T071 D1冻结机会与有限倍投重放",
+  "hypothesis": "在T071原始冻结机会和盘口上复核固定1U与11级倍投；这是迁移一致性示例，不是新行情样本外验证。",
+  "engine": "entry_replay",
+  "dataset": {
+    "path": "outputs/research_tests/t071_supertrend_robustness_20261120/entries.json.gz"
+  },
+  "baseline": "FixedBoth",
+  "cases": [
+    {
+      "case_id": "FixedBoth",
+      "where": {
+        "rule": "D1",
+        "publicationLagMs": 0,
+        "delayMs": 300,
+        "odds": "gross_le_050"
+      },
+      "rounds": 1,
+      "bankroll": 100,
+      "settlement_delay_seconds": 60,
+      "fee_multiplier": 1
+    },
+    {
+      "case_id": "Martin11Both",
+      "where": {
+        "rule": "D1",
+        "publicationLagMs": 0,
+        "delayMs": 300,
+        "odds": "gross_le_050"
+      },
+      "rounds": 11,
+      "bankroll": 2047,
+      "settlement_delay_seconds": 60,
+      "fee_multiplier": 1
+    }
+  ],
+  "acceptance": {
+    "min_trades": 100,
+    "min_test_trades": 20,
+    "min_roi": 0,
+    "require_positive_test_pnl": true
+  }
+}

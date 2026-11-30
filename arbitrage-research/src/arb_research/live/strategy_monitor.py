@@ -425,6 +425,10 @@ class ResearchPaperMonitor:
         self.candidate_engine = None
         self.candidate_feed = None
         self.candidate_error: str | None = None
+        self.inventory_engine = None
+        self.inventory_indicators = None
+        self.inventory_error: str | None = None
+        self.inventory_settlements: dict[str, dict[str, Any]] = {}
         if config.candidates_enabled:
             from .candidates.engine import CandidateEngine
             from .candidates.feed import BinanceFeed
@@ -440,6 +444,22 @@ class ResearchPaperMonitor:
                     )
             except Exception as exc:
                 self.candidate_error = f"候选账户加载失败，已暂停：{type(exc).__name__}: {exc}"
+            if self.candidate_feed is not None:
+                from .candidates.inventory import InventoryEngine
+                from .candidates.inventory_indicators import InventoryIndicators
+                try:
+                    inventory_dir = config.data_dir / "candidates" / "inventory-v1"
+                    self.inventory_engine = InventoryEngine(inventory_dir, self.started_us)
+                    self.inventory_indicators = InventoryIndicators(inventory_dir / "indicators.json")
+                    self.candidate_feed.closed_bar_observer = self.inventory_indicators.accept_bar
+                    for saved in self.inventory_engine.open_markets():
+                        self.known_markets[saved["marketId"]] = LiveMarket(
+                            slug=saved["marketId"], condition_id=saved["conditionId"],
+                            start_us=saved["startUs"], end_us=saved["endUs"],
+                            token_by_outcome=saved["tokenByOutcome"], title=saved["marketId"],
+                        )
+                except Exception as exc:
+                    self.inventory_error = f"新增候选加载失败，已暂停：{type(exc).__name__}: {exc}"
         self.store.append(
             "sessions",
             {
@@ -493,6 +513,11 @@ class ResearchPaperMonitor:
     def close(self) -> None:
         if self.candidate_engine is not None:
             self.candidate_engine.close()
+        if self.inventory_engine is not None:
+            try:
+                self.inventory_engine.close()
+            except Exception as exc:
+                self.inventory_error = f"新增候选关闭失败：{type(exc).__name__}: {exc}"
         self.session.close()
         self.store.close()
 
@@ -511,6 +536,9 @@ class ResearchPaperMonitor:
         if self.candidate_engine is not None and self.candidate_feed is not None and not self.candidate_error:
             tasks.extend([asyncio.create_task(self.candidate_feed.run()),
                           asyncio.create_task(self._candidate_loop())])
+        if self.inventory_engine is not None and self.inventory_indicators is not None and not self.inventory_error:
+            tasks.extend([asyncio.create_task(self.inventory_indicators.warmup(self.config.proxy)),
+                          asyncio.create_task(self._inventory_loop())])
         if duration_seconds is not None and duration_seconds > 0:
             tasks.append(asyncio.create_task(self._duration_timer(duration_seconds)))
         try:
@@ -521,6 +549,16 @@ class ResearchPaperMonitor:
             await asyncio.gather(*tasks, return_exceptions=True)
             if self.candidate_engine is not None:
                 await asyncio.to_thread(self.candidate_engine.close)
+            if self.inventory_engine is not None:
+                try:
+                    await asyncio.to_thread(self.inventory_engine.close)
+                except Exception as exc:
+                    self.inventory_error = f"新增候选关闭失败：{type(exc).__name__}: {exc}"
+            if self.inventory_indicators is not None:
+                try:
+                    await asyncio.to_thread(self.inventory_indicators.checkpoint)
+                except Exception as exc:
+                    self.inventory_error = f"新增指标保存失败：{type(exc).__name__}: {exc}"
             self.connection_status = "stopped"
             self._write_latest_state()
             self.close()
@@ -565,6 +603,49 @@ class ResearchPaperMonitor:
                 self._record_health("ERROR", self.candidate_error)
                 return
             await asyncio.sleep(0.05)
+
+    async def _inventory_loop(self) -> None:
+        """Independent worker; shares books/Spot/official labels, never a new WS."""
+        checkpoint_grid = None
+        while not self.stop_event.is_set():
+            current_us = now_us()
+            with self._state_lock:
+                market = self.active_market
+                definition = None if market is None else {
+                    "marketId": market.market_id, "conditionId": market.condition_id,
+                    "startUs": market.start_us, "endUs": market.end_us,
+                    "tokenByOutcome": dict(market.token_by_outcome),
+                }
+                books = {}
+                if market is not None and self.connection_status == "live":
+                    for side, token in market.token_by_outcome.items():
+                        if token in self.candidate_books_initialized:
+                            asks = self._levels(token, "ASK")
+                            relevant = [x for x in asks if x.price <= Decimal(".50")] or asks[:1]
+                            books[side] = dict(asks=[[str(x.price), str(x.size)] for x in relevant],
+                                               sourceUs=self.book_source_us.get(token, 0),
+                                               receivedUs=self.book_updated_us.get(token, 0),
+                                               clockUncertaintyUs=int((market_clock.snapshot()["uncertaintyMs"] or 0) * 1000))
+                labels = dict(self.inventory_settlements)
+                feed = self.candidate_feed.snapshot()
+            try:
+                if self.candidate_feed.observer_error:
+                    raise RuntimeError(self.candidate_feed.observer_error)
+                data = self.inventory_indicators.snapshot()
+                await asyncio.to_thread(self.inventory_engine.tick, definition, books, feed, data, labels, current_us)
+                with self._state_lock:
+                    for key, label in labels.items():
+                        if self.inventory_settlements.get(key) == label:
+                            self.inventory_settlements.pop(key)
+                grid = current_us // 60_000_000
+                if grid != checkpoint_grid:
+                    await asyncio.to_thread(self.inventory_indicators.checkpoint)
+                    checkpoint_grid = grid
+            except Exception as exc:
+                self.inventory_error = f"新增候选已暂停：{type(exc).__name__}: {exc}"
+                self._record_health("ERROR", self.inventory_error)
+                return
+            await asyncio.sleep(.05)
 
     async def _duration_timer(self, duration_seconds: float) -> None:
         await asyncio.sleep(duration_seconds)
@@ -1238,6 +1319,8 @@ class ResearchPaperMonitor:
             self.ledger.settle(market, winner, received_us)
             if self.candidate_engine is not None:
                 self.candidate_settlements[market.market_id] = {"winner": winner, "receivedUs": received_us}
+            if self.inventory_engine is not None:
+                self.inventory_settlements[market.market_id] = {"winner": winner, "receivedUs": received_us}
             self.settled_markets.add(market.market_id)
 
     def _record_health(self, level: str, message: str) -> None:
@@ -1349,6 +1432,13 @@ class ResearchPaperMonitor:
                                    "enabled": self.config.candidates_enabled,
                                    "runtimeError": self.candidate_error,
                                }),
+                "candidateInventory": ({**self.inventory_engine.public_state, "runtimeError": self.inventory_error,
+                                         "indicators": {"status": self.inventory_indicators.status,
+                                                        "error": self.inventory_indicators.error}
+                                         if self.inventory_indicators is not None else {}}
+                                       if self.inventory_engine is not None else {
+                                           "enabled": False, "runtimeError": self.inventory_error,
+                                       }),
             }
 
 

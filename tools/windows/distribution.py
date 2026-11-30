@@ -19,6 +19,7 @@ FILES = {
         "arbitrage-research/scripts/monitor/run_gate_direct_monitor.mjs",
         "arbitrage-research/scripts/monitor/run_gate_low_frequency_monitor.mjs",
         "arbitrage-research/configs/research/live_paper_monitor_v1.json",
+        "arbitrage-research/src/arb_research/live/candidates/inventory_registry.json",
         "arbitrage-research/configs/research/cross_market_5m_validation_v1.json",
         "arbitrage-research/configs/research/cross_market_15m_validation_v1.json",
         "arbitrage-live/config/live.env.example",

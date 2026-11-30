@@ -32,6 +32,10 @@ class BinanceFeed:
         self.status = "starting"
         self.error = None
         self.reconnections = 0
+        # Optional observer uses the same public stream, with a separate state
+        # and error boundary. Legacy checkpoints and indicator rules stay intact.
+        self.closed_bar_observer = None
+        self.observer_error = None
         if self.path.exists():
             saved = json.loads(self.path.read_text())
             self.trends = {str(n): Supertrend(n, saved["trends"][str(n)]) for n in (10, 14)}
@@ -49,6 +53,11 @@ class BinanceFeed:
             self.indicators = {key: {**trend.push(bar), "availableUs": max(received, bar["endUs"] + 1_000_000)}
                                for key, trend in self.trends.items()}
             self.last_end = bar["endUs"]
+        if closed and self.closed_bar_observer is not None:
+            try:
+                self.closed_bar_observer(bar, received)
+            except Exception as exc:
+                self.observer_error = f"{type(exc).__name__}: {exc}"
 
     async def checkpoint(self):
         saved = {"trends": {key: trend.state for key, trend in self.trends.items()},

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Research entry point; deliberately independent from service start/stop commands.
+set -euo pipefail
+STUDY_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+STUDY_PYTHON="$STUDY_ROOT/.venv/bin/python"
+if [[ ! -x "$STUDY_PYTHON" ]]; then
+    STUDY_PYTHON="python3"
+fi
+export PYTHONPATH="$STUDY_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$STUDY_PYTHON" -m arb_research.research --root "$STUDY_ROOT" "$@"

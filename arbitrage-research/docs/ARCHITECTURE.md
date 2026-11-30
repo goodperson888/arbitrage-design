@@ -1,59 +1,48 @@
-# Arbitrage Research Architecture
+# 研究系统架构
 
-## Boundary
+本目录负责研究、采集、回放和纸上观察。同级 `arbitrage-live` 负责真实交易，`arbitrage-realtime` 负责通用实时辅助网页。离线运行不启动服务，也不修改实时策略。
 
-This project is a research and backtesting system. It must not become a live execution dependency for ArbDesk.
+## 研究流程
 
 ```text
-platform APIs / websocket
-  -> raw recordings
-  -> normalized MarketEvent NDJSON
-  -> replay state
-  -> strategy signal
-  -> simulated fill
-  -> settlement and metrics
+想法与验收条件 → 实验配置 → 冻结数据与版本 → 回放/成交/资金 → 统计报告 → 新数据复验
 ```
 
-## Layers
+## 七个职责
 
-### Contracts
+| 职责 | 实现 | 边界 |
+|---|---|---|
+| 数据与对齐 | `io.py`、`data_access/`、`research/datasets.py`、原采集/转换模块 | 保存事实、检查因果时间、独立派生缓存，不计算策略优劣 |
+| 特征 | `features/` | ATR、Supertrend、EMA、RSI、距离和概率，输入行情输出特征，不下单 |
+| 策略 | `strategies/`、兼容 `strategy.py`、配置中的cases | 决定信号/筛选/原机会选择，不替资金层决定注额 |
+| 执行模拟 | `execution/`、`orderbook.py`、`experiments/orderbook_depth.py` | 按盘口、份额/预算、价格上限和手续费计算可成交结果 |
+| 资金 | `sizing/` | 固定1U或有限倍投；预算变化必须重新调用成交模拟 |
+| 评估 | `evaluation/` | 胜率区间、收益、回撤、连亏、日统计和原时间分段 |
+| 实验管理 | `research/`、`experiments/编号/config.json` | 历史目录、配置验证、版本清单、独立结果、运行比较与复验 |
 
-`contracts/schemas/` owns versioned event schemas. Live systems and research importers should write events that match these schemas.
+固定份额增量引擎复用 `experiments/live_strategy_cache.py`。旧模块位置保留，避免为了目录美观破坏实时监控和历史脚本。新研究不直接依赖分析脚本中的函数。
 
-### IO
+## 版本与事实
 
-`arb_research.io` reads and writes line-oriented datasets and run artifacts. Large datasets should later be converted to Parquet, but NDJSON stays useful for raw append-only recording and debugging.
+原始数据不移动，原报告不重命名。`experiments/catalog.json` 从研究总索引生成，只登记已有结论。一个实验可有多个运行，每次保留配置快照、输入文件的内容指纹、源代码内容指纹、执行版本、统计与压缩成交。
 
-### Replay
+`data/derived/research` 与监控已有缓存隔离。新增文件可增量导入，迟到特征或结算修正使相应市场失效；原文件改写/删除重建研究索引；代码变更使结果缓存失效。完整运行目录通过校验后可复用，成功报告不覆盖。
 
-`arb_research.orderbook` reconstructs best quotes from either compact `PRICE_QUOTE` events or full `ORDERBOOK_SNAPSHOT` / `ORDERBOOK_DELTA` events.
+工作台默认冻结已完成UTC小时，跳过当前写入小时。运行期间输入变动或压缩文件损坏会失败。跨进程锁保护研究缓存，退出即释放，不阻塞采集。
 
-### Strategy
+## 执行语义
 
-`arb_research.strategy` contains deterministic strategy logic. A strategy should consume replay state and emit intended fills. It should not call platform APIs directly.
+抽取共用库保持 T065/T068/T070/T072/T073 原行为。预算吃单公式、两位份额取整、价格上限、手续费、结算等待和倍投清零都以冻结回归测试核对；不在结构调整中顺便改变公式。
 
-### Backtest
+两类统一适配器：
 
-`arb_research.backtest` walks events in source-time order, applies replay updates, asks the strategy for fills, then settles PnL when `SETTLEMENT` events arrive.
+- `cached_cases`：标准事件与固定份额、主动成交/报价、价格/时间/动量和盘口限制，持有至官方结算。
+- `entry_replay`：复用历史已提取机会，按实际盘口重新计算每一级资金。不能用已有机会文件模拟未提取的新参数范围。
 
-## First Supported Strategy
+其他历史实验继续用原脚本，逐步迁移。改变执行语义应更新对应版本并添加实质回归；代码指纹额外保证未手动升版本时旧结果不会被误复用。
 
-`prediction_last_window_threshold`:
+## 不扩张实时依赖
 
-- binary prediction markets;
-- UP/DOWN outcomes;
-- buy taker liquidity in the final configurable window;
-- trigger when best ask is at or above `threshold_price`;
-- reject entries above `max_entry_price`;
-- hold to settlement;
-- report win rate, breakeven win rate, and net PnL.
+新增指标模块只使用标准库。历史脚本中训练/统计所需的 NumPy 仍留在离线路径；研究入口懒加载，纸上监控热路径和订单链路不导入新工作台。客户包不包含研究文档、实验配置和数据。
 
-## Next Good Additions
-
-1. Platform backfill adapters for ended markets and settlements.
-2. Live recorders with hourly NDJSON rotation.
-3. Parquet builder and DuckDB catalog.
-4. Latency and slippage simulation.
-5. Parameter scans across threshold, remaining time, market duration, and venue.
-6. Cross-platform complete-set and resolution-fingerprint matching strategies.
-7. HTML/Markdown reports with confidence intervals and market-level diagnostics.
+常用命令与扩展方式见 [研究工作台](研究工作台.md)。

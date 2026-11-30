@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="/monitor.css">
     <script src="/monitor.js" defer></script>
     <script src="/candidates.js" defer></script>
+    <script src="/inventory.js" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main">跳到主要内容</a>
@@ -37,6 +38,7 @@
       <nav class="monitor-tabs" role="tablist" aria-label="纸上交易分组">
         <button id="tab-original" role="tab" aria-selected="true" aria-controls="panel-original" type="button">原策略监控</button>
         <button id="tab-candidates" role="tab" aria-selected="false" aria-controls="panel-candidates" tabindex="-1" type="button">候选策略 · 并行验证</button>
+        <button id="tab-inventory" role="tab" aria-selected="false" aria-controls="panel-inventory" tabindex="-1" type="button">全部候选 · 分类统计</button>
       </nav>
       <div id="panel-original" class="monitor-pane" role="tabpanel" aria-labelledby="tab-original">
       <section class="hero-grid" aria-labelledby="market-heading">
@@ -296,6 +298,39 @@
           <p>为延续历史报告，本页冻结模拟费率系数0.07：每份费用=0.07×价格×(1−价格)。这是研究估算，不是当前平台收费承诺。份额向下取整到0.01，允许预算最多剩余0.01U；纸上成交不代表真实成交。</p>
           <p>回撤按已结算净值计算。未结算持仓、待执行订单、断档与调度漏秒单列，不把未结算算输赢。规则变更须建立新版本，旧账本保留。共享观察快照、独立订单及账户日志保存在data/live_monitor/candidates/v1/。</p>
           <p id="candidate-version"></p>
+        </details>
+      </section>
+      <section id="panel-inventory" class="monitor-pane" role="tabpanel" aria-labelledby="tab-inventory" hidden>
+        <article class="panel candidate-intro">
+          <div class="panel-heading"><div><p class="section-label">T087 候选 · 新独立账本</p><h2>共享行情，各自验证</h2></div><span class="mode-badge">仅纸上交易</span></div>
+          <p>80条历史严格筛选参数＋单独标注的4／2条件候选，共81条。每条同时运行固定1U和11级倍投，UP / DOWN共享本策略的资金与进度。这里从启用时开始统计，历史回测收益没有写入新账户。</p>
+          <p id="inventory-health" role="status">正在读取新增候选</p>
+          <p id="inventory-coverage" class="candidate-note">等待覆盖记录</p>
+          <div id="inventory-error" class="error-banner" role="alert" hidden></div>
+        </article>
+        <div id="inventory-categories" class="monitor-tabs inventory-categories" role="tablist" aria-label="候选策略分类"></div>
+        <div id="inventory-group-panel" role="tabpanel" aria-label="全部分类">
+          <div class="candidate-toolbar inventory-controls">
+            <fieldset><legend>所有账户同时运行；切换仅影响展示</legend><label><input type="radio" name="inventory-sizing" value="martin11" checked> 11级倍投</label><label><input type="radio" name="inventory-sizing" value="fixed"> 固定1U</label></fieldset>
+            <label>搜索策略<input id="inventory-search" type="search" placeholder="例如 N4H2、D1、EMA"></label>
+            <label>排序<select id="inventory-sort"><option value="default">策略顺序</option><option value="pnl">已结算收益</option><option value="fills">成交次数</option><option value="streak">连续段最长连亏</option></select></label>
+          </div>
+          <article class="panel">
+            <h2 id="inventory-count">全部候选</h2>
+            <p class="candidate-note">各账户虚拟本金2047U。表中收益均含模拟费用；持仓尚未结算时只展示投入，不预判输赢。重叠策略收益不能相加当作一个组合收益。横向滚动可查看全部列；点击策略查看规则与订单。</p>
+            <div class="table-scroll" tabindex="0" aria-label="候选账户统计表，可横向滚动"><table class="candidate-table inventory-table"><thead><tr><th>策略 / 规则</th><th>成交 / 胜负</th><th>胜率</th><th>赢单重置轮收益</th><th>断档中断轮收益</th><th>未完成轮已结算</th><th>已结算总收益</th><th>最长连亏<br>连续段 / 跨断档</th><th>下一注 / 最大注</th><th>未成交</th><th>当前状态</th></tr></thead><tbody id="inventory-rows"><tr><td colspan="11">等待新账户</td></tr></tbody></table></div>
+          </article>
+          <article id="inventory-detail" class="panel" hidden aria-labelledby="inventory-detail-title"><h2 id="inventory-detail-title" tabindex="-1"></h2><div id="inventory-detail-body"></div></article>
+        </div>
+        <details class="panel candidate-rules"><summary>成交、轮次、历史筛选与存储口径</summary>
+          <p>每条沿用自己的方向、价格和剩余时间窗口。历史分组中的重复对照仍各自保留，不代表81种独立信号。4／2在连续数据段内未到11连亏，但跨断档账本曾有11连亏，因此明确列为条件候选。</p>
+          <p>所有新账户使用同一份实时盘口和Binance Spot；多周期指标由同一连接的已收盘K线增量计算。初次启动会拉取公开K线预热。指标须实际收到且未过期，时钟校验不可用或盘口来源、接收任一超过2秒，暂停新单。</p>
+          <p>每秒判断，先找到1U能成交的首个机会，再按当前注额检查深度；模拟300毫秒后逐档重新计算份额、VWAP、最坏成交价和滑点。价格上限内不足完整预算则不成交，不把之后更好的盘口补作原单。份额步长0.01；预算余量最多0.01U。各账户独立假设成交，不共同扣减盘口流动性。</p>
+          <p>模拟手续费沿用历史研究公式：每份0.07×价格×(1−价格)，并非当前平台实际费率。纸上模型没有交易所排队、撮合确认或隐藏流动性，不能等同实盘成交保证。</p>
+          <p>11档为1、2、4…1024U；赢一笔后重置1U，第11笔仍亏记为失败轮，余额不足下一注停止。赢单重置并不保证整轮赚钱。有限跟随窗口用完仍保留加仓档位等下个信号，只有赢单、失败轮或该规则规定的断档重置才结束一轮。</p>
+          <p>已结算总收益＝赢单重置轮＋断档中断轮＋失败轮＋余额停止轮＋未完成轮已结算损益；未结算持仓投入另列。连续段与跨断档连亏同时保留，任何断档损失都不会删除。市场官方结算收到且结束至少60秒后释放资金。</p>
+          <p>新账本与每秒共享压缩快照独立保存在data/live_monitor/candidates/inventory-v1/；原策略、旧六候选及其历史目录继续保留。规则指纹不匹配会暂停新增模块，避免覆盖历史。</p>
+          <p id="inventory-version"></p>
         </details>
       </section>
       <div id="error-banner" class="error-banner" role="alert" hidden></div>
