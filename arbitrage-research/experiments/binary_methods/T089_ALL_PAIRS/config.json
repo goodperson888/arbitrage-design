@@ -1,0 +1,14 @@
+{
+  "id": "T089",
+  "title": "全部81个候选的两两组合验证",
+  "profiles": ["main", "delay1000"],
+  "sizing": ["fixed", "martin11"],
+  "capitalPerLeg": 2047,
+  "totalCapital": 4094,
+  "feeCoefficient": 0.07,
+  "timezone": "Asia/Jakarta",
+  "minimumTradesPerLeg": 20,
+  "selection": "positive fixed and martingale in both delays, zero depth conflicts/failures/stops, distinct leg executions; then compare drawdown",
+  "periodBoundariesUs": [1788278400000000, 1788624000000000],
+  "periodMeaning": "frozen T077 calendar boundaries; contributions of continuous full-run accounts, no reset"
+}

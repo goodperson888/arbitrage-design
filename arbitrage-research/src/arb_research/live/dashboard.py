@@ -8,6 +8,10 @@ import socket
 from pathlib import Path
 import threading
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlsplit
+
+from .combinations import CombinationObserver
+from .candidates.rulebook import build_rulebook
 
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -77,20 +81,50 @@ class DashboardServer:
         host: str = "127.0.0.1",
         port: int = 8765,
         gate_state_path: Path | None = None,
+        inventory_journal: Path | None = None,
     ) -> None:
         self.state_provider = state_provider
         self.host = host
         self.port = port
         self.gate_state_path = gate_state_path
+        # Built once for display; no extra per-tick work or journal changes.
+        self._inventory_rules = json.dumps(build_rulebook(), ensure_ascii=False).encode()
+        self.combinations = None
+        if inventory_journal is not None:
+            from .candidates.inventory import FINGERPRINT, REGISTRY
+            self.combinations = CombinationObserver(inventory_journal, REGISTRY['strategies'], FINGERPRINT)
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
         provider = self.state_provider
         gate_state_path = self.gate_state_path
+        observer = self.combinations
+        inventory_rules = self._inventory_rules
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler contract.
+                url = urlsplit(self.path)
+                if url.path == "/api/inventory-rules":
+                    self._send(inventory_rules, "application/json")
+                    return
+                if url.path == "/api/combinations":
+                    if observer is None:
+                        self._send(json.dumps({"meta": {"status": "disabled"}, "rows": [], "total": 0}).encode(), "application/json")
+                        return
+                    args = parse_qs(url.query, keep_blank_values=True)
+                    value = lambda key, default="": args.get(key, [default])[0]
+                    try:
+                        payload = observer.query(sizing=value("sizing", "martin11"), mode=value("mode", "reverse"),
+                            sort=value("sort", "offsetRate"), search=value("search"), rule=value("rule"), peer=value("peer"),
+                            offset=int(value("offset", "0")), limit=int(value("limit", "30")),
+                            favorites=set(value("favorites").split(",")) if "favorites" in args else None,
+                            pair=value("pair"), since=max(0, int(value("since", "0"))))
+                    except (ValueError, KeyError) as exc:
+                        self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
+                        return
+                    self._send(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(), "application/json")
+                    return
                 if self.path == "/favicon.ico":
                     self.send_response(204)
                     self.end_headers()
@@ -108,7 +142,7 @@ class DashboardServer:
                     self._send(json.dumps(payload, ensure_ascii=False).encode(), "application/json")
                     return
                 name = "index.html" if self.path in {"/", "/index.html"} else self.path.lstrip("/")
-                if name not in {"index.html", "monitor.css", "monitor.js", "candidates.js", "inventory.js"}:
+                if name not in {"index.html", "monitor.css", "monitor.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js"}:
                     self.send_error(404)
                     return
                 path = STATIC_DIR / name
@@ -119,8 +153,8 @@ class DashboardServer:
                 }[path.suffix]
                 self._send(path.read_bytes(), content_type)
 
-            def _send(self, body: bytes, content_type: str) -> None:
-                self.send_response(200)
+            def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
+                self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
@@ -142,8 +176,12 @@ class DashboardServer:
             Path(os.environ["ARB_WEB_READY_FILE"]).write_text(str(self.port), encoding="ascii")
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
+        if observer is not None:
+            observer.start()
 
     def stop(self) -> None:
+        if self.combinations is not None:
+            self.combinations.stop()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()

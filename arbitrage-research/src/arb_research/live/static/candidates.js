@@ -10,8 +10,8 @@
   const stamp = (us) => us ? new Date(Number(us) / 1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "—";
   let latest = null;
   let sizing = "fixed";
-  const tabs = [get("tab-original"), get("tab-candidates"), get("tab-inventory")];
-  const hashes = ["#original", "#candidates", "#inventory"];
+  const tabs = [get("tab-original"), get("tab-candidates"), get("tab-inventory"), get("tab-combinations")];
+  const hashes = ["#original", "#candidates", "#inventory", "#combinations"];
   function selectTab(index, focus = false) {
     tabs.forEach((tab, i) => {
       tab.setAttribute("aria-selected", String(i === index));
@@ -21,6 +21,7 @@
     if (focus) tabs[index].focus();
     if (index !== 1) hideHelp();
     history.replaceState(null, "", hashes[index]);
+    window.dispatchEvent(new CustomEvent("monitor-tab-change"));
   }
   tabs.forEach((tab, index) => {
     tab.addEventListener("click", () => selectTab(index));

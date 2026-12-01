@@ -1691,6 +1691,65 @@
       "aliases": [],
       "origin": "historical-index",
       "runnable": false
+    },
+    {
+      "id": "T088",
+      "title": "连续后反买与同向跟随互补组合",
+      "scope": "当前3条反买乘16条跟随，固定1U和每腿独立11档；组合4094U、每腿2047U，单腿同总资金保留半数现金；对齐执行与结算时点，审计合计深度、配对份数、资金占用及轮次",
+      "dataset": "冻结T079/T083/T086，2026-08-21至10-03雅加达时间、3510相邻目标市场、57片段；456原账户核对，48组合、三种延迟与四种分段共1152场景，非新增样本外",
+      "status": "固定22/48盈利、倍投48/48名义盈利，回撤低于两单腿分别0/1组；倍投14组有深度冲突。反7连＋跟6/5主净+107.52U、回撤30.05U，仅比单腿少0.94U；跟6/3固定净+11.87U、倍投+96.23U。两组后段固定仍负且样本少；反5连＋跟5/1主净+1958.00U但1秒−1533.12U，不能稳定对冲，不改实时策略",
+      "reports": [
+        {
+          "title": "结果解读",
+          "path": "experiments/binary_methods/outputs/T088/20261201T090506847866Z/结果解读.md",
+          "exists": true
+        },
+        {
+          "title": "全部矩阵与轮次",
+          "path": "experiments/binary_methods/outputs/T088/20261201T090506847866Z/跟随与反买互补组合验证.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "experiments/binary_methods/T088_FOLLOW_REVERSE/plan.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
+    },
+    {
+      "id": "T089",
+      "title": "全部81条候选两两组合验证",
+      "scope": "3240对、固定1U/独立11档、300ms/1秒；总4094U每腿2047U；复现旧T070—T074资金链，读取近期冻结账本，检查共同深度、真实结算时点回撤、完成轮/尾部与统一日期贡献",
+      "dataset": "同一2026-08-21至10-03旧历史，3752覆盖市场与3510相邻目标；324原账户核对、12960场景、112项相关测试；去重2424种执行组合；非新增样本外，分段不重置账户",
+      "status": "固定主/1秒正2236/2121对，倍投3081/2638对；两延迟回撤均低于各单腿0对。943对满足基本筛选、482对后段均正但不能视为有效策略；新增四种观察配法，D1＋1分钟翻转/1小时EMA固定+34.48U、倍投+54.72U、1秒+42.05U；深度冲突保留，旧缺口行为保留，不部署",
+      "reports": [
+        {
+          "title": "结果解读与四种配法",
+          "path": "experiments/binary_methods/outputs/T089/20261201T093959773617Z/结果解读.md",
+          "exists": true
+        },
+        {
+          "title": "家族汇总与总报告",
+          "path": "experiments/binary_methods/outputs/T089/20261201T093959773617Z/全部候选配对组合总报告.md",
+          "exists": true
+        },
+        {
+          "title": "全部3240对",
+          "path": "experiments/binary_methods/outputs/T089/20261201T093959773617Z/全部配对矩阵.md",
+          "exists": true
+        },
+        {
+          "title": "冻结计划",
+          "path": "experiments/binary_methods/T089_ALL_PAIRS/plan.md",
+          "exists": true
+        }
+      ],
+      "aliases": [],
+      "origin": "historical-index",
+      "runnable": false
     }
   ]
 }

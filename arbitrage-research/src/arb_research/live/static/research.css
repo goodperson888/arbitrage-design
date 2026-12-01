@@ -1,0 +1,67 @@
+/* Inventory and combinations share controls, expandable rows and theme tokens.
+   Base panels, tables and colors live in monitor.css. No external runtime CSS. */
+.inventory-categories { margin-block: 4px 12px; }
+.inventory-categories button { padding: 8px 12px; font-size: 13px; }
+.inventory-controls, .research-controls { margin-bottom: 12px; align-items: end; justify-content: flex-start; }
+.inventory-controls > label, .research-controls > label { display: grid; gap: 6px; font-size: 13px; color: var(--color-secondary-text); max-width: 100%; }
+.inventory-controls input[type="search"], .inventory-controls select,
+.research-controls input[type="search"], .research-controls select { min-height: 44px; width: 100%; padding: 8px 12px; border: 1px solid var(--color-border); border-radius: 8px; color: var(--color-foreground); background: var(--color-surface); font: inherit; max-width: 280px; }
+.research-controls .research-check { display: flex; align-items: center; }
+.inventory-table { min-width: 1550px; }
+.inventory-table, .combination-table { font-variant-numeric: tabular-nums; }
+.inventory-table > thead th:first-child, .inventory-table > tbody > tr > th:first-child { min-width: 210px; max-width: 270px; }
+.inventory-table > tbody > tr:not(.detail-row) > td:last-child { min-width: 200px; max-width: 280px; }
+.inventory-sub { display: block; margin-top: 5px; color: var(--color-secondary-text); font-size: 12px; font-weight: 400; line-height: 1.6; }
+.inventory-rule, .combination-rule { border: 0; border-bottom: 1px dotted var(--color-primary); padding: 8px 0; min-height: 44px; background: transparent; color: var(--color-primary); font: inherit; text-align: left; cursor: pointer; }
+.inventory-rule:hover, .combination-rule:hover { text-decoration: underline; }
+.row-chevron { display: inline-block; margin-right: 7px; font-size: 20px; transition: transform 160ms ease; }
+[aria-expanded="true"] > .row-chevron { transform: rotate(90deg); }
+.is-expanded { background: var(--color-surface-raised); }
+.detail-row > td { padding: 0; }
+.row-detail { position: sticky; left: 0; width: min(1100px, calc(100vw - 100px)); padding: var(--space-2xl); background: var(--color-surface-raised); border-left: 3px solid var(--color-accent); white-space: normal; }
+.row-detail p, #inventory-version { overflow-wrap: anywhere; }
+.row-detail h3 { margin-top: 0; }
+.row-detail .table-scroll { max-width: 100%; }
+.inventory-rule:focus-visible, .combination-rule:focus-visible,
+.inventory-controls input:focus-visible, .inventory-controls select:focus-visible,
+#panel-inventory .table-scroll:focus-visible, #panel-combinations :is(button,input,select,.table-scroll):focus-visible { outline: 3px solid var(--color-accent); outline-offset: 3px; }
+#panel-inventory > *, #inventory-group-panel, #inventory-group-panel > *, #panel-combinations > * { min-width: 0; }
+#panel-combinations [aria-pressed="true"] { color: var(--color-primary); border-color: var(--color-primary); }
+.combination-table { min-width: 1660px; }
+.combination-table > tbody > tr > th { min-width: 270px; max-width: 340px; }
+.combination-table > tbody > tr > td { min-width: 95px; }
+.research-pagination { display: flex; justify-content: flex-end; gap: var(--space-lg); margin-top: var(--space-xl); }
+.research-pagination button, .research-favorite, .detail-scope button { min-height: 44px; padding: 8px 12px; color: var(--color-foreground); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 8px; font: inherit; cursor: pointer; }
+.research-favorite[aria-pressed="true"] { color: var(--color-primary); border-color: var(--color-primary); }
+#panel-combinations button:disabled { opacity: .5; cursor: default; }
+.detail-scope { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.research-badge { display: inline-block; padding: 3px 7px; margin: 3px 3px 0 0; border: 1px solid var(--color-border); border-radius: 5px; font-size: 12px; color: var(--color-secondary-text); white-space: nowrap; }
+.research-badge.warning { color: var(--color-warning); }
+.research-positive { color: var(--color-success); }
+.research-negative { color: var(--color-danger); }
+.combination-chart { width: 100%; height: auto; max-height: 240px; border: 1px solid var(--color-border); border-radius: 8px; }
+.chart-legend { display: flex; flex-wrap: wrap; gap: 20px; font-size: 13px; }
+.chart-legend .leg-a { color: var(--color-primary); }
+.chart-legend .leg-b { color: var(--color-accent); }
+.chart-legend .combined { color: var(--color-success); }
+.strategy-entry-rules { margin-block: 20px; }
+.entry-rule-table { width: 100%; min-width: 0; table-layout: fixed; }
+.entry-rule-table caption { color: var(--color-secondary-text); text-align: left; font-size: 13px; padding-block: 0 10px; }
+.entry-rule-table th, .entry-rule-table td { white-space: normal; overflow-wrap: anywhere; line-height: 1.7; vertical-align: top; text-align: left; }
+.entry-rule-table th { width: 140px; }
+.rules-shared { margin-block: 16px 24px; padding: 12px; border: 1px solid var(--color-border); border-radius: 8px; }
+.rules-shared > summary { cursor: pointer; min-height: 44px; padding-block: 10px; color: var(--color-primary); }
+.rules-shared > summary:focus-visible, .rules-retry:focus-visible { outline: 3px solid var(--color-accent); outline-offset: 3px; }
+.rules-warning { color: var(--color-warning); }
+.rules-retry { min-height: 44px; margin-left: 8px; padding: 8px; background: var(--color-surface); color: var(--color-primary); border: 1px solid var(--color-border); border-radius: 8px; cursor: pointer; font: inherit; }
+@media (max-width: 600px) {
+  .inventory-controls, .research-controls { align-items: stretch; }
+  .inventory-controls > label, .research-controls > label { flex: 1 1 140px; padding-right: 0; }
+  .inventory-controls input[type="search"], .inventory-controls select, .research-controls input[type="search"], .research-controls select { max-width: none; font-size: 16px; }
+  .inventory-categories { gap: 6px; }
+  .row-detail { width: calc(100vw - 56px); padding: var(--space-lg); }
+  .entry-rule-table th { width: 84px; }
+  .entry-rule-table th, .entry-rule-table td { padding: 10px 6px; }
+  .rules-shared { padding: 8px; }
+}
+@media (prefers-reduced-motion: reduce) { .row-chevron { transition: none; } }

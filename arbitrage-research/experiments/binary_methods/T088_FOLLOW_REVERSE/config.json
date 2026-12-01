@@ -1,0 +1,22 @@
+{
+  "id": "T088",
+  "title": "连续后反买与同向跟随互补组合",
+  "source": "T087 realtime follow/reverse definitions, frozen T079/T083/T086 executions",
+  "profiles": ["main", "delay1000", "candleLag5"],
+  "splits": ["all", "train", "validation", "test"],
+  "sizing": ["fixed", "martin11"],
+  "capitalPerLeg": 2047,
+  "totalCapital": 4094,
+  "feeCoefficient": 0.07,
+  "timezone": "Asia/Jakarta",
+  "primaryPairs": [
+    ["T079_R5", "T083_F5_60"],
+    ["T079_R5", "T086_N5H2_60"],
+    ["T079_R5", "T086_N5H5_60"],
+    ["T079_R6", "T083_F6_60"],
+    ["T079_R6", "T086_N6H2_60"],
+    ["T079_R6", "T086_N6H5_60"],
+    ["T079_R5", "T086_N4H2_60"],
+    ["T079_R5", "T082_F2"]
+  ]
+}

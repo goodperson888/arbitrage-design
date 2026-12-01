@@ -79,6 +79,7 @@ async def run(args: argparse.Namespace) -> None:
         args.host,
         args.port,
         gate_state_path=(data_root or ROOT / "data") / "gate_monitor/state/latest.json",
+        inventory_journal=data_dir / "candidates" / "inventory-v1" / "accounts.ndjson",
     )
     dashboard.start()
     monitor.dashboard_url = f"http://{args.host}:{dashboard.port}/"

@@ -279,6 +279,7 @@ function render(state) {
   renderGate(state);
   if (window.renderCandidates) window.renderCandidates(state);
   if (window.renderInventory) window.renderInventory(state);
+  if (window.renderCombinations) window.renderCombinations(state);
 
   const storage = state.storage || {};
   $("storage-status").textContent = storage.freeBytes == null

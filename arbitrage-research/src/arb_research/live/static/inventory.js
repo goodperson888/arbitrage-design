@@ -6,7 +6,8 @@
   const num = (v, digits = 2) => v == null ? "—" : Number(v).toLocaleString("zh-CN", { maximumFractionDigits: digits });
   const money = (v) => v == null ? "—" : `${Number(v) >= 0 ? "+" : ""}${num(v, 3)}U`;
   const stamp = (us) => us ? new Date(Number(us) / 1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "—";
-  let latest, group = "all", sizing = "martin11", selected = null, renderedGroups = "", renderedRows = "", renderedDetail = "";
+  let latest, group = "all", sizing = "martin11", renderedGroups = "", renderedRows = "";
+  const expanded = new Set();
   const labels = { ACCOUNT_STARTED: "账户启用", ATTEMPT: "提交", FILLED: "成交", NO_FILL: "未成交", RESIZE_REJECTED: "金额深度不足", SETTLED: "结算", DATA_GAP: "数据断档", TRIGGER_SEEN: "触发信号", WINDOW_ENDED: "跟随窗口结束", BANKROLL_STOP: "余额停止" };
 
   function chooseGroup(key, focus = false) {
@@ -20,7 +21,6 @@
         if (focus) button.focus();
       }
     });
-    selected = null;
     if (latest) render(latest);
   }
 
@@ -46,43 +46,21 @@
   $("inventory-rows").addEventListener("click", (e) => {
     const button = e.target.closest("button[data-rule]");
     if (!button) return;
-    selected = button.dataset.rule;
-    renderDetail(latest.candidateInventory);
-    $("inventory-detail-title").focus();
+    const rule = button.dataset.rule;
+    if (expanded.has(rule)) expanded.delete(rule); else expanded.add(rule);
+    if (latest) render(latest);
   });
 
-  function ruleText(d) {
-    if (["window", "engulfing"].includes(d.mode)) {
-      const trigger = d.mode === "engulfing" ? "首次换向且实体吞没前根" : `首次连续${d.threshold}局同向（此前一局反向）`;
-      return `${trigger}后${d.reverse ? "反买" : "跟随"}触发方向，${d.horizon ? `最多${d.horizon}局` : "持续到赢一次"}；窗口中一直使用触发时的方向，赢一单停止等待下次信号。窗口按连续市场时间计数，未成交也会消耗局数。`;
-    }
-    const trend = `${d.timeframe}分钟Supertrend ATR${d.period}×${d.factor}`;
-    const mode = {
-      S1: `${trend}真实翻转，翻多选UP、翻空选DOWN。`,
-      F: `${trend}真实翻转后选同向。`,
-      P: `${trend}已确认方向，线上UP、线下DOWN。`,
-      C: `${trend}方向与1分钟同倍数Supertrend真实翻转一致。`,
-      D1: `|Spot－本场Binance开盘价| ÷ [1分钟ATR${d.period} × √(剩余秒数÷60)] ≥1；高于开盘选UP，低于选DOWN。`,
-      S3: `距离时间分数≥1，再要求${trend}方向一致。距离分母使用本参数的ATR${d.period}。`,
-      S13: "距离时间分数≥1，并且Supertrend真实翻转方向一致。",
-      A5: "ln(Spot÷本场Binance开盘价) ÷ (1分钟ATR14÷Spot) ≥1买UP，≤−1买DOWN。",
-      A6: "ln(Spot÷本场Binance开盘价) ÷ (1分钟ATR14÷Spot) ≥1.5买UP，≤−1.5买DOWN。",
-      A7: "本场最近60秒Spot对数变动 ÷ (1分钟ATR14÷Spot)，达到±1时选择同向。",
-    }[d.mode];
-    return `${mode || d.mode}${d.emaMinutes ? ` 叠加${d.emaMinutes}分钟EMA20方向过滤，只检查首个可成交机会，不在同场另找更好的EMA时点。` : ""}`;
-  }
-
-  function renderDetail(c) {
+  function detailMarkup(c, selected) {
     const a = (c.accounts || []).find((x) => x.rule === selected && x.sizing === sizing);
     const d = (c.definitions || []).find((x) => x.id === selected);
-    $("inventory-detail").hidden = !a || !d;
-    if (!a || !d) return;
-    $("inventory-detail-title").textContent = `${d.name} · ${sizing === "fixed" ? "固定1U" : "11级倍投"}`;
+    if (!a || !d) return "";
     const h = d.historical || {}, p = a.position, up = a.byOutcome.UP, down = a.byOutcome.DOWN;
     const events = (c.recentEvents || []).filter((e) => e.accountId === a.id).reverse().slice(0, 12);
-    const detail = `<p>${esc(ruleText(d))}</p>
-      <p>入场卖一${d.askMin}–${d.askMax}${d.strictCap ? "（严格小于上限）" : "（含上限）"}；剩余${d.maxRemaining}–${d.minRemaining}秒。已收盘指标至少延后${d.lagMs}ms且实际收到后使用。</p>
-      <p>断档：${d.gapReset ? "结束未完成轮并回到1U，损失计入断档中断轮" : "保留原加仓档位与轮次损益"}。UP / DOWN共享本账户；账户启用：${stamp(a.startedUs)}。</p>
+    return `<section class="row-detail" aria-label="${esc(d.name)}详情"><h3>${esc(d.name)} · ${sizing === "fixed" ? "固定1U" : "11级倍投"}</h3>
+      ${window.InventoryRules.rule(d.id, c.fingerprint)}
+      ${window.InventoryRules.shared(sizing, c.fingerprint, `inventory:${d.id}`)}
+      <p>UP / DOWN共享本账户；账户启用：${stamp(a.startedUs)}。</p>
       <div class="table-scroll"><table class="candidate-table"><tbody>
       <tr><th>收益核对</th><td>赢单重置 ${money(a.completedPnl)} ＋ 断档 ${money(a.gapPnl)} ＋ 失败轮 ${money(a.failurePnl)} ＋ 余额停止 ${money(a.stopPnl)} ＋ 未完成已结算 ${money(a.unfinishedPnl)} ＝ ${money(a.pnl)}</td></tr>
       <tr><th>轮次</th><td>赢单重置${a.completedRounds}轮，其中整轮仍亏${a.negativeWinCycles}轮；断档中断${a.gapRounds}轮；11档失败${a.capLossCycles}轮</td></tr>
@@ -92,8 +70,7 @@
       <tr><th>历史筛选参考</th><td>${num(h.n, 0)}笔 · 历史净收益${money(h.netPnl)} · 连续段最长连亏${h.maxSegmentLosses} / 跨断档${h.maxLosses}。仅为历史参数筛选，未计入上表新统计。</td></tr>
       </tbody></table></div>
       <p>当前原因：${esc(a.reason)}</p>
-      <div class="table-scroll"><table class="candidate-table"><thead><tr><th>北京时间</th><th>最近事件</th><th>方向 / 市场</th><th>数值 / 原因</th></tr></thead><tbody>${events.length ? events.map((e) => `<tr><td>${stamp(e.atUs)}</td><td>${esc(labels[e.type] || e.type)}</td><td>${esc(e.side || "—")}<br>${esc(e.marketId || "—")}</td><td>${e.pnl != null ? money(e.pnl) : e.vwap != null ? `VWAP ${num(e.vwap, 4)} · 滑点${num(e.slippage, 4)}` : esc(e.reason || (e.budget ? `${e.budget}U` : "—"))}</td></tr>`).join("") : '<tr><td colspan="4">暂无本账户最近事件；完整记录保存在独立账本。</td></tr>'}</tbody></table></div>`;
-    if (detail !== renderedDetail) { $("inventory-detail-body").innerHTML = detail; renderedDetail = detail; }
+      <div class="table-scroll"><table class="candidate-table"><thead><tr><th>北京时间</th><th>最近事件</th><th>方向 / 市场</th><th>数值 / 原因</th></tr></thead><tbody>${events.length ? events.map((e) => `<tr><td>${stamp(e.atUs)}</td><td>${esc(labels[e.type] || e.type)}</td><td>${esc(e.side || "—")}<br>${esc(e.marketId || "—")}</td><td>${e.pnl != null ? money(e.pnl) : e.vwap != null ? `VWAP ${num(e.vwap, 4)} · 滑点${num(e.slippage, 4)}` : esc(e.reason || (e.budget ? `${e.budget}U` : "—"))}</td></tr>`).join("") : '<tr><td colspan="4">暂无本账户最近事件；完整记录保存在独立账本。</td></tr>'}</tbody></table></div></section>`;
   }
 
   function render(state) {
@@ -123,17 +100,20 @@
     $("inventory-count").textContent = `${groups[group]} · ${sizing === "fixed" ? "固定1U" : "11级倍投"} · ${shown.length}条${shown.some((a) => a.stopped) ? " · 有余额停止账户" : ""}`;
     const rows = shown.map((a) => {
       const d = specs.get(a.rule), p = a.position;
-      return `<tr><th><button type="button" class="inventory-rule" data-rule="${esc(a.rule)}">${esc(a.name)}</button><span class="inventory-sub">${esc(a.rule)}${d.classification === "strict" ? "" : d.study === "T086" && d.threshold === 4 && d.horizon === 2 ? " · 条件候选" : ""}<br>卖一${d.askMin}–${d.askMax} · 余${d.maxRemaining}–${d.minRemaining}s</span></th><td>${a.fills}笔<br>${a.wins}胜 / ${a.losses}负</td><td>${a.winRate == null ? "—" : `${num(a.winRate * 100, 1)}%`}</td><td>${money(a.completedPnl)}<br><span class="inventory-sub">${a.completedRounds}轮</span></td><td>${money(a.gapPnl)}</td><td>${money(a.unfinishedPnl)}</td><td>${money(a.pnl)}</td><td>${a.maxSegmentLossStreak} / ${a.maxLossStreak}</td><td>${num(a.nextBudget)}U<br>${num(a.maxBudget)}U</td><td>${a.noFills}</td><td>${a.stopped ? "余额停止" : p ? `持有${esc(p.side)} · ${num(p.cost)}U` : a.pending ? "待执行" : "等待信号"}<span class="inventory-sub">${esc(error ? "模块暂停" : a.reason)}</span></td></tr>`;
+      const open = expanded.has(a.rule), detailId = `inventory-detail-${a.rule}`;
+      return `<tr class="${open ? "is-expanded" : ""}"><th scope="row"><button type="button" class="inventory-rule" data-rule="${esc(a.rule)}" aria-expanded="${open}" aria-controls="${esc(detailId)}"><span class="row-chevron" aria-hidden="true">›</span>${esc(a.name)}</button><span class="inventory-sub">${esc(a.rule)}${d.classification === "strict" ? "" : d.study === "T086" && d.threshold === 4 && d.horizon === 2 ? " · 条件候选" : ""}<br>卖一${d.askMin}–${d.askMax} · 余${d.maxRemaining}–${d.minRemaining}s</span></th><td>${a.fills}笔<br>${a.wins}胜 / ${a.losses}负</td><td>${a.winRate == null ? "—" : `${num(a.winRate * 100, 1)}%`}</td><td>${money(a.completedPnl)}<br><span class="inventory-sub">${a.completedRounds}轮</span></td><td>${money(a.gapPnl)}</td><td>${money(a.unfinishedPnl)}</td><td>${money(a.pnl)}</td><td>${a.maxSegmentLossStreak} / ${a.maxLossStreak}</td><td>${num(a.nextBudget)}U<br>${num(a.maxBudget)}U</td><td>${a.noFills}</td><td>${a.stopped ? "余额停止" : p ? `持有${esc(p.side)} · ${num(p.cost)}U` : a.pending ? "待执行" : "等待信号"}<span class="inventory-sub">${esc(error ? "模块暂停" : a.reason)}</span></td></tr><tr id="${esc(detailId)}" class="detail-row" ${open ? "" : "hidden"}><td colspan="11">${open ? detailMarkup(c, a.rule) : ""}</td></tr>`;
     }).join("") || '<tr><td colspan="11">没有匹配账户</td></tr>';
     if (rows !== renderedRows) {
-      const focusedRule = $("inventory-rows").contains(document.activeElement) ? document.activeElement.dataset.rule : null;
+      const active = $("inventory-rows").contains(document.activeElement) ? document.activeElement : null;
+      const focusedRule = active?.dataset.rule, focusedSummary = active?.dataset.rulesSummary;
       $("inventory-rows").innerHTML = rows;
       renderedRows = rows;
       if (focusedRule) [...$("inventory-rows").querySelectorAll("button[data-rule]")].find((b) => b.dataset.rule === focusedRule)?.focus({ preventScroll: true });
+      if (focusedSummary) [...$("inventory-rows").querySelectorAll("summary[data-rules-summary]")].find((s) => s.dataset.rulesSummary === focusedSummary)?.focus({ preventScroll: true });
     }
-    renderDetail(c);
     $("inventory-version").textContent = c.version ? `版本：${c.version} · 指纹：${c.fingerprint}` : "";
   }
   window.renderInventory = render;
+  window.addEventListener("inventory-rules-updated", () => { if (latest) render(latest); });
   window.inventoryConnectionLost = () => { $("inventory-health").textContent = "页面连接中断，表格为上次收到的状态。"; };
 })();

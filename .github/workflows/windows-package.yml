@@ -46,6 +46,11 @@ jobs:
           arbitrage-research/tests/test_candidate_stress.py
           arbitrage-research/tests/test_candidate_inventory.py
           arbitrage-research/tests/test_inventory_indicators.py
+          arbitrage-research/tests/test_inventory_rulebook.py
+          arbitrage-research/tests/test_live_combinations.py
+          arbitrage-research/tests/test_portfolio.py
+          arbitrage-research/tests/test_portfolio_inventory.py
+          arbitrage-research/tests/test_portfolio_participation.py
           arbitrage-research/tests/test_orderbook_depth.py
           arbitrage-research/tests/test_dashboard.py
           arbitrage-research/tests/test_research_kernels.py
