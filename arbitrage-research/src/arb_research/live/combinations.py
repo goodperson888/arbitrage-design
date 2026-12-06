@@ -13,6 +13,9 @@ from pathlib import Path
 import threading
 from time import perf_counter
 
+from .paper_analytics import (DAY_US, account_status, equity_curve, filter_rows,
+                              loss_runs, paginate, sample_curve)
+
 
 VERSION = "combinations-v1"
 PAIR_CAPITAL = D(4094)  # Two original paper accounts, each funded with 2047U.
@@ -130,6 +133,8 @@ class CombinationIndex:
         self.pairs = {(sizing, a, b): Pair() for sizing in ("fixed", "martin11")
                       for a, b in combinations(self.rules, 2)}
         self.accounts, self.trades = {}, defaultdict(dict)
+        self.account_metadata, self.account_first = {}, {}
+        self.gaps, self.failure_events = defaultdict(set), defaultdict(list)
         self.fingerprint = expected_fingerprint
         self.first_us = self.last_us = None
         self.pending_at, self.dirty = None, set()
@@ -161,8 +166,21 @@ class CombinationIndex:
         if rule not in self.definitions or sizing not in ("fixed", "martin11"):
             raise ValueError("组合观察发现未知策略或账本")
         previous = self.accounts.get((sizing, rule), {})
-        fields = ("maxDrawdown", "capLossCycles", "stopped", "maxLossStreak")
-        if any(previous.get(k, 0) != a.get(k, 0) for k in fields):
+        account_key = sizing, rule
+        self.account_first[account_key] = min(self.account_first.get(account_key, at), at)
+        if isinstance(row.get("metadata"), dict):
+            self.account_metadata[account_key] = {**self.account_metadata.get(account_key, {}), **row["metadata"]}
+        if row.get("type") == "DATA_GAP":
+            self.gaps[account_key].add(at)
+        if int(a.get("capLossCycles", 0)) > int(previous.get("capLossCycles", 0)):
+            self.failure_events[account_key].append(dict(atUs=at, ts=at, marketId=row.get("marketId"),
+                count=int(a["capLossCycles"]) - int(previous.get("capLossCycles", 0)),
+                stopped=bool(a.get("failureStopped")), reason=a.get("stopReason") or "11档失败"))
+        if a.get("failureStopped") and not previous.get("failureStopped") and self.failure_events[account_key]:
+            self.failure_events[account_key][-1].update(stopped=True, stoppedAtUs=a.get("failureStoppedAtUs") or at)
+        fields = ("maxDrawdown", "capLossCycles", "stopped", "maxLossStreak", "failureStopped",
+                  "failureStoppedAtUs", "stopReason", "cash", "startedUs", "initialCapital", "batchId")
+        if row.get("type") == "DATA_GAP" or any(previous.get(k, 0) != a.get(k, 0) for k in fields):
             self.changed_rows.update((sizing, *sorted((rule, other))) for other in self.rules if other != rule)
         self.accounts[sizing, rule] = a
         kind = row["type"]
@@ -216,6 +234,16 @@ class CombinationIndex:
             r = {k: float(v) if isinstance(v, D) else v for k, v in pair.totals.items()}
             loss, offset = r["aLoss"] + r["bLoss"], r["aOffset"] + r["bOffset"]
             aa, bb = (self.accounts.get((sizing, rule), {}) for rule in (left, right))
+            accounts = aa, bb
+            starts = [int(a.get("startedUs") or self.account_first.get((sizing, rule)) or self.first_us or 0)
+                      for a, rule in zip(accounts, (left, right))]
+            batch_ids = sorted({a.get("batchId") or self.account_metadata.get((sizing, rule), {}).get("batchId")
+                                or "existing-inventory" for a, rule in zip(accounts, (left, right))})
+            capitals = [D(str(a.get("initialCapital") or "2047")) for a in accounts]
+            capital = sum(capitals)
+            failures = sum(int(a.get("capLossCycles", 0)) for a in accounts) if sizing != "fixed" else None
+            statuses = [account_status(a, int(a.get("capLossCycles", 0))) for a in accounts]
+            status_priority = ("failure_stopped", "insufficient_balance", "depleted", "historical_failure", "active")
             r.update(id=f"{left}~{right}", sizing=sizing, ruleA=left, ruleB=right,
                      nameA=self.definitions[left]["name"], nameB=self.definitions[right]["name"],
                      maxLockedCost=float(pair.max_locked),
@@ -226,17 +254,33 @@ class CombinationIndex:
                      oppositeRate=r["oppositeMarkets"] / r["markets"] if r["markets"] else None,
                      exclusivePnl=r["onlyAPnl"] + r["onlyBPnl"],
                      exclusiveMarkets=r["onlyAMarkets"] + r["onlyBMarkets"],
-                     failures=aa.get("capLossCycles", 0) + bb.get("capLossCycles", 0),
-                     stopped=bool(aa.get("stopped") or bb.get("stopped")),
+                     failures=failures, failureConcept="none" if sizing == "fixed" else "martin11_cap",
+                     stopped=any(a.get("stopped") or a.get("failureStopped") for a in accounts),
+                     failureStopped=any(a.get("failureStopped") for a in accounts),
+                     failureStoppedAtUs=min((a["failureStoppedAtUs"] for a in accounts if a.get("failureStoppedAtUs") is not None), default=None),
+                     balanceStatus=next(status for status in status_priority if status in statuses),
+                     balance=sum(float(a.get("cash", c)) for a, c in zip(accounts, capitals)),
+                     initialCapital=float(capital), batchId=batch_ids[0] if len(batch_ids) == 1 else "+".join(batch_ids),
+                     batchIds=batch_ids, observationStartUs=min(starts), comparableStartUs=max(starts),
+                     observationEndUs=self.last_us, settledTrades=r["settledMarkets"],
+                     dataGapCount=len(self.gaps[sizing, left] | self.gaps[sizing, right]),
                      maxLossStreak=max(aa.get("maxLossStreak", 0), bb.get("maxLossStreak", 0)))
             r.update(performance(pair.totals["pnl"], pair.peak, pair.trough,
                                  pair.drawdown, pair.max_market_loss))
+            r.update(capital=float(capital), returnRate=r["pnl"] / float(capital) if capital else None,
+                     roiPct=r["pnl"] / float(capital) * 100 if capital else None,
+                     maxDrawdownPct=r["maxDrawdown"] / float(capital) * 100 if capital else None,
+                     observationDays=max(0, (self.last_us or 0) - min(starts)) / DAY_US,
+                     observationSpanDays=max(0, (self.last_us or 0) - min(starts)) / DAY_US,
+                     lastObservedAtUs=self.last_us, observationCoverage="span_only",
+                     maxLegLossStreak=r["maxLossStreak"], lossStreakBasis="max_leg_outcome_streak")
             r["drawdownReduction"] = min(r["aMaxDrawdown"], r["bMaxDrawdown"]) - r["maxDrawdown"]
             self.row_cache[sizing, left, right] = r
         self.changed_rows.clear()
         return [self.row_cache[key] for key in self.pairs]
 
-    def detail(self, sizing, left, right, since=0):
+    def detail(self, sizing, left, right, since=0, *, loss_page=1, loss_page_size=50,
+               market_page=1, market_page_size=50, curve_limit=400):
         if (sizing, left, right) not in self.pairs:
             raise ValueError("未知组合")
         legs = [self.trades[sizing, rule] for rule in (left, right)]
@@ -256,28 +300,84 @@ class CombinationIndex:
                 return {k: float(v) if isinstance(v, D) else v for k, v in t.items()} if t else None
             markets.append(dict(marketId=market, a=public(a), b=public(b),
                                 atUs=max(t["executionUs"] for t in (a, b) if t),
+                                executionUs=min(t["executionUs"] for t in (a, b) if t),
+                                releaseUs=max((t["releaseUs"] or 0) for t in (a, b) if t) if totals["settledMarkets"] else None,
                                 pnl=float(totals["pnl"]), pending=bool(totals["pendingMarkets"]),
                                 kind="反向对冲" if totals["oppositeMarkets"] else "同向叠加" if totals["sameSideMarkets"]
                                 else "先后参与" if a and b else "仅A" if a else "仅B"))
         curves, a_pnl, b_pnl, peak, trough, drawdown = [], D(0), D(0), D(0), D(0), D(0)
+        peak_at, dd_start, dd_end = None, None, None
         for at, (da, db) in sorted(events.items()):
             a_pnl, b_pnl = a_pnl + da, b_pnl + db
             pnl = a_pnl + b_pnl
-            peak, drawdown = max(peak, pnl), max(drawdown, max(peak, pnl) - pnl)
+            if pnl > peak or (peak_at is None and pnl == peak):
+                peak, peak_at = pnl, at
+            if peak - pnl > drawdown:
+                drawdown, dd_start, dd_end = peak - pnl, peak_at, at
             trough = min(trough, pnl)
-            curves.append(dict(atUs=at, a=float(a_pnl), b=float(b_pnl), combined=float(pnl)))
-        # Bounded chart, exact totals and market list are calculated before sampling.
-        stride = max(1, (len(curves) + 398) // 399)
-        sampled = curves[::stride]
-        if curves and sampled[-1] != curves[-1]:
-            sampled.append(curves[-1])
+            curves.append(dict(atUs=at, ts=at, a=float(a_pnl), b=float(b_pnl), combined=float(pnl),
+                               pnl=float(pnl), drawdown=float(peak - pnl)))
+        if curves and curves[0]["combined"] != 0:
+            baseline_at = min(t["executionUs"] for leg in legs for t in leg.values())
+            curves.insert(0, dict(atUs=baseline_at, ts=baseline_at, a=0.0, b=0.0, combined=0.0, pnl=0.0, drawdown=0.0))
+            if dd_start is None and drawdown:
+                dd_start = baseline_at
+        sampled = sample_curve(curves, ("a", "b", "combined"), curve_limit)
         accounts = [self.accounts.get((sizing, rule), {}) for rule in (left, right)]
         fields = ("pnl", "completedPnl", "gapPnl", "failurePnl", "stopPnl", "cyclePnl",
                   "completedRounds", "gapRounds", "capLossCycles", "maxLossStreak", "maxDrawdown", "cash", "step", "stopped")
-        return dict(markets=sorted(markets, key=lambda x: x["atUs"], reverse=True)[:50],
+        all_gaps = set().union(*(self.gaps[sizing, rule] for rule in (left, right)))
+        settled_markets = [market for market in markets if not market["pending"]]
+        runs, run_summary = loss_runs(settled_markets, all_gaps)
+        for run in runs:
+            run["accountStopped"] = bool(run["open"] and all(a.get("stopped") or a.get("failureStopped") for a in accounts))
+        run_rows, run_paging = paginate(list(reversed(runs)), loss_page, loss_page_size)
+        market_rows, market_paging = paginate(sorted(markets, key=lambda x: x["atUs"], reverse=True), market_page, market_page_size)
+        per_leg = []
+        for rule, account, leg in zip((left, right), accounts, legs):
+            capital = D(str(account.get("initialCapital") or "2047"))
+            start = max(since, int(account.get("startedUs") or self.account_first.get((sizing, rule)) or self.first_us or 0))
+            _, leg_metrics = equity_curve(leg.values(), capital, start)
+            leg_runs, leg_summary = loss_runs(leg.values(), self.gaps[sizing, rule])
+            for run in leg_runs:
+                run["accountStopped"] = bool(run["open"] and (account.get("stopped") or account.get("failureStopped")))
+                run["stopReason"] = account.get("stopReason") if run["accountStopped"] else None
+            leg_run_rows, leg_run_paging = paginate(list(reversed(leg_runs)), loss_page, loss_page_size)
+            failures, failure_paging = paginate(list(reversed(self.failure_events[sizing, rule])), loss_page, loss_page_size)
+            leg_metrics.update(rule=rule, accountId=account.get("id"), name=self.definitions[rule]["name"],
+                initialCapital=float(capital), roiPct=leg_metrics["pnl"] / float(capital) * 100 if capital else None,
+                maxDrawdownPct=leg_metrics["maxDrawdown"] / float(capital) * 100 if capital else None,
+                balance=float(account.get("cash", capital)), balanceStatus=account_status(account, int(account.get("capLossCycles", 0))),
+                failures=None if sizing == "fixed" else int(account.get("capLossCycles", 0)),
+                failureStopped=bool(account.get("failureStopped")), failureStoppedAtUs=account.get("failureStoppedAtUs"),
+                stopReason=account.get("stopReason"), maxLossStreak=leg_summary["maxLength"],
+                observationStartUs=start, observationEndUs=self.last_us,
+                observationDays=max(0, (self.last_us or start) - start) / DAY_US,
+                observationSpanDays=max(0, (self.last_us or start) - start) / DAY_US,
+                lastObservedAtUs=self.last_us, dataGapCount=len(self.gaps[sizing, rule]),
+                observationCoverage="span_only")
+            per_leg.append(dict(metrics=leg_metrics, lossRuns=leg_run_rows, lossRunsPage=leg_run_paging,
+                lossRunSummary=leg_summary, failureEvents=failures, failureEventsPage=failure_paging))
+        capital = sum(D(str(account.get("initialCapital") or "2047")) for account in accounts)
+        perf = performance(a_pnl + b_pnl, peak, trough, drawdown, market_loss)
+        perf.update(capital=float(capital), returnRate=float((a_pnl + b_pnl) / capital) if capital else None)
+        observation_start = min((leg["metrics"]["observationStartUs"] for leg in per_leg), default=self.first_us or 0)
+        return dict(markets=market_rows, marketsPage=market_paging,
                     marketCount=len(markets), curve=sampled, sinceUs=since,
                     pnl=float(a_pnl + b_pnl),
-                    **performance(a_pnl + b_pnl, peak, trough, drawdown, market_loss),
+                    **perf,
+                    initialCapital=float(capital), roiPct=float((a_pnl + b_pnl) / capital * 100) if capital else None,
+                    maxDrawdownPct=float(drawdown / capital * 100) if capital else None,
+                    maxDrawdownEvent=dict(startTs=dd_start, endTs=dd_end, lossU=float(drawdown)),
+                    curveInfo=dict(totalPoints=len(curves), returnedPoints=len(sampled), sampled=len(sampled) < len(curves), preserves="extrema_and_max_drawdown"),
+                    lossRuns=run_rows, lossRunsPage=run_paging, lossRunSummary=run_summary,
+                    lossRunBasis="settled_market_net",
+                    netMaxLossStreak=run_summary["maxLength"], perLeg=per_leg,
+                    observationStartUs=observation_start, observationEndUs=self.last_us,
+                    observationDays=max(0, (self.last_us or observation_start) - observation_start) / DAY_US,
+                    observationSpanDays=max(0, (self.last_us or observation_start) - observation_start) / DAY_US,
+                    lastObservedAtUs=self.last_us, dataGapCount=len(all_gaps), observationCoverage="span_only",
+                    metricScope="entry_window" if since else "complete_ledger",
                     accounts=[{k: a.get(k) for k in fields} for a in accounts])
 
 
@@ -345,17 +445,24 @@ class CombinationObserver:
             self.thread.join(timeout=3)
 
     def query(self, *, sizing="martin11", mode="reverse", sort="offsetRate", search="", rule="", peer="",
-              offset=0, limit=30, favorites=None, pair=None, since=0):
+              offset=0, limit=30, favorites=None, pair=None, since=0, filters=None, page=None, page_size=None,
+              loss_page=1, loss_page_size=50, market_page=1, market_page_size=50, curve_limit=400):
         if sizing not in ("fixed", "martin11") or mode not in ("reverse", "exclusive", "all"):
             raise ValueError("不支持的账本或榜单")
         with self.lock:
-            rows = [r for r in self.snapshot if r["sizing"] == sizing]
+            rows = [dict(r, observationEndUs=self.index.last_us, lastObservedAtUs=self.index.last_us,
+                observationDays=max(0, (self.index.last_us or 0) - r["observationStartUs"]) / DAY_US,
+                observationSpanDays=max(0, (self.index.last_us or 0) - r["observationStartUs"]) / DAY_US)
+                for r in self.snapshot if r["sizing"] == sizing]
             meta = dict(version=VERSION, status=self.status, error=self.error, fingerprint=self.index.fingerprint,
                         firstUs=self.index.first_us, lastUs=self.index.last_us, sourceBytes=self.offset,
                         events=self.index.events, fills=self.index.fills, settlements=self.index.settlements,
                         updateMs=round(self.last_ms, 2), definitions=len(self.index.rules), totalPairs=len(rows),
                         reversePairs=sum(r["oppositeMarkets"] > 0 for r in rows),
-                        exclusivePairs=sum(r["exclusiveMarkets"] > 0 for r in rows))
+                        exclusivePairs=sum(r["exclusiveMarkets"] > 0 for r in rows),
+                        failedPairs=sum((r["failures"] or 0) > 0 for r in rows),
+                        failureAccounts=sum(int(a.get("capLossCycles", 0)) > 0 for (s, _), a in self.index.accounts.items() if s == sizing),
+                        scope="existing-inventory", batchIds=sorted({batch for r in rows for batch in r["batchIds"]}))
             if pair:
                 parts = pair.split("~")
                 if len(parts) != 2:
@@ -364,7 +471,9 @@ class CombinationObserver:
                 result = next((r for r in rows if r["ruleA"] == left and r["ruleB"] == right), None)
                 if result is None:
                     raise ValueError("未知组合")
-                return dict(meta=meta, pair=result, detail=self.index.detail(sizing, left, right, since))
+                return dict(meta=meta, pair=result, detail=self.index.detail(sizing, left, right, since,
+                    loss_page=loss_page, loss_page_size=loss_page_size, market_page=market_page,
+                    market_page_size=market_page_size, curve_limit=curve_limit))
         if mode == "reverse":
             rows = [r for r in rows if r["oppositeMarkets"]]
         elif mode == "exclusive":
@@ -380,10 +489,16 @@ class CombinationObserver:
         if search:
             needle = search.casefold()
             rows = [r for r in rows if needle in f'{r["nameA"]} {r["nameB"]} {r["id"]}'.casefold()]
-        allowed = {"offsetRate", "offsetAmount", "oppositeMarkets", "oppositeRate", "exclusivePnl", "pnl", "maxDrawdown", "currentDrawdown", "maxMarketLoss", "maxNetLoss", "drawdownReduction", "markets"}
+        rows = filter_rows(rows, filters)
+        allowed = {"offsetRate", "offsetAmount", "oppositeMarkets", "oppositeRate", "exclusivePnl", "pnl", "maxDrawdown", "currentDrawdown", "maxMarketLoss", "maxNetLoss", "drawdownReduction", "markets", "roiPct", "maxDrawdownPct", "settledTrades", "observationDays", "failures", "maxLossStreak", "balance"}
         if sort not in allowed:
             raise ValueError("不支持的排序")
-        ascending = sort in {"maxDrawdown", "currentDrawdown", "maxMarketLoss", "maxNetLoss"}
+        ascending = sort in {"maxDrawdown", "currentDrawdown", "maxMarketLoss", "maxNetLoss", "maxDrawdownPct"}
         rows.sort(key=lambda r: (r[sort] is not None, -r[sort] if ascending else r[sort] if r[sort] is not None else -float("inf"), r["markets"], r["id"]), reverse=True)
-        offset, limit = max(0, offset), min(100, max(1, limit))
-        return dict(meta=meta, total=len(rows), offset=offset, rows=rows[offset:offset + limit])
+        limit = min(100, max(1, int(page_size if page_size is not None else limit)))
+        if page is not None:
+            selected, paging = paginate(rows, page, limit)
+            return dict(meta=meta, rows=selected, **paging)
+        offset = max(0, offset)
+        return dict(meta=meta, total=len(rows), offset=offset, limit=limit, page=offset // limit + 1,
+                    pageSize=limit, totalPages=max(1, (len(rows) + limit - 1) // limit), rows=rows[offset:offset + limit])

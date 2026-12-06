@@ -73,7 +73,7 @@ function renderSignalSummary(signal) {
   box.dataset.tone = tone;
   box.innerHTML = `<span class="signal-kicker">最近信号 · ${escapeHtml(signal.outcome || payload.outcome || "--")} · ${escapeHtml(clock(signal.receivedTimeUs))}</span>
     <strong>${escapeHtml(resultLabels[payload.status] || payload.status)} · ${escapeHtml(price(payload.price))} / ${escapeHtml(number(payload.size, 2))}份</strong>
-    <small>${escapeHtml(reasons)}</small>`;
+    <small>${escapeHtml(reasons)}</small>${payload.executionEvidence ? window.PaperQuality?.executionMarkup(payload.executionEvidence, true) || "" : ""}`;
 }
 
 function renderSignals(signals) {
@@ -93,7 +93,7 @@ function renderSignals(signals) {
       <td>${escapeHtml(price(p.price))}</td>
       <td>${escapeHtml(number(p.size, 2))}</td>
       <td><span class="event-status" data-tone="${tone}">${escapeHtml(resultLabels[p.status] || p.status)}</span></td>
-      <td>${escapeHtml(reasons)}</td>
+      <td>${escapeHtml(reasons)}${p.executionEvidence ? window.PaperQuality?.executionMarkup(p.executionEvidence, true) || "" : ""}</td>
     </tr>`;
   }).join("");
 }
@@ -120,7 +120,7 @@ function renderPaper(events) {
       <td><span class="outcome-chip" data-outcome="${escapeHtml(event.outcome)}">${escapeHtml(event.outcome)}</span></td>
       <td>${isFill ? "纸上成交" : isExit ? "提前退出" : "结算"}</td>
       <td>${escapeHtml(number(p.quantity, 2))}</td>
-      <td>${value}</td>
+      <td>${value}${p.executionEvidence ? window.PaperQuality?.executionMarkup(p.executionEvidence, true) || "" : ""}</td>
       <td>${escapeHtml(pnl)}</td>
     </tr>`;
   }).join("");

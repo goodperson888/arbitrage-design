@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const UI = require('../../src/arb_research/live/static/paper-ui.js');
+
+test('all AND conditions apply before pagination, including matches beyond the first page', () => {
+  const rows = Array.from({ length: 81 }, (_, i) => UI.accountMetrics({ id: String(i), sizing: 'martin11', wins: i, losses: 1,
+    pnl: i, maxDrawdown: i % 4, maxLossStreak: i % 5, capLossCycles: i % 7 === 0 ? 1 : 0,
+    cash: 2047, batchId: i >= 60 ? 'new-batch' : 'existing-inventory', startedUs: 1 }, 4 * 86400000000));
+  const filters = [{ field: 'batchId', op: 'eq', value: 'new-batch' }, { field: 'settledTrades', op: 'gte', value: 65 },
+    { field: 'maxDrawdown', op: 'lte', value: 2 }, { field: 'failures', op: 'eq', value: 0 },
+    { field: 'observationDays', op: 'gte', value: 3 }];
+  const filtered = rows.filter((row) => UI.matchesFilters(row, filters));
+  assert.ok(filtered.length > 0);
+  assert.ok(filtered.every((row) => Number(row.id) >= 64));
+  const page = UI.paginate(filtered, 1, 30);
+  assert.equal(page.total, filtered.length);
+  assert.deepEqual(page.rows, filtered);
+});
+
+test('pagination clamps stale jump values and supports 30, 50 and 100 rows', () => {
+  const rows = Array.from({ length: 81 }, (_, id) => ({ id }));
+  assert.deepEqual(UI.paginate(rows, 3, 30).rows.map((row) => row.id), rows.slice(60).map((row) => row.id));
+  assert.equal(UI.paginate(rows, 99, 50).page, 2);
+  assert.equal(UI.paginate(rows, -5, 100).page, 1);
+  assert.equal(UI.paginate(rows, 1, 100).rows.length, 81);
+  assert.equal(UI.paginate([], 9, 30).totalPages, 1);
+});
+
+test('return and drawdown percentages use original capital, not accumulated spending', () => {
+  const m = UI.accountMetrics({ sizing: 'martin11', pnl: 20.47, maxDrawdown: 40.94, spent: 9999, initialCapital: 2047 });
+  assert.equal(m.roiPct, 1);
+  assert.equal(m.maxDrawdownPct, 2);
+  assert.equal(m.batchId, 'existing-inventory');
+});
+
+test('fixed 1U has no 11-level failure concept and old failed accounts remain addressable', () => {
+  const fixed = UI.accountMetrics({ sizing: 'fixed', pnl: 1, capLossCycles: 99, maxLossStreak: 15, source: 'legacy' });
+  assert.equal(fixed.failures, null);
+  assert.equal(fixed.maxLossStreak, 15);
+  assert.equal(fixed.roiPct, 1);
+  assert.equal(fixed.batchId, 'existing-legacy');
+  assert.equal(UI.accountMetrics({ sizing: 'fixed', source: 'inventory' }).initialCapital, 2047);
+  const historical = UI.accountMetrics({ sizing: 'martin11', capLossCycles: 2, cash: 100 });
+  assert.equal(historical.balanceStatus, 'historical_failure');
+  assert.equal(UI.matchesFilters(historical, []), true);
+  assert.equal(UI.matchesFilters(historical, [{ field: 'failures', op: 'eq', value: 0 }]), false);
+  assert.equal(UI.accountMetrics({ failureStopped: true, stopped: true, cash: 5 }).balanceStatus, 'failure_stopped');
+});
+
+test('microsecond dates render in Asia/Shanghai regardless of machine timezone', () => {
+  assert.match(UI.stamp(Date.UTC(2026, 11, 6, 0, 0) * 1000), /2026.*12.*6.*08:00:00/);
+  assert.equal(UI.stamp(null), '—');
+});
+
+test('chart refresh reuses one instance and retains zoom and legend while linking drawdown', () => {
+  const oldDocument = globalThis.document, oldStyle = globalThis.getComputedStyle, oldEcharts = globalThis.echarts;
+  let initCount = 0, previous, options;
+  const chart = { getOption: () => previous, setOption: (next) => { options = next; }, resize: () => {}, dispose: () => {} };
+  globalThis.document = { documentElement: {} };
+  globalThis.getComputedStyle = () => ({ getPropertyValue: () => '' });
+  globalThis.echarts = { init: () => { initCount++; return chart; } };
+  const node = { classList: { add() {}, remove() {} }, textContent: '' };
+  try {
+    const points = [{ ts: 1_000_000, equity: 100, pnl: 0, drawdown: 0 }, { ts: 2_000_000, equity: 99, pnl: -1, drawdown: 1 }];
+    UI.renderChart(node, 'test-chart', points, { capital: 100 });
+    previous = { dataZoom: [{ start: 25, end: 70 }], legend: [{ selected: { '回撤 U': false } }] };
+    UI.renderChart(node, 'test-chart', [...points, { ts: 3_000_000, equity: 101, pnl: 1, drawdown: 0 }], { capital: 100 });
+    assert.equal(initCount, 1);
+    assert.equal(options.dataZoom[0].start, 25);
+    assert.equal(options.dataZoom[0].end, 70);
+    assert.equal(options.legend.selected['回撤 U'], false);
+    assert.deepEqual(options.dataZoom[0].xAxisIndex, [0, 1]);
+    assert.deepEqual(options.axisPointer.link, [{ xAxisIndex: 'all' }]);
+    assert.equal(options.series[1].yAxisIndex, 1);
+  } finally { globalThis.document = oldDocument; globalThis.getComputedStyle = oldStyle; globalThis.echarts = oldEcharts; }
+});
+
+test('missing local chart resource gives a clear degradation message', () => {
+  const oldEcharts = globalThis.echarts;
+  delete globalThis.echarts;
+  const node = { classList: { add() {} }, textContent: '' };
+  UI.renderChart(node, 'missing-chart', [{ ts: 1, equity: 100 }]);
+  assert.match(node.textContent, /本地 ECharts 5\.6\.0 未加载/);
+  assert.match(node.textContent, /数值摘要与账本表格仍可查看/);
+  globalThis.echarts = oldEcharts;
+});

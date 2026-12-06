@@ -25,6 +25,7 @@ usage() {
   ./arb-monitor status
   ./arb-monitor compact              # 预览可无损压缩的历史日志
   ./arb-monitor compact --apply      # 校验后替换为gzip，不改变记录内容
+  ./arb-monitor audit-books [参数]   # 只读校对盘口乱序与纸上成交影响，报告另存
   ./arb-monitor attach [paper|cross|gate]
 
 名称：paper=Polymarket纸上交易，cross=5分钟跨市场采集，cross15=15分钟跨市场采集，gate=Gate辅助监控。
@@ -177,6 +178,10 @@ PY
 action="${1:-}"
 target="${2:-all}"
 case "$action" in
+  audit-books)
+    shift
+    exec env PYTHONPATH="$PYTHONPATH_VALUE" "$PYTHON_BIN" "$PROJECT_ROOT/scripts/maintenance/audit_orderbook_updates.py" --data-dir "$PROJECT_ROOT/data/live_monitor" "$@"
+    ;;
   start) for_each_kind start_one "$target" ;;
   stop) for_each_kind stop_one "$target" ;;
   restart) for_each_kind stop_one "$target" && sleep 1 && for_each_kind start_one "$target" ;;

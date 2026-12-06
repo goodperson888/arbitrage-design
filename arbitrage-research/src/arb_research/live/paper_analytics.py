@@ -1,0 +1,522 @@
+"""Read-only paper ledger analytics, kept entirely off the execution path.
+
+Readers consume complete newline-delimited records and cache compact derived
+data. They never repair, truncate, checkpoint or otherwise write a journal.
+All metrics are calculated before chart sampling or response pagination.
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict, deque
+from bisect import bisect_right
+from decimal import Decimal as D
+import json
+import math
+from pathlib import Path
+import threading
+
+
+DAY_US = 86_400_000_000
+FILTER_FIELDS = {
+    "pnl", "returnRate", "roiPct", "initialCapital", "balance", "maxDrawdown",
+    "maxDrawdownPct", "currentDrawdown", "maxNetLoss", "maxMarketLoss",
+    "offsetRate", "offsetAmount", "oppositeMarkets", "oppositeRate",
+    "exclusivePnl", "drawdownReduction", "markets", "settledTrades",
+    "observationDays", "failures", "maxLossStreak", "balanceStatus", "batchId",
+}
+FILTER_ALIASES = {"drawdownU": "maxDrawdown", "drawdownPct": "maxDrawdownPct"}
+
+
+def parse_filters(filters):
+    if isinstance(filters, str):
+        filters = json.loads(filters)
+    if filters is None:
+        return []
+    if not isinstance(filters, list) or len(filters) > 20:
+        raise ValueError("筛选条件必须是最多20项的数组")
+    parsed = []
+    operators = {">=": "gte", "<=": "lte", ">": "gt", "<": "lt", "=": "eq", "==": "eq", "!=": "ne"}
+    for item in filters:
+        if not isinstance(item, dict):
+            raise ValueError("筛选条件格式不正确")
+        if not isinstance(item.get("field"), str) or not isinstance(item.get("op"), str):
+            raise ValueError("筛选字段和比较符必须是字符串")
+        field = FILTER_ALIASES.get(item.get("field"), item.get("field"))
+        op = operators.get(item.get("op"), item.get("op"))
+        if field not in FILTER_FIELDS or op not in {"gte", "lte", "gt", "lt", "eq", "ne"}:
+            raise ValueError("不支持的筛选字段或比较符")
+        value = item.get("value")
+        if field in {"balanceStatus", "batchId"}:
+            if op not in {"eq", "ne"} or not isinstance(value, str) or len(value) > 200:
+                raise ValueError("状态与批次仅支持字符串相等或不等筛选")
+        else:
+            try:
+                if isinstance(value, bool):
+                    raise ValueError
+                value = float(value)
+                if not math.isfinite(value):
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise ValueError("数值筛选需要有限数字") from None
+        parsed.append((field, op, value))
+    return parsed
+
+
+def filter_rows(rows, filters):
+    parsed = parse_filters(filters)
+    comparisons = dict(gte=lambda a, b: a >= b, lte=lambda a, b: a <= b,
+                       gt=lambda a, b: a > b, lt=lambda a, b: a < b,
+                       eq=lambda a, b: a == b, ne=lambda a, b: a != b)
+    def matches(row):
+        for field, op, expected in parsed:
+            value = row.get(field)
+            # Missing history and the fixed-1U failure concept are not zero.
+            if value is None:
+                return False
+            if field not in {"balanceStatus", "batchId"}:
+                value = float(value)
+            if not comparisons[op](value, expected):
+                return False
+        return True
+    return [row for row in rows if matches(row)]
+
+
+def paginate(rows, page=1, page_size=50):
+    page_size = min(100, max(1, int(page_size)))
+    total = len(rows)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = min(total_pages, max(1, int(page)))
+    offset = (page - 1) * page_size
+    return rows[offset:offset + page_size], dict(page=page, pageSize=page_size,
+        total=total, totalPages=total_pages, offset=offset)
+
+
+def loss_runs(trades, gaps=()):
+    """Ledger loss streaks continue across feed gaps; abstention is not a win."""
+    settled = sorted((t for t in trades if t.get("pnl") is not None),
+                     key=lambda t: (t["releaseUs"], t.get("sequence", 0), t.get("marketId", "")))
+    gaps = sorted(set(gaps))
+    runs, active = [], None
+    for trade in settled:
+        at = trade["releaseUs"]
+        losing = not trade["won"] if "won" in trade else D(str(trade["pnl"])) < 0
+        if losing:
+            if active is None:
+                active = dict(startTs=at, endTs=at, startUs=at, endUs=at,
+                    startExecutionUs=trade.get("executionUs", at), endExecutionUs=trade.get("executionUs", at),
+                    length=0, lossU=0.0, pnl=0.0, open=True, completed=False,
+                    closedByTs=None, firstMarketId=trade.get("marketId"), lastMarketId=trade.get("marketId"))
+                runs.append(active)
+            active["endTs"] = active["endUs"] = at
+            active["endExecutionUs"] = trade.get("executionUs", at)
+            active["lastMarketId"] = trade.get("marketId")
+            active["length"] += 1
+            active["pnl"] += float(trade["pnl"])
+            active["lossU"] += max(0.0, -float(trade["pnl"]))
+        elif active is not None:
+            active.update(open=False, completed=True, closedByTs=at)
+            active = None
+    for run in runs:
+        # A gap after the latest loss still belongs to the unfinished streak.
+        end = run["closedByTs"] if run["closedByTs"] is not None else float("inf")
+        run["gapCount"] = bisect_right(gaps, end) - bisect_right(gaps, run["startExecutionUs"])
+        run["crossesGap"] = bool(run["gapCount"])
+    histogram = Counter(run["length"] for run in runs)
+    summary = dict(total=len(runs), completed=sum(run["completed"] for run in runs),
+                   unfinished=sum(run["open"] for run in runs),
+                   maxLength=max(histogram, default=0),
+                   currentLength=active["length"] if active else 0,
+                   crossesGap=sum(run["crossesGap"] for run in runs),
+                   countsByLength={str(k): histogram[k] for k in sorted(histogram)})
+    return runs, summary
+
+
+def sample_curve(points, keys=("pnl",), limit=400):
+    """Bound the chart while retaining extrema and max-drawdown endpoints.
+
+    Buckets keep their low/high points rather than taking an arbitrary stride.
+    Exact global extrema and drawdown peak/trough points always take priority.
+    """
+    limit = min(2000, max(20, int(limit)))
+    if len(points) <= limit:
+        return points
+    required = {0, len(points) - 1}
+    for key in keys:
+        required.add(min(range(len(points)), key=lambda i: points[i][key]))
+        required.add(max(range(len(points)), key=lambda i: points[i][key]))
+        peak, peak_index, drawdown = 0.0, 0, 0.0
+        for i, point in enumerate(points):
+            value = point[key]
+            if value > peak:
+                peak, peak_index = value, i
+            if peak - value > drawdown:
+                drawdown = peak - value
+                dd_pair = peak_index, i
+        if drawdown:
+            required.update(dd_pair)
+    selected = set(required)
+    buckets = max(1, (limit - len(required)) // (2 * len(keys)))
+    for bucket in range(buckets):
+        start, end = bucket * len(points) // buckets, (bucket + 1) * len(points) // buckets
+        for key in keys:
+            selected.add(min(range(start, end), key=lambda i: points[i][key]))
+            selected.add(max(range(start, end), key=lambda i: points[i][key]))
+    # Fill remaining capacity evenly without displacing any required event.
+    for i in range(limit):
+        if len(selected) >= limit:
+            break
+        selected.add(i * (len(points) - 1) // (limit - 1))
+    return [points[i] for i in sorted(selected)]
+
+
+def equity_curve(trades, capital, started_us=None):
+    changes = defaultdict(lambda: D(0))
+    for trade in trades:
+        if trade.get("pnl") is not None:
+            changes[trade["releaseUs"]] += D(str(trade["pnl"]))
+    pnl = peak = trough = max_dd = D(0)
+    peak_at = started_us
+    dd_start = dd_end = None
+    points = []
+    if started_us is not None:
+        points.append(dict(ts=started_us, atUs=started_us, pnl=0.0, equity=float(capital), drawdown=0.0))
+    for at, delta in sorted(changes.items()):
+        pnl += delta
+        if pnl > peak:
+            peak, peak_at = pnl, at
+        trough = min(trough, pnl)
+        if peak - pnl > max_dd:
+            max_dd, dd_start, dd_end = peak - pnl, peak_at, at
+        point = dict(ts=at, atUs=at, pnl=float(pnl), equity=float(capital + pnl), drawdown=float(peak - pnl))
+        if points and points[-1]["ts"] == at:
+            points[-1] = point
+        else:
+            points.append(point)
+    return points, dict(pnl=float(pnl), maxDrawdown=float(max_dd), currentDrawdown=float(peak - pnl),
+        maxNetLoss=float(max(D(0), -trough)), peakPnl=float(peak), troughPnl=float(trough),
+        maxDrawdownEvent=dict(startTs=dd_start, endTs=dd_end, lossU=float(max_dd)))
+
+
+def account_status(account, failures=0):
+    cash = D(str(account.get("cash", account.get("initialCapital") or "2047")))
+    reason = account.get("stopReason")
+    if account.get("failureStopped") or reason == "11档失败":
+        return "failure_stopped"
+    if account.get("stopped") or reason == "余额不足":
+        return "insufficient_balance"
+    if cash <= 0 and not account.get("position"):
+        return "depleted"
+    if failures:
+        return "historical_failure"
+    return "active"
+
+
+class PaperLedgerIndex:
+    """Compact source-specific ledger, not the dashboard's recent-events tail."""
+    def __init__(self, source):
+        self.source = source
+        self.accounts = {}
+        self.trades = defaultdict(dict)
+        self.gaps = defaultdict(set)
+        self.failures = defaultdict(list)
+        self.rounds = defaultdict(list)
+        self.active_round = {}
+        self.metadata = {}
+        self.gap_evidence = []
+        self.gap_version = 0
+        self.coverage_at = None
+        self.missed_decisions = 0
+        self.account_first = {}
+        self.account_last = {}
+        self.cache = {}
+        self.execution_diagnostics = defaultdict(lambda: deque(maxlen=200))
+        self.execution_counts = defaultdict(Counter)
+        self.versions = Counter()
+        self.events = 0
+        self.first_us = self.last_us = None
+        self.fingerprints = set()
+
+    def consume(self, row):
+        at = int(row["atUs"])
+        self.events += 1
+        self.first_us = at if self.first_us is None else min(self.first_us, at)
+        self.last_us = at if self.last_us is None else max(self.last_us, at)
+        if row.get("fingerprint"):
+            self.fingerprints.add(row["fingerprint"])
+        coverage = row.get("coverage") or {}
+        if self.source == "legacy" and "missedDecisionSeconds" in coverage:
+            missed = int(coverage["missedDecisionSeconds"])
+            if missed > self.missed_decisions:
+                # The checkpoint proves missed decisions inside this range;
+                # it does not locate a precise gap or reset a loss streak.
+                self.gap_evidence.append(dict(startUs=self.coverage_at or self.first_us, endUs=at,
+                    missedSeconds=missed - self.missed_decisions, exact=False,
+                    evidence="coverage_checkpoint"))
+                self.gap_version += 1
+            self.coverage_at, self.missed_decisions = at, missed
+        account = row.get("account")
+        if not account:
+            return
+        key = row.get("accountId") or account.get("id")
+        if not key:
+            raise ValueError("账户事件缺少accountId")
+        previous = self.accounts.get(key, {})
+        self.accounts[key] = account
+        self.account_first[key] = min(self.account_first.get(key, at), at)
+        self.account_last[key] = max(self.account_last.get(key, at), at)
+        self.versions[key] += 1
+        if isinstance(row.get("metadata"), dict):
+            self.metadata[key] = {**self.metadata.get(key, {}), **row["metadata"]}
+        kind = row.get("type")
+        market = row.get("marketId")
+        trades = self.trades[key]
+        if kind in {"FILLED", "NO_FILL", "DATA_GAP", "FAILURE_STOP"}:
+            evidence = row.get("executionEvidence") or (account.get("position") or {}).get("executionEvidence")
+            self.execution_diagnostics[key].append(dict(kind=kind, atUs=at, marketId=market,
+                side=row.get("side"), reason=row.get("reason"), executionEvidence=evidence))
+            self.execution_counts[key][kind] += 1
+            if kind == "FILLED":
+                self.execution_counts[key][(evidence or {}).get("status", "undetermined")] += 1
+        if kind == "DATA_GAP":
+            self.gaps[key].add(at)
+        elif kind == "FILLED":
+            position = account.get("position") or {}
+            trade = dict(marketId=market, executionUs=int(position.get("executionUs", at)),
+                side=row.get("side"), cost=row.get("cost", position.get("cost", "0")),
+                quantity=row.get("quantity", position.get("quantity", "0")),
+                fee=row.get("fee", position.get("fee", "0")), pnl=None,
+                decisionUs=position.get("decisionUs"),
+                executionEvidence=row.get("executionEvidence") or position.get("executionEvidence"),
+                releaseUs=None, sequence=self.events)
+            if market in trades and any(trades[market].get(k) != trade[k]
+                                       for k in ("executionUs", "side", "cost", "quantity")):
+                raise ValueError("同账户同场存在冲突成交，分析已暂停")
+            trades.setdefault(market, trade)
+        elif kind == "SETTLED":
+            old = trades.get(market)
+            if old is None:
+                raise ValueError("结算缺少原始成交，不能用最近订单补算")
+            closed = dict(old, pnl=str(row["pnl"]), won=bool(row["won"]),
+                          winner=row.get("winner"), releaseUs=at, sequence=self.events)
+            if closed["winner"] in {"UP", "DOWN"} and closed["won"] != (closed["side"] == closed["winner"]):
+                raise ValueError("结算胜负与原始成交方向不一致")
+            expected = (D(str(old["quantity"])) if closed["won"] else D(0)) - D(str(old["cost"]))
+            if abs(D(closed["pnl"]) - expected) > D("1e-12"):
+                raise ValueError("结算金额与原始成交不一致")
+            if old.get("pnl") is not None:
+                if any(old.get(k) != closed[k] for k in ("pnl", "won", "winner", "releaseUs")):
+                    raise ValueError("同场重复结算内容不一致")
+                return
+            trades[market] = closed
+            active = self.active_round.setdefault(key, dict(startTs=closed["executionUs"],
+                endTs=at, trades=0, pnl=0.0, open=True, kind="unfinished"))
+            active.update(endTs=at, trades=active["trades"] + 1, pnl=active["pnl"] + float(closed["pnl"]))
+        prior_failures = int(previous.get("capLossCycles", 0))
+        current_failures = int(account.get("capLossCycles", 0))
+        failed = current_failures > prior_failures
+        if failed:
+            self.failures[key].append(dict(atUs=at, ts=at, marketId=market,
+                count=current_failures - prior_failures,
+                stopped=bool(account.get("failureStopped")), reason=account.get("stopReason") or "11档失败"))
+        if account.get("failureStopped") and not previous.get("failureStopped") and self.failures[key]:
+            self.failures[key][-1].update(stopped=True, stoppedAtUs=account.get("failureStoppedAtUs") or at)
+        ended = None
+        if failed:
+            ended = "failure"
+        elif int(account.get("gapRounds", 0)) > int(previous.get("gapRounds", 0)):
+            ended = "gap"
+        elif kind == "SETTLED" and row.get("won"):
+            ended = "win"
+        elif kind == "SETTLED" and account.get("sizing") == "fixed":
+            ended = "fixed_trade"
+        elif account.get("stopped") and not previous.get("stopped"):
+            ended = "stop"
+        if ended and key in self.active_round:
+            active = self.active_round.pop(key)
+            self.rounds[key].append(dict(active, endTs=at, open=False, kind=ended))
+
+    def derived(self, key):
+        if key not in self.accounts:
+            raise ValueError("未知账户，完整原账本中未找到该账户")
+        cached = self.cache.get(key)
+        version = self.versions[key], self.gap_version
+        if cached and cached[0] == version:
+            return cached[1]
+        account = self.accounts[key]
+        capital = D(str(account.get("initialCapital") or ("100" if self.source == "legacy" and account.get("sizing") == "fixed" else "2047")))
+        started = int(account.get("startedUs") or self.account_first[key])
+        trades = list(self.trades[key].values())
+        curve, metrics = equity_curve(trades, capital, started)
+        runs, run_summary = loss_runs(trades, self.gaps[key])
+        evidence_starts = sorted(evidence["startUs"] for evidence in self.gap_evidence)
+        evidence_ends = sorted(evidence["endUs"] for evidence in self.gap_evidence)
+        for run in runs:
+            end = run["closedByTs"] if run["closedByTs"] is not None else (self.last_us or run["endTs"])
+            run["possibleGapCount"] = max(0, bisect_right(evidence_starts, end) - bisect_right(evidence_ends, run["startExecutionUs"] - 1))
+            run["possibleGap"] = bool(run["possibleGapCount"])
+            run["gapCoverageComplete"] = self.source != "legacy"
+            run["accountStopped"] = bool(run["open"] and (account.get("stopped") or account.get("failureStopped")))
+            run["stopReason"] = account.get("stopReason") if run["accountStopped"] else None
+        settled = [trade for trade in trades if trade.get("pnl") is not None]
+        failures = int(account.get("capLossCycles", 0)) if account.get("sizing") != "fixed" else None
+        cash = D(str(account.get("cash", 0)))
+        locked = sum((D(str(t["cost"])) for t in trades if t["pnl"] is None), D(0))
+        metadata = self.metadata.get(key, {})
+        batch_id = account.get("batchId") or metadata.get("batchId") or f"existing-{self.source}"
+        metrics.update(id=key, accountId=key, source=self.source, rule=account.get("rule"),
+            name=account.get("name") or account.get("rule"), sizing=account.get("sizing"),
+            capital=float(capital), initialCapital=float(capital), balance=float(cash), cash=float(cash),
+            equity=float(capital) + metrics["pnl"], lockedCost=float(locked),
+            returnRate=metrics["pnl"] / float(capital) if capital else None,
+            roiPct=metrics["pnl"] / float(capital) * 100 if capital else None,
+            maxDrawdownPct=metrics["maxDrawdown"] / float(capital) * 100 if capital else None,
+            settledTrades=len(settled), fills=len(trades), pendingTrades=len(trades) - len(settled),
+            wins=sum(t.get("won", False) for t in settled), losses=sum(not t.get("won", False) for t in settled),
+            maxLossStreak=run_summary["maxLength"], currentLossStreak=run_summary["currentLength"],
+            failures=failures, failureConcept="none" if failures is None else "martin11_cap",
+            failureStopped=bool(account.get("failureStopped")), failureStoppedAtUs=account.get("failureStoppedAtUs"),
+            stopReason=account.get("stopReason"), balanceStatus=account_status(account, failures or 0),
+            stopped=bool(account.get("stopped") or account.get("failureStopped")),
+            batchId=batch_id, batchIds=[batch_id], metadata=metadata,
+            metadataInferred=not bool(account.get("batchId") or metadata.get("batchId")),
+            observationStartUs=started, observationEndUs=self.account_last[key],
+            firstFillUs=min((t["executionUs"] for t in trades), default=None),
+            lastSettlementUs=max((t["releaseUs"] for t in settled), default=None),
+            maxMarketLoss=max((max(0.0, -float(t["pnl"])) for t in settled), default=0.0),
+            lossRunCount=run_summary["total"], ledgerPnl=account.get("pnl"), metricScope="complete_ledger")
+        metrics["lossStreakBasis"] = "settled_trade_outcome"
+        metrics.update(gapCoverageComplete=self.source != "legacy",
+                       gapEvidence="coverage_checkpoint_ranges" if self.source == "legacy" else "explicit_data_gap_events",
+                       dataGapCount=len(self.gaps[key]) if self.source != "legacy" else None,
+                       explicitDataGapCount=len(self.gaps[key]), possibleGapCount=len(self.gap_evidence))
+        rounds = [*self.rounds[key]]
+        if key in self.active_round:
+            rounds.append(dict(self.active_round[key]))
+        derived = dict(metrics=metrics, curve=curve, lossRuns=runs, lossRunSummary=run_summary,
+                       trades=sorted(trades, key=lambda t: t["executionUs"], reverse=True),
+                       rounds=list(reversed(rounds)), failures=list(reversed(self.failures[key])))
+        self.cache[key] = version, derived
+        return derived
+
+
+class PaperAnalyticsObserver:
+    def __init__(self, journal: Path, source):
+        self.journal = Path(journal)
+        self.index = PaperLedgerIndex(source)
+        self.offset = 0
+        self.identity = None
+        self.status = "waiting"
+        self.error = None
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self.thread = None
+
+    def refresh(self):
+        with self.lock:
+            if self.status == "error":
+                return
+            try:
+                if not self.journal.exists():
+                    return
+                stat = self.journal.stat()
+                identity = stat.st_dev, stat.st_ino
+                if self.identity is not None and (identity != self.identity or stat.st_size < self.offset):
+                    raise ValueError("原账本被替换或截断，分析暂停；原数据未修改")
+                self.identity = identity
+                if stat.st_size == self.offset:
+                    return
+                with self.journal.open("rb") as stream:
+                    stream.seek(self.offset)
+                    limit = self.offset + 8 * 1024 * 1024
+                    while stream.tell() < limit:
+                        line = stream.readline(2 * 1024 * 1024)
+                        if len(line) == 2 * 1024 * 1024 and not line.endswith(b"\n"):
+                            raise ValueError("账本单行超过2MiB，分析暂停")
+                        if not line or not line.endswith(b"\n"):
+                            break
+                        self.index.consume(json.loads(line))
+                        self.offset = stream.tell()
+                self.status = "replaying" if self.offset < stat.st_size else "ready"
+                self.error = None
+            except Exception as exc:
+                self.status, self.error = "error", f"{type(exc).__name__}: {exc}"
+
+    def start(self):
+        def run():
+            while not self.stop_event.is_set():
+                self.refresh()
+                self.stop_event.wait(.5 if self.status == "replaying" else 2)
+        self.thread = threading.Thread(target=run, daemon=True, name=f"paper-analytics-{self.index.source}")
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join(timeout=3)
+
+    def execution_query(self, account_id, *, trade_page=1, trade_page_size=30):
+        """Evidence-only view avoids re-sampling the full equity chart."""
+        with self.lock:
+            derived = self.index.derived(account_id)
+            trades, paging = paginate(derived["trades"], trade_page, trade_page_size)
+            return dict(meta=dict(status=self.status, complete=self.status == "ready", error=self.error),
+                metrics=dict(accountId=account_id), trades=trades, tradesPage=paging,
+                executionDiagnostics=list(reversed(self.index.execution_diagnostics[account_id])),
+                executionCounts=dict(self.index.execution_counts[account_id]))
+
+    def query(self, account_id="", *, page=1, page_size=30, filters=None, sizing="",
+              loss_page=1, loss_page_size=50, trade_page=1, trade_page_size=50,
+              round_page=1, round_page_size=50, curve_limit=400, display_accounts=None):
+        with self.lock:
+            meta = dict(source=self.index.source, status=self.status, error=self.error,
+                sourceBytes=self.offset, events=self.index.events, firstUs=self.index.first_us,
+                lastUs=self.index.last_us, complete=self.status == "ready", readOnly=True,
+                metricScope="complete_ledger", fingerprints=sorted(self.index.fingerprints))
+            def public_metrics(derived):
+                metrics = dict(derived["metrics"])
+                # The live state's additive display metadata also describes
+                # accounts whose historical journal predates metadata fields.
+                display = (display_accounts or {}).get(metrics["accountId"], {})
+                metadata_keys = ("batchId", "batchLabel", "definitionVersion", "executionModelVersion",
+                                 "feeModelVersion", "executionPolicyVersion", "enabledAtUs")
+                metadata = {**metrics["metadata"], **{key: display[key] for key in metadata_keys if key in display}}
+                metrics["metadata"] = metadata
+                metrics.update({key: value for key, value in metadata.items() if key in metadata_keys})
+                if display.get("name"):
+                    metrics["name"] = display["name"]
+                metrics["batchIds"] = [metrics["batchId"]]
+                if display.get("batchId"):
+                    metrics["metadataInferred"] = False
+                end = self.index.last_us or metrics["observationEndUs"]
+                metrics["observationEndUs"] = end
+                metrics["observationDays"] = max(0, end - metrics["observationStartUs"]) / DAY_US
+                metrics["observationSpanDays"] = metrics["observationDays"]
+                metrics["lastObservedAtUs"] = end
+                metrics["observationCoverage"] = "span_only"
+                return metrics
+            if not account_id:
+                rows = [public_metrics(self.index.derived(key)) for key in self.index.accounts]
+                if sizing:
+                    if sizing not in {"fixed", "martin11"}:
+                        raise ValueError("不支持的账本")
+                    rows = [row for row in rows if row["sizing"] == sizing]
+                rows = filter_rows(rows, filters)
+                rows.sort(key=lambda row: row["id"])
+                rows, paging = paginate(rows, page, page_size)
+                return dict(meta=meta, rows=rows, **paging)
+            derived = self.index.derived(account_id)
+            loss, loss_paging = paginate(list(reversed(derived["lossRuns"])), loss_page, loss_page_size)
+            trades, trade_paging = paginate(derived["trades"], trade_page, trade_page_size)
+            rounds, round_paging = paginate(derived["rounds"], round_page, round_page_size)
+            failures, failure_paging = paginate(derived["failures"], loss_page, loss_page_size)
+            evidence, evidence_paging = paginate(list(reversed(self.index.gap_evidence)), loss_page, loss_page_size)
+            sampled = sample_curve(derived["curve"], ("pnl",), curve_limit)
+            return dict(meta=meta, metrics=public_metrics(derived), curve=sampled,
+                curveInfo=dict(totalPoints=len(derived["curve"]), returnedPoints=len(sampled),
+                    sampled=len(sampled) < len(derived["curve"]), preserves="extrema_and_max_drawdown"),
+                lossRuns=loss, lossRunsPage=loss_paging, lossRunSummary=derived["lossRunSummary"],
+                lossRunBasis="settled_trade_outcome",
+                trades=trades, tradesPage=trade_paging, rounds=rounds, roundsPage=round_paging,
+                failures=failures, failuresPage=failure_paging,
+                executionDiagnostics=list(reversed(self.index.execution_diagnostics[account_id])),
+                executionCounts=dict(self.index.execution_counts[account_id]),
+                gapEvidence=evidence, gapEvidencePage=evidence_paging)

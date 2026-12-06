@@ -8,18 +8,22 @@ from pathlib import Path, PurePosixPath
 # default. Runtime entry points and their non-package dependencies are explicit.
 FILES = {
     name: name for name in (
-        "开启.cmd", "停止.cmd",
+        "开启.cmd", "停止.cmd", "校对纸上数据.cmd",
         "tools/windows/Arbitrage.cmd", "tools/windows/launch.ps1",
         "tools/windows/manager.py", "tools/windows/runtime_setup.py",
         "tools/windows/package_layout.py", "tools/windows/requirements.txt",
         "tools/windows/runtime-spec.json", "tools/windows/verify_runtime.py",
         "arbitrage-research/scripts/monitor/run_research_paper_monitor.py",
+        "arbitrage-research/scripts/maintenance/audit_orderbook_updates.py",
         "arbitrage-research/scripts/monitor/run_cross_market_5m_validation.py",
         "arbitrage-research/scripts/monitor/run_cross_market_15m_validation.py",
         "arbitrage-research/scripts/monitor/run_gate_direct_monitor.mjs",
         "arbitrage-research/scripts/monitor/run_gate_low_frequency_monitor.mjs",
         "arbitrage-research/configs/research/live_paper_monitor_v1.json",
+        "arbitrage-research/configs/research/paper_batches_v1.json",
         "arbitrage-research/src/arb_research/live/candidates/inventory_registry.json",
+        "arbitrage-research/src/arb_research/live/static/vendor/echarts-5.6.0.min.js",
+        "arbitrage-research/src/arb_research/live/static/vendor/echarts-LICENSE.txt",
         "arbitrage-research/configs/research/cross_market_5m_validation_v1.json",
         "arbitrage-research/configs/research/cross_market_15m_validation_v1.json",
         "arbitrage-live/config/live.env.example",

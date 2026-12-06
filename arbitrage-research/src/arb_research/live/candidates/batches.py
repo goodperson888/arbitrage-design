@@ -1,0 +1,192 @@
+"""Append-only paper cohorts sharing the existing feed and feature snapshot.
+
+A new cohort never changes inventory-v1's registry, directory or fingerprint.
+Only signal types supported by the live feature engine can be registered here.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+
+from .governance import EXECUTION_MODEL
+from .inventory import InventoryEngine, REGISTRY
+
+
+IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+ALLOWED_PARAMETERS = {
+    "minRemaining", "maxRemaining", "askMin", "strictCap", "lagMs", "timeframe",
+    "period", "factor", "emaMinutes", "gapReset", "threshold", "horizon", "reverse",
+}
+TRENDS = {(tf, 14, factor) for tf in (1, 5, 15) for factor in (1.5, 2., 3.)} | {(1, 10, 3.)}
+
+
+def identifier(value, field):
+    if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
+        raise ValueError(f"{field}只允许1至64位字母、数字、下划线和短横线")
+    return value
+
+
+def load_definitions(path: Path | None) -> list[dict]:
+    if path is None or not path.exists():
+        return []
+    payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(payload, dict) or set(payload) != {"schemaVersion", "batches"} or payload["schemaVersion"] != 1:
+        raise ValueError("纸上批次配置需要schemaVersion=1和batches")
+    if not isinstance(payload["batches"], list) or len(payload["batches"]) > 32:
+        raise ValueError("纸上批次需要列表，最多32批")
+    templates = {spec["id"]: spec for spec in REGISTRY["strategies"]}
+    result, seen = [], set()
+    for batch in payload["batches"]:
+        if not isinstance(batch, dict) or set(batch) - {"id", "label", "enabled", "definitionVersion", "strategies"}:
+            raise ValueError("纸上批次含未知字段")
+        key = identifier(batch.get("id"), "批次ID")
+        if key in seen or key in {"existing-inventory", "existing-legacy", "inventory", "legacy"}:
+            raise ValueError("纸上批次ID重复或占用旧账本身份")
+        seen.add(key)
+        if type(batch.get("enabled", False)) is not bool:
+            raise ValueError("enabled必须为布尔值")
+        if not batch.get("enabled", False):
+            continue
+        version = identifier(batch.get("definitionVersion"), "规则版本")
+        label = batch.get("label", key)
+        if not isinstance(label, str) or not 1 <= len(label) <= 120:
+            raise ValueError("批次名称需要1至120个字符")
+        rows = batch.get("strategies")
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 250:
+            raise ValueError("每批需要1至250条策略")
+        specs, ids = [], set()
+        for item in rows:
+            if not isinstance(item, dict) or set(item) - {"baseStrategyId", "id", "name", "parameters"}:
+                raise ValueError("策略定义含未知字段")
+            base = templates.get(item.get("baseStrategyId"))
+            if base is None:
+                raise ValueError("未知实时策略模板；新信号需要先实现实时适配器")
+            spec = deepcopy(base)
+            spec["id"] = identifier(item.get("id"), "策略ID")
+            if spec["id"] in ids:
+                raise ValueError("同批策略ID重复")
+            ids.add(spec["id"])
+            name = item.get("name", spec["id"])
+            if not isinstance(name, str) or not 1 <= len(name) <= 160:
+                raise ValueError("策略名称需要1至160个字符")
+            parameters = item.get("parameters", {})
+            if not isinstance(parameters, dict) or set(parameters) - ALLOWED_PARAMETERS:
+                raise ValueError("存在尚未支持的实时参数")
+            mode = spec["mode"]
+            if mode != "window" and set(parameters) & {"threshold", "reverse"}:
+                raise ValueError("连续局数和反买参数仅适用于连续局数模板")
+            if mode not in {"window", "engulfing"} and "horizon" in parameters:
+                raise ValueError("跟随窗口仅适用于连续局数或吞没模板")
+            if mode in {"window", "engulfing"} and set(parameters) & {"timeframe", "period", "factor", "emaMinutes"}:
+                raise ValueError("该模板不使用ATR或EMA参数，不能设置无效过滤")
+            spec.update(parameters)
+            spec.update(name=name, baseStrategyId=item["baseStrategyId"], historical=None,
+                        classification="prospective_new_batch")
+            _validate_parameters(spec)
+            specs.append(spec)
+        result.append(dict(batchId=key, label=label, definitionVersion=version,
+                           executionModelVersion=EXECUTION_MODEL, strategies=specs))
+    return result
+
+
+def _validate_parameters(spec):
+    for name in ("minRemaining", "maxRemaining", "lagMs", "timeframe", "period"):
+        if type(spec[name]) is not int:
+            raise ValueError(f"{name}需要整数")
+    if not 0 <= spec["minRemaining"] <= spec["maxRemaining"] <= 300 or not 0 <= spec["lagMs"] <= 60_000:
+        raise ValueError("剩余时间或收盘延迟超出支持范围")
+    for name in ("strictCap", "gapReset"):
+        if type(spec[name]) is not bool:
+            raise ValueError(f"{name}需要布尔值")
+    if isinstance(spec["askMin"], bool) or not isinstance(spec["askMin"], (float, int)) or not math.isfinite(spec["askMin"]) or not 0 <= spec["askMin"] <= .5:
+        raise ValueError("卖一价格下限必须在0至0.50")
+    if isinstance(spec["factor"], bool) or not isinstance(spec["factor"], (float, int)):
+        raise ValueError("ATR系数需要数值")
+    if (spec["timeframe"], spec["period"], spec["factor"]) not in TRENDS:
+        raise ValueError("该周期/ATR参数尚无共享实时指标，不允许静默使用其他指标")
+    if spec.get("emaMinutes") not in (None, 15, 60):
+        raise ValueError("EMA过滤只支持15或60分钟")
+    if spec["mode"] == "window":
+        if type(spec.get("threshold")) is not int or not 1 <= spec["threshold"] <= 20:
+            raise ValueError("连续局数需要1至20的整数")
+        horizon = spec.get("horizon")
+        if (horizon is not None and (type(horizon) is not int or not 0 <= horizon <= 20)) or type(spec.get("reverse")) is not bool:
+            raise ValueError("跟随窗口和反买参数无效")
+    elif spec["mode"] == "engulfing" and (type(spec.get("horizon")) is not int or not 1 <= spec["horizon"] <= 20):
+        raise ValueError("吞没跟随窗口需要1至20的整数")
+
+
+class PaperBatchManager:
+    def __init__(self, directory: Path, config_path: Path | None, started_us: int):
+        self.engines, self.errors, self.definitions = {}, {}, []
+        self.directory, self.config_path = directory, config_path
+        try:
+            self.definitions = load_definitions(config_path)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            self.errors["configuration"] = f"{type(exc).__name__}: {exc}"
+        for definition in self.definitions:
+            key = definition["batchId"]
+            try:
+                path = directory / key
+                if path.is_symlink():
+                    raise ValueError("批次目录不能是符号链接")
+                path.mkdir(parents=True, exist_ok=True)
+                self._manifest(path, definition, started_us)
+                self.engines[key] = InventoryEngine(
+                    path, started_us, definition["strategies"], stop_after_failure=True,
+                    batch_id=key, batch_label=definition["label"],
+                    definition_version=definition["definitionVersion"],
+                    account_namespace=f"paper-batch-v1:{key}", record_observations=False)
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+                self.errors[key] = f"{type(exc).__name__}: {exc}"
+
+    @staticmethod
+    def _manifest(directory, definition, started_us):
+        canonical = json.dumps(definition, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        digest = hashlib.sha256(canonical.encode()).hexdigest()
+        path = directory / "manifest.json"
+        if path.exists():
+            old = json.loads(path.read_text(encoding="utf-8"))
+            if old.get("definitionSha256") != digest:
+                raise ValueError("该批次已启用，规则不可覆盖；请创建新批次ID")
+        else:
+            if (directory / "accounts.ndjson").exists():
+                raise ValueError("批次账本缺少来源清单，禁止猜测规则或重置账户")
+            with path.open("x", encoding="utf-8") as target:
+                json.dump(dict(schemaVersion=1, enabledAtUs=started_us,
+                               definitionSha256=digest, definition=definition,
+                               sharedObservations="../../inventory-v1/observations"), target,
+                          ensure_ascii=False, indent=2, allow_nan=False)
+
+    def tick(self, market, books, feed, data, labels, now):
+        for key, engine in self.engines.items():
+            if key not in self.errors:
+                try:
+                    engine.tick(market, books, feed, data, labels, now)
+                except Exception as exc:
+                    self.errors[key] = f"{type(exc).__name__}: {exc}"
+
+    def open_markets(self):
+        return [market for engine in self.engines.values() for market in engine.open_markets()]
+
+    def journal_sources(self):
+        return {key: engine.journal for key, engine in self.engines.items()}
+
+    def state(self):
+        return dict(batches=[deepcopy(engine.public_state) for engine in self.engines.values()],
+                    errors=dict(self.errors), enabled=bool(self.engines),
+                    historyReplay=False, sharedObservations=True)
+
+    def close(self):
+        errors = []
+        for engine in self.engines.values():
+            try:
+                engine.close()
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]

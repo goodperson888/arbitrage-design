@@ -44,7 +44,7 @@ def write_json(path: Path, value: dict) -> None:
     os.replace(temporary, path)
 
 
-def validate_settings(config: dict) -> dict:
+def validate_settings(config: dict, *, create_data: bool = True) -> dict:
     config = dict(config)
     directory = Path(config["data_root"]).expanduser()
     if not directory.is_absolute() or directory == Path(directory.anchor):
@@ -56,18 +56,19 @@ def validate_settings(config: dict) -> dict:
         if current.exists() and (current.is_symlink() or
                 getattr(current.lstat(), "st_file_attributes", 0) & 0x400):
             raise ValueError("数据目录不能经过符号链接或 junction")
-    directory.mkdir(parents=True, exist_ok=True)
+    if create_data:
+        directory.mkdir(parents=True, exist_ok=True)
     config["data_root"] = str(directory.resolve())
     proxy = str(config.get("proxy", ""))
     config["proxy"] = parse_proxy(proxy)
     return config
 
 
-def load_settings() -> dict:
+def load_settings(*, create_data: bool = True) -> dict:
     path = settings_path()
     if not path.exists():
         raise ValueError("尚未配置，请双击 开启.cmd 完成首次设置。")
-    return validate_settings(json.loads(path.read_text(encoding="utf-8-sig")))
+    return validate_settings(json.loads(path.read_text(encoding="utf-8-sig")), create_data=create_data)
 
 
 def parse_proxy(value: str) -> str:
@@ -216,7 +217,8 @@ def command_for(name: str, directory: Path, proxy: str, stop: Path) -> tuple[lis
         }[name]
         command = [str(research / "scripts/monitor" / script), "--data-dir", str(directory / subdir), *common]
         if name == "paper":
-            command += ["--data-root", str(directory), "--port", str(PORTS[name])]
+            command += ["--data-root", str(directory), "--port", str(PORTS[name]),
+                        "--audit-reports-dir", str(ROOT / "outputs/book_audit")]
         if proxy:
             command += ["--proxy", proxy]
         return command, research
@@ -399,9 +401,12 @@ def doctor(config: dict) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Arbitrage Design Windows 便携版管理器")
-    parser.add_argument("action", choices=("launch", "configure", "start", "stop", "status", "doctor", "open", "worker"))
+    parser.add_argument("action", choices=("launch", "configure", "start", "stop", "status", "doctor", "open", "worker", "audit-data"))
     parser.add_argument("service", nargs="?", choices=SERVICES + ("all",), default="all")
     parser.add_argument("--boot", default="")
+    parser.add_argument("--output-dir", type=Path, help="New directory for an offline paper audit report")
+    parser.add_argument("--start", help="First audit date (Asia/Shanghai, YYYY-MM-DD)")
+    parser.add_argument("--end", help="Last audit date (Asia/Shanghai, YYYY-MM-DD)")
     args = parser.parse_args()
     try:
         if args.action == "configure":
@@ -412,7 +417,19 @@ def main() -> int:
             return 0
         if args.action == "launch" and not settings_path().exists():
             configure()
-        config = load_settings()
+        config = load_settings(create_data=False) if args.action == "audit-data" else load_settings()
+        if args.action == "audit-data":
+            from arb_research.live.book_audit import main as audit_main
+            data_root = Path(config["data_root"])
+            output = args.output_dir or ROOT / "outputs" / "book_audit" / (
+                "book-audit-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6])
+            audit_args = ["--data-dir", str(data_root / "live_monitor"), "--output-dir", str(output)]
+            if args.start:
+                audit_args += ["--start", args.start]
+            if args.end:
+                audit_args += ["--end", args.end]
+            audit_main(audit_args)
+            return 0
         launching = args.action == "launch"
         if launching:
             config = check_local_proxy(config)

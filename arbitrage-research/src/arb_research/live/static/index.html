@@ -7,6 +7,9 @@
     <title>BTC 5m 研究监控</title>
     <link rel="stylesheet" href="/monitor.css">
     <link rel="stylesheet" href="/research.css">
+    <script src="/vendor/echarts-5.6.0.min.js" defer></script>
+    <script src="/paper-ui.js" defer></script>
+    <script src="/data-quality.js" defer></script>
     <script src="/inventory-rules.js" defer></script>
     <script src="/monitor.js" defer></script>
     <script src="/candidates.js" defer></script>
@@ -38,11 +41,11 @@
     <main id="main" class="dashboard" tabindex="-1">
       <p id="storage-status" class="storage-status">正在检查磁盘余量</p>
       <div id="storage-warning" class="storage-warning" role="alert" hidden></div>
-      <nav class="monitor-tabs" role="tablist" aria-label="纸上交易分组">
-        <button id="tab-original" role="tab" aria-selected="true" aria-controls="panel-original" type="button">原策略监控</button>
-        <button id="tab-candidates" role="tab" aria-selected="false" aria-controls="panel-candidates" tabindex="-1" type="button">候选策略 · 并行验证</button>
-        <button id="tab-inventory" role="tab" aria-selected="false" aria-controls="panel-inventory" tabindex="-1" type="button">全部候选 · 分类统计</button>
-        <button id="tab-combinations" role="tab" aria-selected="false" aria-controls="panel-combinations" tabindex="-1" type="button">组合观察 · 自动配对</button>
+      <nav class="monitor-tabs" role="tablist" aria-label="纸上研究主导航">
+        <button id="tab-original" role="tab" aria-selected="true" aria-controls="panel-original" type="button">实时监控</button>
+        <button id="tab-strategies" role="tab" aria-selected="false" aria-controls="panel-strategies" tabindex="-1" type="button">策略观察</button>
+        <button id="tab-combinations" role="tab" aria-selected="false" aria-controls="panel-combinations" tabindex="-1" type="button">组合研究</button>
+        <button id="tab-quality" role="tab" aria-selected="false" aria-controls="panel-quality" tabindex="-1" type="button">数据校验</button>
       </nav>
       <div id="panel-original" class="monitor-pane" role="tabpanel" aria-labelledby="tab-original">
       <section class="hero-grid" aria-labelledby="market-heading">
@@ -263,10 +266,16 @@
       </section>
 
       </div>
+      <section id="panel-strategies" class="monitor-pane" role="tabpanel" aria-labelledby="tab-strategies" hidden>
+        <div class="paper-source-intro panel"><h2>选择独立账本来源</h2><p>6个早期候选与81条保留参数分别记录，观察起点和批次各自保留。切换只影响展示，账户收益不会相加。</p></div>
+        <nav class="monitor-tabs paper-source-tabs" role="tablist" aria-label="策略账本来源">
+          <button id="tab-inventory" role="tab" aria-selected="true" aria-controls="panel-inventory" type="button">81条保留参数</button>
+          <button id="tab-candidates" role="tab" aria-selected="false" aria-controls="panel-candidates" tabindex="-1" type="button">6个早期候选</button>
+        </nav>
       <section id="panel-candidates" class="monitor-pane" role="tabpanel" aria-labelledby="tab-candidates" hidden>
         <article class="panel candidate-intro">
           <div class="panel-heading">
-            <div><p class="section-label">新增数据 · 独立虚拟账户</p><h2 id="candidate-heading">六个候选，同时观察 UP / DOWN</h2></div>
+            <div><p class="section-label">早期6候选 · 原有独立账本</p><h2 id="candidate-heading">六个候选，同时观察 UP / DOWN</h2></div>
             <span class="mode-badge">仅纸上交易</span>
           </div>
           <p>共享行情，每个策略独立记账；UP / DOWN 在各自账户内共用资金与倍投进度。这里仅统计启用后的新交易，重叠收益不能直接相加。悬浮或点击策略标题可查看详细开仓逻辑。</p>
@@ -282,17 +291,18 @@
           </fieldset>
           <p id="candidate-capital">固定账户各100U虚拟本金</p>
         </div>
+        <div id="candidate-filters"></div>
+        <p id="candidate-count" class="candidate-note" role="status"></p>
         <div id="candidate-cards" class="candidate-grid"><article class="panel">等待候选策略状态</article></div>
+        <div id="candidate-pagination"></div>
         <div id="candidate-strategy-help" class="candidate-strategy-help" role="tooltip" hidden></div>
-        <article class="panel">
-          <h2>每周实际模拟成交次数</h2>
+        <details class="panel"><summary>每周实际模拟成交次数</summary>
           <p class="candidate-note">北京时间，周一开始；未成交不计入次数。没有采集的时段不代表没有交易机会。</p>
           <div class="table-scroll"><table class="candidate-table"><thead><tr id="candidate-week-head"><th>周一日期</th><th>翻转·保守</th><th>翻转·常规</th><th>D1</th><th>S3</th><th>A5</th><th>A6</th></tr></thead><tbody id="candidate-weeks"><tr><td colspan="7">尚无模拟成交</td></tr></tbody></table></div>
-        </article>
-        <article class="panel">
-          <h2>最近模拟订单与官方结算</h2>
+        </details>
+        <details class="panel"><summary>最近模拟订单与官方结算</summary>
           <div class="table-scroll"><table class="candidate-table"><thead><tr><th>北京时间</th><th>策略</th><th>事件</th><th>市场 / 方向</th><th>预算 / 均价</th><th>净收益 / 原因</th></tr></thead><tbody id="candidate-events"><tr><td colspan="6">尚无候选订单</td></tr></tbody></table></div>
-        </article>
+        </details>
         <details class="panel candidate-rules"><summary>查看冻结规则、模拟成交口径与数据说明</summary>
           <p>共同条件：剩余270–30秒，决策卖一0.30–0.50；来源时间与本地接收时间均不超过2秒，收到完整盘口后才参与模拟。每秒判断一次，提交后至少等待300ms，再按当时盘口检查完整预算深度。执行超时或深度不足不使用以后更好的盘口补单。</p>
           <p>翻转两版：使用已收盘1分钟Supertrend ATR10×3的真实方向翻转；收盘后至少1秒才能使用，信号在原收盘边界后60秒过期。保守版每份含费成本≤0.50，常规版每份价格≤0.50。</p>
@@ -305,9 +315,10 @@
         </details>
       </section>
       <section id="panel-inventory" class="monitor-pane" role="tabpanel" aria-labelledby="tab-inventory" hidden>
+        <div class="candidate-toolbar inventory-controls"><label>独立观察批次<select id="inventory-source"><option value="inventory">原81条保留参数 · 旧账本</option></select></label><p class="candidate-note">每次只展示一个来源；新版批次不合并进旧81条账户。</p></div>
         <article class="panel candidate-intro">
-          <div class="panel-heading"><div><p class="section-label">T087 候选 · 新独立账本</p><h2>共享行情，各自验证</h2></div><span class="mode-badge">仅纸上交易</span></div>
-          <p>80条历史严格筛选参数＋单独标注的4／2条件候选，共81条。每条同时运行固定1U和11级倍投，UP / DOWN共享本策略的资金与进度。这里从启用时开始统计，历史回测收益没有写入新账户。</p>
+          <div class="panel-heading"><div><p class="section-label">T087 · 81条保留参数账本</p><h2>共享行情，各自验证</h2></div><span class="mode-badge">仅纸上交易</span></div>
+          <p id="inventory-source-description">80条历史严格筛选参数＋单独标注的4／2条件候选，共81条。每条同时运行固定1U和11级倍投，UP / DOWN共享本策略的资金与进度。这里从启用时开始统计，历史回测收益没有写入新账户。</p>
           <p id="inventory-health" role="status">正在读取新增候选</p>
           <p id="inventory-coverage" class="candidate-note">等待覆盖记录</p>
           <div id="inventory-error" class="error-banner" role="alert" hidden></div>
@@ -319,10 +330,12 @@
             <label>搜索策略<input id="inventory-search" type="search" placeholder="例如 N4H2、D1、EMA"></label>
             <label>排序<select id="inventory-sort"><option value="default">策略顺序</option><option value="pnl">已结算收益</option><option value="fills">成交次数</option><option value="streak">连续段最长连亏</option></select></label>
           </div>
+          <div id="inventory-filters"></div>
           <article class="panel">
             <h2 id="inventory-count">全部候选</h2>
-            <p class="candidate-note">各账户虚拟本金2047U。表中收益均含模拟费用；持仓尚未结算时只展示投入，不预判输赢。重叠策略收益不能相加当作一个组合收益。横向滚动可查看全部列；点击策略查看规则与订单。</p>
+            <p id="inventory-capital" class="candidate-note">各账户本金沿用原账本，固定1U指每笔预算。表中收益均含模拟费用；持仓尚未结算时只展示投入。点击策略查看摘要与曲线，规则、轮次、连亏日期和成交按需展开。</p>
             <div class="table-scroll" tabindex="0" aria-label="候选账户统计表，可横向滚动"><table class="candidate-table inventory-table"><thead><tr><th>策略 / 规则</th><th>成交 / 胜负</th><th>胜率</th><th>赢单重置轮收益</th><th>断档中断轮收益</th><th>未完成轮已结算</th><th>已结算总收益</th><th>最长连亏<br>连续段 / 跨断档</th><th>下一注 / 最大注</th><th>未成交</th><th>当前状态</th></tr></thead><tbody id="inventory-rows"><tr><td colspan="11">等待新账户</td></tr></tbody></table></div>
+            <div id="inventory-pagination"></div>
           </article>
         </div>
         <details class="panel candidate-rules"><summary>成交、轮次、历史筛选与存储口径</summary>
@@ -335,6 +348,7 @@
           <p>新账本与每秒共享压缩快照独立保存在data/live_monitor/candidates/inventory-v1/；原策略、旧六候选及其历史目录继续保留。规则指纹不匹配会暂停新增模块，避免覆盖历史。</p>
           <p id="inventory-version"></p>
         </details>
+      </section>
       </section>
       <section id="panel-combinations" class="monitor-pane" role="tabpanel" aria-labelledby="tab-combinations" hidden>
         <article class="panel candidate-intro">
@@ -349,6 +363,7 @@
           <button type="button" data-combination-mode="exclusive" aria-pressed="false">机会互补榜</button>
           <button type="button" data-combination-mode="all" aria-pressed="false">全部组合</button>
         </div>
+        <div id="combination-filters"></div>
         <div class="candidate-toolbar research-controls">
           <label>账本<select id="combination-sizing"><option value="martin11">独立11档倍投</option><option value="fixed">固定1U</option></select></label>
           <label>排序<select id="combination-sort"><option value="offsetRate">亏损补偿比例</option><option value="offsetAmount">亏损补偿金额</option><option value="oppositeMarkets">反向场数</option><option value="oppositeRate">反向覆盖比例</option><option value="exclusivePnl">仅一腿参与的收益</option><option value="pnl">组合净收益 / 本金收益率</option><option value="maxMarketLoss">最大单场净亏损由小到大</option><option value="maxNetLoss">累计净亏损最高值由小到大</option><option value="currentDrawdown">当前回撤由小到大</option><option value="maxDrawdown">最大回撤由小到大</option><option value="drawdownReduction">回撤低于两条单腿的幅度</option><option value="markets">总参与场数</option></select></label>
@@ -361,15 +376,45 @@
           <div class="panel-heading"><h2 id="combination-count">正在读取组合</h2><span id="combination-page" class="candidate-note"></span></div>
           <p class="candidate-note">点击组合在本行下展开。各组合是替代观察方案，包含同一条策略的多组收益不可累加。样本少、同向叠加、失败轮和余额停止会保留标记。收益率＝已结算净收益÷4094U原组合本金（非年化）；亏损与回撤均按已结算记录计算，持仓浮盈亏未计入。</p>
           <div class="table-scroll" tabindex="0" aria-label="自动组合比较表，可横向滚动"><table class="candidate-table combination-table"><thead><tr><th>策略A / 策略B</th><th>总场 / A / B</th><th>反向 / 同向</th><th>仅A / 仅B</th><th>仅A / 仅B收益</th><th>亏损补偿 / 比例</th><th>A / B收益</th><th>当前净收益 / 收益率</th><th>最大亏损<br>单场 / 累计净亏</th><th>回撤<br>当前 / 最大</th><th>样本 / 风险</th><th>收藏</th></tr></thead><tbody id="combination-rows"><tr><td colspan="12">等待读取</td></tr></tbody></table></div>
-          <div class="research-pagination"><button id="combination-prev" type="button" disabled>上一页</button><button id="combination-next" type="button" disabled>下一页</button></div>
+          <div id="combination-pagination"></div>
         </article>
         <details class="panel candidate-rules"><summary>统计公式、实时范围与收藏说明</summary>
           <p>反向对冲要求同一市场、相反方向、持仓时间重叠。A亏损被补回的金额＝min(A该场净亏损，B该场正净收益)，反向也计算。补偿比例＝累计补回金额÷两腿全部已结算亏损金额；未参与及未结算不算亏损。等份配对净收益单列，不能把整个组合的利润都叫对冲收益。</p>
           <p>机会互补按市场判断仅A或仅B成交；对应收益只包含该侧已结算订单。若另一腿尚有持仓，标记待结算；同场双方成交也会列出同赢、同输或一赢一输。多了交易机会不保证收益提高。</p>
           <p>组合收益按两条原账户实际结算时点合并，相同时间的结算一起计入回撤；原账户轮次保持不变。各账户独立假设成交，同向共享深度未联合扣减，因此本页是观察结果，尚未验证联合下单可执行性。</p>
           <p>最大单场净亏损＝同场所有参与订单结算后净亏损的最大值；累计净亏损最高值＝累计已结算收益低于0的最大金额。当前回撤＝历史累计收益高点−当前累计收益，最大回撤＝历史各时点回撤的最大值。例如先赚10U再亏7U，仍盈利3U，累计净亏为0，当前回撤为7U。所有指标直接从原账本计算，无需新增采集。</p>
-          <p>收藏保存在当前浏览器。详情可切换完整账本或收藏后的新入场记录；后者沿用原账户当时档位，不是新建1U账户。浏览器清理数据会清除收藏，原策略账本不受影响。当前显示时间为UTC+7。</p>
+          <p>收藏保存在当前浏览器。详情可切换完整账本或收藏后的新入场记录；后者沿用原账户当时档位，不是新建1U账户。浏览器清理数据会清除收藏，原策略账本不受影响。全页时间统一为北京时间（Asia/Shanghai）。</p>
           <p>组合汇总在独立线程按成交和结算事件增量更新，没有额外行情连接，不为每组重复保存逐秒数据。完整账本是唯一原始依据，页面不从最近几十条事件推算全程结果。</p>
+        </details>
+      </section>
+      <section id="panel-quality" class="monitor-pane" role="tabpanel" aria-labelledby="tab-quality" hidden>
+        <article class="panel candidate-intro">
+          <div class="panel-heading"><div><p class="section-label">异常证据 · 执行可信度</p><h2>先看数据质量，再判断策略表现</h2></div><button id="quality-refresh" class="quality-button" type="button">刷新校验</button></div>
+          <p>乱序旧消息会被拒绝，并独立记录证据。校验状态与交易胜负分开显示，校对不修改原收益或胜负。</p>
+          <p id="quality-status" role="status">打开后读取异常与历史校对记录</p>
+          <p id="quality-error" class="paper-detail-error" role="alert" hidden></p>
+          <div id="quality-summary"></div>
+        </article>
+        <article class="panel">
+          <div class="panel-heading"><h2>近期异常与恢复</h2><span class="candidate-note">时间统一为北京时间</span></div>
+          <p class="candidate-note">“回退”表示旧消息比已处理盘口旧多少；“观测跨度”表示首次拒绝至恢复。来源与接收时间差含本机时钟偏差，不能直接当成网络延迟。</p>
+          <div id="quality-incidents"><p role="status">尚未加载</p></div>
+        </article>
+        <article class="panel">
+          <div class="panel-heading"><h2>按日期校对历史</h2><span class="mode-badge">只读后台任务</span></div>
+          <form id="quality-audit-form" class="quality-audit-form">
+            <label>开始日期（北京时间）<input id="quality-audit-start" type="date" required></label>
+            <label>结束日期（含当天）<input id="quality-audit-end" type="date" required></label>
+            <button id="quality-audit-submit" class="quality-button" type="submit">开始校对</button>
+          </form>
+          <p id="quality-audit-status" class="candidate-note" role="status">选择日期后扫描已配置的数据；报告独立保存，原账本不变。</p>
+          <p id="quality-audit-error" class="paper-detail-error" role="alert" hidden></p>
+          <div id="quality-reports"></div>
+        </article>
+        <details class="panel quality-explanation"><summary>如何理解校验结果与模拟成交边界</summary>
+          <p>发现异常表示记录存在问题或订单时间窗与异常重叠，不等于已经证明这笔交易成交错误。缺少完整盘口、消息序列或执行证据时，标为“无法判定”。</p>
+          <p>没有发现异常也不能证明行情完整或实盘一定成交。纸上交易无法复现交易所排队、真实撮合、网络往返与其他交易者抢单；各独立策略也没有共同消耗同一份深度。</p>
+          <p>旧数据按原采样策略保存，无法补造缺失消息。新异常证据用于追溯，但记录丢失、写入失败或服务中断时仍会标出覆盖缺口。</p>
         </details>
       </section>
       <div id="error-banner" class="error-banner" role="alert" hidden></div>

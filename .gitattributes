@@ -1,0 +1,2 @@
+# Keep the trusted shared runtime byte-identical across Mac and Windows builds.
+arbitrage-research/src/arb_research/portable_strategy/*.py text eol=lf

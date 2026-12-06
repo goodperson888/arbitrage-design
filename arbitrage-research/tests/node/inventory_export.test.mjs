@@ -1,0 +1,137 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const require = createRequire(import.meta.url);
+const { exportMount, exportFilename, downloadStrategy, handleExport } = require('../../src/arb_research/live/static/inventory.js');
+
+function downloadEnvironment(response) {
+  const calls = [], anchors = [], revoked = [];
+  return { calls, anchors, revoked, dependencies: {
+    fetch: async (...args) => { calls.push(args); return response; },
+    document: { createElement: () => { const anchor = { click() { this.clicked = true; }, remove() { this.removed = true; } }; anchors.push(anchor); return anchor; }, body: { appendChild(anchor) { anchor.appended = true; } } },
+    URL: { createObjectURL(blob) { assert.ok(blob instanceof Blob); return 'blob:strategy-test'; }, revokeObjectURL(url) { revoked.push(url); } },
+    setTimeout(callback) { callback(); },
+  } };
+}
+
+function successResponse(disposition = 'attachment; filename="selected.strategy.json"') {
+  return { ok: true, headers: new Headers({ 'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': disposition }),
+    blob: async () => new Blob(['{"packageType":"arbitrage.strategy"}'], { type: 'application/json' }) };
+}
+
+function exportControl(source = 'inventory', sizing = 'martin11') {
+  const classes = new Set(), status = { textContent: '', classList: { add(value) { classes.add(value); }, remove(value) { classes.delete(value); } }, setAttribute(key, value) { this[key] = value; } };
+  const area = { dataset: { exportSource: source, exportStrategyId: 'T071_D1', exportSizing: sizing }, querySelector: () => status };
+  const button = { disabled: false, textContent: '导出实盘策略包', closest: () => area };
+  return { area, button, status, classes };
+}
+
+test('bundle download requests only selected strategy and amount mode, without navigating to JSON', async () => {
+  const env = downloadEnvironment(successResponse());
+  const filename = await downloadStrategy({ source: 'new batch', strategyId: 'T071_D1', sizing: 'fixed', cash: '9999', step: 7 }, env.dependencies);
+  const url = new URL(env.calls[0][0], 'http://localhost');
+  assert.equal(url.pathname, '/api/strategy-export');
+  assert.deepEqual(Object.fromEntries(url.searchParams), { source: 'new batch', strategyId: 'T071_D1', sizing: 'fixed' });
+  assert.equal(env.calls[0][1].cache, 'no-store');
+  assert.equal(filename, 'selected.strategy.json');
+  assert.deepEqual(env.anchors.map(({ href, download, clicked, removed, appended }) => ({ href, download, clicked, removed, appended })), [
+    { href: 'blob:strategy-test', download: filename, clicked: true, removed: true, appended: true },
+  ]);
+  assert.deepEqual(env.revoked, ['blob:strategy-test']);
+});
+
+test('download filenames preserve safe attachment names and remove paths or executable extensions', () => {
+  assert.equal(exportFilename("attachment; filename*=UTF-8''chosen-martin11.strategy.json", 'ignored', 'fixed'), 'chosen-martin11.strategy.json');
+  assert.equal(exportFilename('attachment; filename="../../evil.exe"', 'safe', 'fixed'), 'evil.exe.strategy.json');
+  assert.equal(exportFilename("attachment; filename*=UTF-8''%ZZ", 'T071_D1', 'fixed'), 'T071_D1-fixed.strategy.json');
+  assert.equal(exportFilename(null, '../T071_D1', 'fixed'), 'T071_D1-fixed.strategy.json');
+  assert.ok(exportFilename(`attachment; filename="${'a'.repeat(500)}.json"`, 'safe', 'fixed').length <= 124);
+});
+
+test('failed or unsupported exports report errors in their own detail and restore the button', async () => {
+  const control = exportControl('unsupported-batch', 'fixed');
+  const env = downloadEnvironment({ ok: false, status: 400, json: async () => ({ error: '未适配此模板 <script>unsafe</script>' }) });
+  await handleExport(control.button, env.dependencies);
+  assert.equal(control.button.disabled, false);
+  assert.equal(control.area.dataset.exportBusy, 'false');
+  assert.equal(control.status.role, 'alert');
+  assert.equal(control.status.textContent, '导出失败：未适配此模板 <script>unsafe</script>。本策略和纸上账户未改变，可重试。');
+  assert.equal(env.anchors.length, 0);
+  assert.equal(control.status.innerHTML, undefined);
+  assert.ok(control.classes.has('paper-detail-error'));
+});
+
+test('a pending export cannot be submitted twice, and retry clears a prior error', async () => {
+  const control = exportControl();
+  let release;
+  const env = downloadEnvironment(successResponse());
+  const readyFetch = env.dependencies.fetch;
+  env.dependencies.fetch = async (...args) => { await new Promise((resolve) => { release = resolve; }); return readyFetch(...args); };
+  control.classes.add('paper-detail-error');
+  const first = handleExport(control.button, env.dependencies);
+  assert.equal(control.button.disabled, true);
+  assert.equal(control.area.dataset.exportBusy, 'true');
+  assert.ok(!control.classes.has('paper-detail-error'));
+  await handleExport(control.button, env.dependencies);
+  release(); await first;
+  assert.equal(env.calls.length, 1);
+  assert.equal(control.status.role, 'status');
+  assert.match(control.status.textContent, /已发起下载.*实盘尚未启用/);
+  assert.equal(control.button.disabled, false);
+});
+
+test('unexpected HTML, empty and oversized responses never create a download', async () => {
+  for (const response of [
+    { ok: true, headers: new Headers({ 'Content-Type': 'text/html' }), blob: async () => new Blob(['<html>not a bundle</html>']) },
+    { ok: true, headers: new Headers({ 'Content-Type': 'application/json' }), blob: async () => new Blob([]) },
+    { ok: true, headers: new Headers({ 'Content-Type': 'application/json' }), blob: async () => new Blob(['a'.repeat(256 * 1024 + 1)]) },
+  ]) {
+    const env = downloadEnvironment(response);
+    await assert.rejects(downloadStrategy({ source: 'inventory', strategyId: 'r', sizing: 'fixed' }, env.dependencies));
+    assert.equal(env.anchors.length, 0);
+  }
+});
+
+test('export mounts isolate persisted status by source, strategy and sizing and escape all identifiers', () => {
+  const first = exportMount('inventory', 'r', 'fixed');
+  assert.match(first, /data-persist-key="strategy-export:inventory:r:fixed"/);
+  assert.notEqual(first, exportMount('batch', 'r', 'fixed'));
+  assert.notEqual(first, exportMount('inventory', 'r', 'martin11'));
+  assert.match(first, /不含纸上余额、持仓或当前档位，不会自动开启实盘/);
+  assert.match(first, /role="status" aria-live="polite"/);
+  assert.doesNotMatch(exportMount('" onclick="bad()', '<script>', 'fixed'), /" onclick="bad|<script>/);
+});
+
+function inventoryView() {
+  const nodes = new Map(), inputs = ['fixed', 'martin11'].map((value) => ({ value, listeners: {}, addEventListener(type, handler) { this.listeners[type] = handler; } }));
+  const node = (id) => {
+    if (!nodes.has(id)) nodes.set(id, { dataset: {}, value: id === 'inventory-sort' ? 'pnl' : '', innerHTML: '', textContent: '', listeners: {},
+      addEventListener(type, handler) { this.listeners[type] = handler; }, querySelectorAll: () => [], setAttribute() {}, removeAttribute() {}, contains: () => false });
+    return nodes.get(id);
+  };
+  const window = { addEventListener() {}, InventoryRules: { rule: () => '', shared: () => '' }, PaperUI: {
+    bindFilters() {}, pagerMarkup: () => '', bindPager: () => () => {}, accountMount: () => '',
+    accountMetrics: (account) => account, updateFilterContext() {}, readFilters: () => ({}), matchesFilters: () => true,
+    paginate: (rows) => ({ rows, page: 1 }), pct: () => '—', patch: (target, markup) => { target.innerHTML = markup; }, refreshAccounts() {}, refreshRules() {},
+  } };
+  const document = { getElementById: node, querySelectorAll: (selector) => selector.includes('inventory-sizing') ? inputs : [], activeElement: null };
+  vm.runInNewContext(readFileSync(new URL('../../src/arb_research/live/static/inventory.js', import.meta.url), 'utf8'), { window, document, URLSearchParams, console });
+  const expand = (rule) => node('inventory-rows').listeners.click({ target: { closest: (selector) => selector === 'button[data-rule]' ? { dataset: { rule } } : null } });
+  return { window, node, inputs, expand };
+}
+
+test('actual inventory renderer exports the selected account mode and the selected batch definition', () => {
+  const view = inventoryView();
+  const module = (id) => ({ enabled: true, definitions: [{ id, name: id }], accounts: ['fixed', 'martin11'].map((sizing) => ({ id: `${id}:${sizing}`, rule: id, name: id, sizing })) });
+  const state = { candidateInventory: module('original-rule'), paperBatches: { batches: [{ batchId: 'new-batch', ...module('batch-rule') }] } };
+  view.window.renderInventory(state); view.expand('original-rule');
+  assert.match(view.node('inventory-rows').innerHTML, /data-export-source="inventory" data-export-strategy-id="original-rule" data-export-sizing="martin11"/);
+  view.inputs[0].listeners.change(); view.expand('original-rule');
+  assert.match(view.node('inventory-rows').innerHTML, /data-export-strategy-id="original-rule" data-export-sizing="fixed"/);
+  view.node('inventory-source').value = 'new-batch'; view.node('inventory-source').listeners.change(); view.expand('batch-rule');
+  assert.match(view.node('inventory-rows').innerHTML, /data-export-source="new-batch" data-export-strategy-id="batch-rule" data-export-sizing="fixed"/);
+  assert.doesNotMatch(view.node('inventory-rows').innerHTML, /data-export-strategy-id="original-rule"/);
+});

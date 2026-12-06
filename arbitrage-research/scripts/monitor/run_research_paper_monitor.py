@@ -33,6 +33,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--proxy", help="Optional HTTP/HTTPS/WebSocket proxy URL")
     parser.add_argument("--paper-quantity", type=Decimal, help="Override config paper quantity")
     parser.add_argument("--duration-hours", type=float, help="Stop automatically after this many hours")
+    parser.add_argument("--paper-batches", type=Path, help="Optional independent paper cohort configuration")
+    parser.add_argument("--audit-reports-dir", type=Path, default=ROOT / "outputs/book_audit",
+                        help="Independent read-only audit report directory shown in the dashboard")
     return parser.parse_args()
 
 
@@ -72,6 +75,8 @@ async def run(args: argparse.Namespace) -> None:
         enable_early_exit=bool(raw.get("enable_early_exit", False)),
         proxy=args.proxy,
         candidates_enabled=bool(raw.get("candidates_enabled", False)),
+        paper_batches_path=(getattr(args, "paper_batches", None) or
+                            ROOT / "configs/research/paper_batches_v1.json"),
     )
     monitor = ResearchPaperMonitor(config)
     dashboard = DashboardServer(
@@ -80,6 +85,10 @@ async def run(args: argparse.Namespace) -> None:
         args.port,
         gate_state_path=(data_root or ROOT / "data") / "gate_monitor/state/latest.json",
         inventory_journal=data_dir / "candidates" / "inventory-v1" / "accounts.ndjson",
+        legacy_journal=data_dir / "candidates" / "v1" / "accounts.ndjson",
+        paper_journals=monitor.paper_batches.journal_sources() if monitor.paper_batches is not None else None,
+        data_dir=data_dir,
+        audit_reports_dir=args.audit_reports_dir,
     )
     dashboard.start()
     monitor.dashboard_url = f"http://{args.host}:{dashboard.port}/"

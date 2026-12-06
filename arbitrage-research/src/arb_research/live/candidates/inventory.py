@@ -16,6 +16,10 @@ from ...platform_io import exclusive_lock
 from ..log_storage import partition_lock
 from .engine import SECOND, buy_budget, fresh, week_key
 from .inventory_signals import ROUND, direction, ema_allows, trigger
+from ...portable_strategy.liquidity import book_allowed, price_cap
+from ...portable_strategy.runtime import probe as portable_probe, decide as portable_decide
+from .governance import failure_stop, metadata, public_account
+from ..execution_quality import execution_evidence
 
 REGISTRY = json.loads(Path(__file__).with_name('inventory_registry.json').read_text(encoding='utf-8'))
 MODEL = dict(version=REGISTRY['version'], orderDelayMs=300, maxAgeMs=2000,
@@ -27,11 +31,19 @@ FINGERPRINT = hashlib.sha256(json.dumps(MODEL, sort_keys=True).encode()).hexdige
 
 
 class InventoryEngine:
-    def __init__(self, directory: Path, started_us: int, strategies=None):
+    def __init__(self, directory: Path, started_us: int, strategies=None, *,
+                 stop_after_failure=False, batch_id="existing-inventory",
+                 batch_label="原81候选", definition_version="T087-v1",
+                 account_namespace=None, record_observations=True):
         self.directory = directory
         directory.mkdir(parents=True, exist_ok=True)
         self.writer_lock = exclusive_lock(directory / 'writer.lock')
         self.journal = directory / 'accounts.ndjson'
+        self.stop_after_failure = bool(stop_after_failure)
+        self.batch_id, self.batch_label = batch_id, batch_label
+        self.definition_version = definition_version
+        self.account_namespace = account_namespace or REGISTRY['version']
+        self.record_observations = bool(record_observations)
         self.lock = threading.RLock()
         self.specs = {r['id']: r for r in (REGISTRY['strategies'] if strategies is None else strategies)}
         self.fingerprint = FINGERPRINT if strategies is None else hashlib.sha256(json.dumps(strategies, sort_keys=True).encode()).hexdigest()
@@ -77,6 +89,7 @@ class InventoryEngine:
                 if not a['registered']:
                     a['registered'] = True
                     self._event('ACCOUNT_STARTED', started_us, a)
+                self._apply_failure_stop(a, started_us)
             self._flush()
             self.public_state = self.state()
         except BaseException:
@@ -84,7 +97,7 @@ class InventoryEngine:
             raise
 
     def _new_account(self, spec, sizing, at):
-        return dict(id=f'{REGISTRY["version"]}:{spec["id"]}:{sizing}', rule=spec['id'],
+        return dict(id=f'{self.account_namespace}:{spec["id"]}:{sizing}', rule=spec['id'],
                     sizing=sizing, startedUs=at, registered=False, cash='2047', pnl='0', spent='0', fees='0',
                     wins=0, losses=0, lossStreak=0, maxLossStreak=0, segmentLossStreak=0, maxSegmentLossStreak=0,
                     step=0, maxBudget='0', peakPnl='0', maxDrawdown='0', cyclePnl='0', cycleTrades=0,
@@ -96,11 +109,21 @@ class InventoryEngine:
 
     def _event(self, kind, now, account=None, **details):
         row = dict(type=kind, atUs=now, fingerprint=self.fingerprint, **details)
+        row['metadata'] = metadata(account or {}, batch_id=self.batch_id,
+                                   definition_version=self.definition_version,
+                                   stop_after_failure=self.stop_after_failure, label=self.batch_label)
         if account is not None:
             row.update(accountId=account['id'], account=deepcopy(account))
         self.buffer.append(row)
         if kind != 'CHECKPOINT':
             self.recent.append({k: v for k, v in row.items() if k != 'account'})
+
+    def _apply_failure_stop(self, a, now):
+        if failure_stop(a, now, self.stop_after_failure):
+            if a['pending']:
+                self._no_fill(a, now, '11档失败归档，取消尚未执行的模拟订单')
+            self.reasons[a['id']] = '11档失败，账户已归档；持仓继续结算'
+            self._event('FAILURE_STOP', now, a, reason='11档失败')
 
     def _flush(self):
         if not self.buffer:
@@ -149,34 +172,36 @@ class InventoryEngine:
                 self._no_fill(a, now, '数据断档，待执行单不补成交')
             self._event('DATA_GAP', now, a)
 
-    def _no_fill(self, a, now, reason):
+    def _no_fill(self, a, now, reason, book=None, time_sync=None):
         p, a['pending'] = a['pending'], None
         a['noFills'] += 1
         self.reasons[a['id']] = reason
-        self._event('NO_FILL', now, a, marketId=p['market']['marketId'], side=p['side'], reason=reason)
+        self._event('NO_FILL', now, a, marketId=p['market']['marketId'], side=p['side'], reason=reason,
+                    executionEvidence=execution_evidence(p, book, now, reason=reason, time_sync=time_sync))
 
     def _execute(self, a, market, books, feed, now):
         p = a['pending']
         if now < p['dueUs']:
             return
+        book = books.get(p['side'])
         spec = self.specs[a['rule']]
         if now - p['dueUs'] > SECOND:
-            return self._no_fill(a, now, '执行调度超过1秒')
+            return self._no_fill(a, now, '执行调度超过1秒', book, feed.get('timeSync'))
         if not market or market['marketId'] != p['market']['marketId']:
-            return self._no_fill(a, now, '市场切换')
+            return self._no_fill(a, now, '市场切换', book, feed.get('timeSync'))
         remaining = (market['endUs'] - now) / SECOND
         if now >= market['endUs'] or remaining < spec['minRemaining']:
-            return self._no_fill(a, now, '执行时已超过入场截止')
+            return self._no_fill(a, now, '执行时已超过入场截止', book, feed.get('timeSync'))
         if feed.get('timeSync', {}).get('status') != 'synced':
-            return self._no_fill(a, now, '执行时校时不可用')
-        book = books.get(p['side'])
+            return self._no_fill(a, now, '执行时校时不可用', book, feed.get('timeSync'))
         if not fresh(book, now):
-            return self._no_fill(a, now, '执行时盘口缺失或超过2秒')
+            return self._no_fill(a, now, '执行时盘口缺失或超过2秒', book, feed.get('timeSync'))
         fill = buy_budget(book['asks'], D(p['budget']), D(p['cap']))
         if not fill:
-            return self._no_fill(a, now, '执行时限价内深度不足完整预算')
+            return self._no_fill(a, now, '执行时限价内深度不足完整预算', book, feed.get('timeSync'))
         a['pending'] = None
         a['position'] = dict(p, **fill, executionUs=now, actualDelayMs=(now - p['decisionUs']) / 1000,
+                             executionEvidence=execution_evidence(p, book, now, fill=fill, time_sync=feed.get('timeSync')),
                              executionSourceUs=book['sourceUs'], executionReceivedUs=book['receivedUs'],
                              slippage=str(D(fill['vwap']) - D(p['decisionVwap'])))
         for key, delta in (('cash', -D(fill['cost'])), ('spent', D(fill['cost'])), ('fees', D(fill['fee']))):
@@ -186,7 +211,8 @@ class InventoryEngine:
         week = week_key(now)
         a['weekly'][week] = a['weekly'].get(week, 0) + 1
         self._event('FILLED', now, a, marketId=market['marketId'], side=p['side'],
-                    budget=p['budget'], slippage=a['position']['slippage'], **fill)
+                    budget=p['budget'], slippage=a['position']['slippage'], **fill,
+                    executionEvidence=a['position']['executionEvidence'])
 
     def _settle(self, a, now):
         p = a['position']
@@ -225,107 +251,23 @@ class InventoryEngine:
         a['availableUs'] = max(label['receivedUs'], p['market']['endUs'] + 60 * SECOND)
         self._event('SETTLED', now, a, marketId=p['market']['marketId'], side=p['side'],
                     winner=label['winner'], won=won, pnl=str(pnl))
+        self._apply_failure_stop(a, now)
 
     def _probe(self, spec, market, books, feed, data, now):
-        if spec['mode'] in ('window', 'engulfing'):
-            return None
-        side, _, features = direction(spec, market, feed, data, now, self.trail)
-        key = f'{spec["id"]}|{side}'
-        if not side or key in self.probes:
-            return
-        book = books.get(side)
-        if not self._book_allowed(spec, book, now):
-            return
-        fill = buy_budget(book['asks'], D(1), self._cap(spec))
-        if fill:
-            self.probes[key] = dict(side=side, atUs=now, allowed=ema_allows(spec, side, data, now), features=features)
-            # Persist rejected first opportunities too: a restart must not turn
-            # an EMA rejection into a later, more favourable entry.
-            self._event('PROBE_SEEN', now, rule=spec['id'], side=side, allowed=self.probes[key]['allowed'])
+        result = portable_probe(spec, market, books, feed, data, now, self.trail, self.probes)
+        if result:
+            first = result['probe']
+            # Persist rejected first opportunities before any later decision.
+            self._event('PROBE_SEEN', now, rule=spec['id'], side=first['side'], allowed=first['allowed'])
 
-    @staticmethod
-    def _cap(spec):
-        # Prices are supplied as decimal strings; strict <.50 has an exact,
-        # exclusive boundary rather than a binary floating epsilon.
-        return D('.499999999999999999') if spec['strictCap'] else D('.50')
-
-    @staticmethod
-    def _book_allowed(spec, book, now):
-        if not fresh(book, now) or not book['asks']:
-            return False
-        prices = [D(str(x[0])) for x in book['asks'] if D(str(x[1])) > 0 and D(str(x[0])) > 0]
-        if not prices:
-            return False
-        best = min(prices)
-        return D(str(spec['askMin'])) <= best < D('.50') if spec['strictCap'] else D(str(spec['askMin'])) <= best <= D('.50')
+    _cap = staticmethod(price_cap)
+    _book_allowed = staticmethod(book_allowed)
 
     def _decision(self, a, spec, market, books, feed, data, now):
-        if a['stopped']:
-            return '余额不足，账户已停止'
-        if not market:
-            return '等待市场'
-        remaining = (market['endUs'] - now) / SECOND
-        if not spec['minRemaining'] <= remaining <= spec['maxRemaining'] or now >= market['endUs']:
-            return f'等待剩余{spec["maxRemaining"]}–{spec["minRemaining"]}秒'
-        if feed.get('timeSync', {}).get('status') != 'synced':
-            return '校时未就绪或已过期'
-        if a['window'] and not a['position'] and now >= a['window']['expiresUs']:
-            a['window'] = None
-            self._event('WINDOW_ENDED', now, a)
-        if spec['mode'] in ('window', 'engulfing'):
-            signal = trigger(spec, market, data, now)
-            key = market['marketId']
-            if signal and a['seenTrigger'] != key:
-                a['seenTrigger'] = key
-                if not a['window'] and not a['position'] and not a['pending']:
-                    horizon = spec.get('horizon', 1)
-                    a['window'] = dict(side=signal['side'], targetStartUs=market['startUs'],
-                                       expiresUs=market['startUs'] + horizon * ROUND if horizon else 2 ** 63 - 1)
-                self._event('TRIGGER_SEEN', now, a)
-            if not a['window']:
-                return '等待新的同向阈值或吞没信号'
-            side, features = a['window']['side'], dict(window=a['window'])
-        else:
-            side, reason, features = direction(spec, market, feed, data, now, self.trail)
-            if not side:
-                return reason
-        if a['position'] or a['pending']:
-            return '已有持仓或待执行订单'
-        if now < a['availableUs']:
-            return '等待官方结果和结束后60秒资金释放'
-        flag = f'{market["marketId"]}|{side}'
-        if flag in a['attempted']:
-            return '本场该方向已提交，不补单'
-        probe = None if spec['mode'] in ('window', 'engulfing') else self.probes.get(f'{spec["id"]}|{side}')
-        if spec['mode'] not in ('window', 'engulfing') and not probe:
-            return '等待首个1U可成交机会'
-        if probe and not probe['allowed']:
-            return '首个机会被EMA拒绝，本场该方向不补找'
-        if probe and probe['atUs'] != now:
-            return '首个可成交机会已过去，不在本场补找'
-        budget = D(2) ** a['step'] if a['sizing'] == 'martin11' else D(1)
-        if D(a['cash']) < budget:
-            a['stopped'] = True
-            self._finish_chain(a, 'stop')
-            self._event('BANKROLL_STOP', now, a, budget=str(budget))
-            return '余额不足下一档，账户停止'
-        book = books.get(side)
-        if not self._book_allowed(spec, book, now):
-            return '盘口陈旧或卖一不在入场范围'
-        if not buy_budget(book['asks'], D(1), self._cap(spec)):
-            return '等待首个1U完整深度机会'
-        # Historical funding models resized the first 1U candidate once. Do
-        # not keep searching later favourable depth after a resized rejection.
-        a['attempted'].append(flag)
-        fill = buy_budget(book['asks'], budget, self._cap(spec))
-        if not fill:
-            a['noFills'] += 1
-            self._event('RESIZE_REJECTED', now, a, marketId=market['marketId'], side=side, budget=str(budget))
-            return '当前倍投金额深度不足，本场该方向不补单'
-        a['pending'] = dict(market=market, side=side, budget=str(budget), cap=str(self._cap(spec)),
-                            decisionUs=now, dueUs=now + 300_000, decisionVwap=fill['vwap'], features=features)
-        self._event('ATTEMPT', now, a, marketId=market['marketId'], side=side, budget=str(budget))
-        return '已提交模拟订单，等待300毫秒执行'
+        return portable_decide(
+            a, spec, market, books, feed, data, now, self.trail, self.probes,
+            emit=lambda kind, **details: self._event(kind, now, a, **details),
+            finish_chain=lambda reason: self._finish_chain(a, reason))
 
     def tick(self, market, books, feed, data, labels, now):
         with self.lock:
@@ -371,7 +313,7 @@ class InventoryEngine:
                         self.reasons[a['id']] = self._decision(a, self.specs[a['rule']], market, books, feed, data, now)
                     # At most one shared compressed snapshot per second, never
                     # one copy per account. Account journals reference atUs.
-                    if market:
+                    if market and self.record_observations:
                         partition = datetime.fromtimestamp(now / SECOND, timezone.utc).strftime('%Y-%m-%d/%H')
                         if partition != self.partition:
                             self._close_observation()
@@ -417,7 +359,11 @@ class InventoryEngine:
     def state(self):
         rows = []
         for a in self.accounts.values():
-            r = {k: deepcopy(v) for k, v in a.items() if k not in ('attempted', 'registered', 'seenTrigger')}
+            r = public_account(a, batch_id=self.batch_id, definition_version=self.definition_version,
+                               stop_after_failure=self.stop_after_failure, label=self.batch_label)
+            for key in ('attempted', 'registered', 'seenTrigger'):
+                r.pop(key, None)
+            r.setdefault('initialCapital', '2047')
             n = a['wins'] + a['losses']
             r.update(name=self.specs[a['rule']]['name'], group=self.specs[a['rule']]['group'],
                      winRate=a['wins'] / n if n else None,
@@ -425,6 +371,8 @@ class InventoryEngine:
                      reason=self.reasons.get(a['id'], '等待行情'), unfinishedPnl=a['cyclePnl'])
             rows.append(r)
         return dict(enabled=True, version=REGISTRY['version'], fingerprint=self.fingerprint,
+                    batchId=self.batch_id, label=self.batch_label,
+                    definitionVersion=self.definition_version, observedAtUs=self.last_tick,
                     groups=REGISTRY['groups'], definitions=list(self.specs.values()), firstRecordedUs=self.first_us,
                     failure=self.failure, coverage=dict(self.coverage), accounts=rows,
                     recentEvents=list(self.recent)[-40:])

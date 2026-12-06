@@ -55,12 +55,28 @@ jobs:
           arbitrage-research/tests/test_dashboard.py
           arbitrage-research/tests/test_research_kernels.py
           arbitrage-research/tests/test_research_workspace.py
+          arbitrage-research/tests/test_book_audit.py
+          arbitrage-research/tests/test_book_timestamp_guard.py
+          arbitrage-research/tests/test_clock_quality.py
+          arbitrage-research/tests/test_clock_sync_diagnostics.py
+          arbitrage-research/tests/test_paper_analytics.py
+          arbitrage-research/tests/test_paper_governance_batches.py
+          arbitrage-research/tests/test_paper_quality.py
+          arbitrage-research/tests/test_portable_runtime.py
+          arbitrage-research/tests/test_quality_events.py
+          arbitrage-research/tests/test_strategy_bundle.py
+          arbitrage-research/tests/test_strategy_export.py
           arbitrage-live/tests/test_settings.py
           arbitrage-live/tests/test_dashboard.py
           arbitrage-live/tests/test_runner.py
           arbitrage-realtime/tests
-      - name: Test Gate parser without browser dependencies
-        run: node --test arbitrage-research/tests/node/gate_low_frequency_monitor.test.mjs
+      - name: Test paper interface and Gate parser without browser dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nodeTests = @(Get-ChildItem -LiteralPath 'arbitrage-research/tests/node' -Filter '*.test.mjs' | ForEach-Object FullName)
+          if ($nodeTests.Count -eq 0) { throw 'No Node regression tests found' }
+          node --test @nodeTests
       - name: Build optimized portable collector runtime
         run: python tools/windows/build.py --output dist/windows
       - name: Test relocated portable package on Windows

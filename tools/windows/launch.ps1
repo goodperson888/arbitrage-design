@@ -72,7 +72,7 @@ function Expand-Checked([string]$archive, [string]$target) {
 
 try {
     if (-not $ManagerArgs -or $ManagerArgs.Count -eq 0) { $ManagerArgs = @('launch') }
-    $readOnlyOrStop = $ManagerArgs[0] -in @('stop', 'status', 'open')
+    $readOnlyOrStop = $ManagerArgs[0] -in @('stop', 'status', 'open', 'audit-data')
     if ($ManagerArgs[0] -eq 'stop' -and -not (Test-Path -LiteralPath $settings)) {
         Write-Host '尚未配置启动，无需停止。'
         exit 0
@@ -132,7 +132,7 @@ try {
             Write-Host '运行环境已就绪。下次开启将直接复用，无需重新下载。'
         }
     }
-    if (-not (Test-Path -LiteralPath $python)) { throw '运行环境缺失，请先点击开启；停止操作不会安装软件。' }
+    if (-not (Test-Path -LiteralPath $python)) { throw '运行环境缺失，请使用完整包自带的运行环境或先完成安装；只读校对和停止操作不会安装软件。' }
     & $python -X utf8 -u (Join-Path $PSScriptRoot 'manager.py') @ManagerArgs
     $result = $LASTEXITCODE
 } catch {

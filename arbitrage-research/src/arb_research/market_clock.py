@@ -5,6 +5,8 @@ import asyncio
 import threading
 import time
 
+from .clock_diagnostics import ClockSyncDiagnostics
+
 
 class MarketClock:
     MAX_RTT_US = 1_000_000
@@ -18,6 +20,7 @@ class MarketClock:
 
     def __init__(self):
         self._lock = threading.RLock()
+        self._diagnostics = ClockSyncDiagnostics()
         self._server_us = None
         self._midpoint_ns = None
         self._received_ns = None
@@ -37,6 +40,10 @@ class MarketClock:
             if self._server_us is None:
                 return time.time_ns() // 1000
             return self._server_us + (time.monotonic_ns() - self._midpoint_ns) // 1000
+
+    def add_sync_listener(self, callback):
+        """Subscribe a non-blocking enqueue callback; returns an idempotent unsubscribe."""
+        return self._diagnostics.add_listener(callback)
 
     @classmethod
     def _sample_rtt_us(cls, server_ms, started_ns, received_ns):
@@ -73,7 +80,8 @@ class MarketClock:
                     "consecutiveFailures": self._consecutive_failures,
                     "poolRebuilds": self._pool_rebuilds,
                     "lastPoolRebuildAgeSeconds": None if self._pool_rebuilt_ns is None else max(0, (now - self._pool_rebuilt_ns) / 1e9),
-                    "poolCleanupError": self._pool_cleanup_error}
+                    "poolCleanupError": self._pool_cleanup_error,
+                    "syncDiagnostics": self._diagnostics.snapshot()}
 
     def client(self, proxy=None):
         """Owned by the service's async context, including startup and shutdown."""
@@ -92,32 +100,54 @@ class MarketClock:
             self.enabled = True
             self._attempted_ns = time.monotonic_ns()
             self._next_attempt_ns = None
+        round_started_ns = time.monotonic_ns()
+        round_started_wall_ns = time.time_ns()
+        attempts = []
         best = None
         last_error = None
         for url in self.URLS:
             # A slow initial handshake does not prevent a warm-connection sample.
             # Keep the fastest valid sample, never the fastest invalid response.
             for _ in range(self.SAMPLES_PER_ENDPOINT):
+                started = time.monotonic_ns()
                 try:
-                    started = time.monotonic_ns()
                     response = await client.get(url)
                     received = time.monotonic_ns()
                     response.raise_for_status()
                     server_ms = response.json()["serverTime"]
                     rtt = self._sample_rtt_us(server_ms, started, received)
+                    attempts.append(dict(endpoint=url, status="valid", roundTripMs=rtt / 1000,
+                                         serverTimeUs=str(server_ms * 1000), selected=False))
                     if best is None or rtt < best[0]:
-                        best = (rtt, server_ms, started, received, url)
+                        best = (rtt, server_ms, started, received, url, len(attempts) - 1)
                 except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError) as exc:
                     last_error = f"{type(exc).__name__}: {exc}"
+                    attempts.append(dict(endpoint=url, status="failed",
+                                         roundTripMs=max(0, time.monotonic_ns() - started) / 1e6,
+                                         error=last_error[:512], selected=False))
             if best is not None:
                 with self._lock:
+                    previous_at_midpoint = (self._server_us +
+                        (((best[2] + best[3]) // 2) - self._midpoint_ns) // 1000
+                        if self._server_us is not None else None)
                     self.accept_sample(best[1], best[2], best[3])
                     self._endpoint = best[4]
+                attempts[best[5]]["selected"] = True
+                adjustment_ms = ((best[1] * 1000 - previous_at_midpoint) / 1000
+                                 if previous_at_midpoint is not None else None)
+                self._record_sync_round(True, round_started_ns, round_started_wall_ns, attempts, adjustment_ms)
                 return True
         with self._lock:
             self.error = last_error or "未获得可用校时样本"
             self._consecutive_failures += 1
+        self._record_sync_round(False, round_started_ns, round_started_wall_ns, attempts)
         return False
+
+    def _record_sync_round(self, success, started_ns, started_wall_ns, attempts, adjustment_ms=None):
+        self._diagnostics.complete_round(success=success, started_ns=started_ns,
+            started_wall_ns=started_wall_ns, completed_ns=time.monotonic_ns(), local_ns=time.time_ns(),
+            received_us=self.now_us(), time_sync=self.snapshot(), attempts=attempts,
+            clock_adjustment_ms=adjustment_ms)
 
     async def _close_client(self, client):
         """A broken transport must not hang pool recovery or swallow cancellation."""

@@ -368,6 +368,8 @@ def test_service_closes_clock_client_when_startup_is_cancelled(monkeypatch, serv
         service_type = ResearchPaperMonitor if service_kind == "paper" else CrossMarketValidationService
         service = service_type.__new__(service_type)
         service.config = SimpleNamespace(proxy="http://127.0.0.1:7890")
+        if service_kind == "paper":
+            service.quality = SimpleNamespace(record_clock_sync=lambda event: None)
         created = []
 
         def create(proxy):

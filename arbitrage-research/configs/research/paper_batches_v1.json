@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "batches": [
+    {
+      "id": "example-new-batch",
+      "label": "新增批次示例（默认关闭）",
+      "enabled": false,
+      "definitionVersion": "v1",
+      "strategies": [
+        {
+          "baseStrategyId": "T086_N4H2_60",
+          "id": "example-n4h2",
+          "name": "新批次4连后最多跟2局",
+          "parameters": {}
+        }
+      ]
+    }
+  ]
+}

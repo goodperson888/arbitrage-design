@@ -97,7 +97,7 @@ def entry_rows(spec):
     return [dict(label=label, text=text) for label, text in rows]
 
 
-def build_rulebook():
+def build_rulebook(definitions=None):
     from .inventory import FINGERPRINT, MODEL, REGISTRY
 
     m = MODEL
@@ -121,11 +121,13 @@ def build_rulebook():
         'fixed': [('下注金额', '每次含费1U；亏损后仍为1U，不进行翻倍。')],
         'martin11': [
             ('下注金额', f'共{m["levels"]}档，含费预算依次为1、2、4…{2 ** (m["levels"] - 1)}U；每档重新检查足额深度。'),
-            ('加仓与轮次结束', f'赢一笔后回1U；未赢则下一笔翻倍，第{m["levels"]}档仍亏记失败轮并回1U，'
-             '余额不足下一档则停止。赢一笔重置不保证整轮盈利，未完成轮已结算亏损仍计入总收益。'),
+            ('加仓与轮次结束', f'赢一笔后回1U；未赢则下一笔翻倍，第{m["levels"]}档仍亏记失败轮。'
+             '新版监控停止该倍投账户新增开仓并归档，原持仓继续结算；旧版曾归1U继续运行的记录保留。'
+             '余额不足下一档也会停止，原因单列。赢一笔重置不保证整轮盈利，未完成轮已结算亏损仍计入总收益。'),
         ],
     }
     return dict(version='inventory-rulebook-v1', fingerprint=FINGERPRINT,
-                rules={s['id']: dict(name=s['name'], rows=entry_rows(s)) for s in REGISTRY['strategies']},
+                rules={s['id']: dict(name=s['name'], rows=entry_rows(s))
+                       for s in (REGISTRY['strategies'] if definitions is None else definitions)},
                 execution=[dict(label=k, text=v) for k, v in execution],
                 sizing={key: [dict(label=k, text=v) for k, v in rows] for key, rows in sizing.items()})

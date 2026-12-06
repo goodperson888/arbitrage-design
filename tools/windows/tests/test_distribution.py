@@ -77,6 +77,15 @@ def test_application_copy_from_actual_repository_preserves_sources(tmp_path):
         "from arb_research.live.candidates.inventory import REGISTRY; print(len(REGISTRY['strategies']))"],
         cwd=app, env=env, text=True)
     assert result.strip() == "81"
+    # The customer copy contains the exact same portable runtime, even without
+    # the development checkout or research dependencies on its import path.
+    from arb_research.portable_strategy.bundle import HASHED_RUNTIME_FILES, runtime_descriptor
+    core_path = app / "arbitrage-research/src/arb_research/portable_strategy"
+    assert all((core_path / name).is_file() for name in HASHED_RUNTIME_FILES)
+    packaged_hash = subprocess.check_output([sys.executable, "-I", "-S", "-c",
+        "import sys; sys.path.insert(0,sys.argv[1]); from arb_research.portable_strategy.bundle import runtime_descriptor; print(runtime_descriptor()['sourceHash'])",
+        str(app / "arbitrage-research/src")], cwd=app, text=True)
+    assert packaged_hash.strip() == runtime_descriptor()["sourceHash"]
     assert (app / "arbitrage-research/src/arb_research/live/static/inventory.js").is_file()
     # Every Python package and static resource is available at the same path.
     for source, target in distribution.select_files(names):

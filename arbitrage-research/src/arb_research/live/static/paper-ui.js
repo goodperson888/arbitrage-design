@@ -1,0 +1,279 @@
+"use strict";
+
+/* Shared paper research controls. All dates are rendered in Asia/Shanghai.
+   This module never writes to the original paper ledgers. */
+((root) => {
+  const esc = (v) => String(v ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#039;");
+  const num = (v, d = 2) => v == null || !Number.isFinite(Number(v)) ? "—" : Number(v).toLocaleString("zh-CN", { maximumFractionDigits: d });
+  const money = (v) => v == null ? "—" : `${Number(v) >= 0 ? "+" : ""}${num(v, 3)}U`;
+  const stamp = (us) => Number(us) > 0 ? new Date(Number(us) / 1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "—";
+  const pct = (v) => v == null ? "—" : `${num(v, 3)}%`;
+  const finite = (v, fallback = 0) => Number.isFinite(Number(v)) ? Number(v) : fallback;
+
+  function accountMetrics(a, generatedAtUs) {
+    const capital = finite(a.initialCapital ?? a.capital, a.sizing === "fixed" && a.source === "legacy" ? 100 : 2047);
+    const start = a.enabledAtUs || a.startedUs;
+    const failures = a.sizing === "fixed" ? null : finite(a.failures ?? a.capLossCycles);
+    return { ...a, initialCapital: capital, settledTrades: finite(a.settledTrades, finite(a.wins) + finite(a.losses)),
+      roiPct: a.roiPct ?? (capital ? finite(a.pnl) / capital * 100 : null),
+      maxDrawdown: finite(a.maxDrawdown), maxDrawdownPct: a.maxDrawdownPct ?? (capital ? finite(a.maxDrawdown) / capital * 100 : null),
+      observationDays: a.observationSpanDays ?? a.observationDays ?? (start && generatedAtUs ? Math.max(0, generatedAtUs - start) / 86400000000 : null),
+      failures, balanceStatus: a.balanceStatus || (a.failureStopped ? "failure_stopped" : a.stopped ? finite(a.cash) <= 0 ? "depleted" : "insufficient_balance" : failures > 0 ? "historical_failure" : "active"),
+      maxLossStreak: finite(a.maxLossStreak), batchId: a.batchId || (a.source === "legacy" ? "existing-legacy" : "existing-inventory") };
+  }
+
+  function matchesFilters(row, filters) {
+    return filters.every(({ field, op, value }) => {
+      const actual = row[field];
+      if (actual == null) return false;
+      if (op === "eq") return String(actual) === String(value);
+      if (op === "gte") return Number(actual) >= Number(value);
+      if (op === "lte") return Number(actual) <= Number(value);
+      return false;
+    });
+  }
+
+  function paginate(rows, page = 1, pageSize = 30) {
+    pageSize = [30, 50, 100].includes(Number(pageSize)) ? Number(pageSize) : 30;
+    const total = rows.length, totalPages = Math.max(1, Math.ceil(total / pageSize));
+    page = Math.max(1, Math.min(totalPages, Math.trunc(Number(page)) || 1));
+    return { rows: rows.slice((page - 1) * pageSize, page * pageSize), page, pageSize, total, totalPages };
+  }
+
+  function filterMarkup(prefix) {
+    const input = (id, label, step = "any") => `<label>${label}<input id="${prefix}-${id}" data-paper-filter type="number" min="0" step="${step}" inputmode="decimal" placeholder="不限"></label>`;
+    return `<details class="paper-filters panel" open><summary>筛选账户 · 所有条件同时满足</summary><div class="paper-filter-grid">
+      <label>最大回撤上限<div class="paper-input-pair"><input id="${prefix}-drawdown" data-paper-filter type="number" min="0" step="any" placeholder="不限" aria-label="最大回撤上限"><select id="${prefix}-drawdown-unit" data-paper-filter aria-label="回撤单位"><option value="maxDrawdown">U</option><option value="maxDrawdownPct">本金 %</option></select></div></label>
+      <label>本金收益率至少 %<input id="${prefix}-roi" data-paper-filter type="number" step="any" placeholder="不限"></label>
+      ${input("samples", "最少已结算样本", "1")}${input("days", "观察跨度至少（天，含中断）")}
+      <label>11档失败轮<select id="${prefix}-failures" data-paper-filter><option value="none">无失败（默认）</option><option value="all">全部，含失败</option><option value="has">有失败</option></select></label>
+      <label>账户状态<select id="${prefix}-balance" data-paper-filter><option value="active">观察中（默认）</option><option value="all">全部状态</option><option value="historical_failure">旧账曾失败仍观察</option><option value="failure_stopped">11档失败停止</option><option value="insufficient_balance">余额不足停止</option><option value="depleted">余额耗尽</option></select></label>
+      ${input("streak", prefix === "combination" ? "单腿最大连亏 ≤" : "最长连亏上限", "1")}
+      <label>观察批次<select id="${prefix}-batch" data-paper-filter><option value="">全部批次</option></select></label>
+      <button type="button" data-paper-reset="${prefix}">清空条件 · 查看全部</button>
+      </div><p id="${prefix}-filter-status" class="candidate-note" role="status">默认观察中、无11档失败；可随时查看全部。固定1U没有11档失败概念。</p></details>`;
+  }
+
+  function readFilters(prefix, fixed = false) {
+    const get = (id) => document.getElementById(`${prefix}-${id}`);
+    const filters = [];
+    const addNumber = (id, field, op) => { const raw = get(id).value.trim(); if (raw !== "" && Number.isFinite(Number(raw))) filters.push({ field, op, value: Number(raw) }); };
+    addNumber("drawdown", get("drawdown-unit").value, "lte");
+    addNumber("roi", "roiPct", "gte"); addNumber("samples", "settledTrades", "gte");
+    addNumber("days", "observationDays", "gte"); addNumber("streak", "maxLossStreak", "lte");
+    if (!fixed && get("failures").value !== "all") filters.push({ field: "failures", op: get("failures").value === "has" ? "gte" : "eq", value: get("failures").value === "has" ? 1 : 0 });
+    if (get("balance").value !== "all") filters.push({ field: "balanceStatus", op: "eq", value: get("balance").value });
+    if (get("batch").value) filters.push({ field: "batchId", op: "eq", value: get("batch").value });
+    return filters;
+  }
+
+  function bindFilters(prefix, onChange) {
+    const container = document.getElementById(`${prefix}-filters`);
+    container.innerHTML = filterMarkup(prefix);
+    let timer;
+    container.addEventListener("input", (event) => {
+      if (!event.target.matches("input[data-paper-filter]")) return;
+      clearTimeout(timer); timer = setTimeout(onChange, 160);
+    });
+    container.addEventListener("change", (event) => { if (event.target.matches("select[data-paper-filter]")) onChange(); });
+    container.querySelector("[data-paper-reset]").addEventListener("click", () => {
+      container.querySelectorAll("input").forEach((input) => { input.value = ""; });
+      for (const id of ["failures", "balance"]) document.getElementById(`${prefix}-${id}`).value = "all";
+      document.getElementById(`${prefix}-batch`).value = "";
+      onChange();
+    });
+  }
+
+  function updateFilterContext(prefix, rows, fixed) {
+    const failure = document.getElementById(`${prefix}-failures`);
+    failure.disabled = fixed;
+    failure.title = fixed ? "固定1U没有11档失败概念；最长连亏仍可筛选" : "失败账户保留在完整账本中";
+    const balance = document.getElementById(`${prefix}-balance`);
+    for (const option of balance.options) option.disabled = fixed && ["historical_failure", "failure_stopped"].includes(option.value);
+    if (fixed && ["historical_failure", "failure_stopped"].includes(balance.value)) balance.value = "all";
+    const batch = document.getElementById(`${prefix}-batch`), chosen = batch.value;
+    const batches = [...new Set(rows.map((a) => a.batchId).filter(Boolean))].sort();
+    const key = batches.join("|");
+    if (batch.dataset.options !== key) {
+      batch.innerHTML = '<option value="">全部批次</option>' + batches.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+      batch.value = batches.includes(chosen) ? chosen : ""; batch.dataset.options = key;
+    }
+    const excluded = rows.filter((a) => finite(a.failures) > 0).length;
+    document.getElementById(`${prefix}-filter-status`).textContent = fixed
+      ? "固定1U：每笔预算1U，没有11档失败概念；回撤和最长连亏照常统计。筛选覆盖完整当前来源账户。"
+      : `当前来源共有${rows.length}本账户，其中${excluded}本有11档失败记录。默认隐藏失败和停止账户；“清空条件 · 查看全部”可恢复全部样本。筛选覆盖完整列表。`;
+  }
+
+  function pagerMarkup(prefix) {
+    return `<div class="research-pagination paper-pagination"><span id="${prefix}-page-label" aria-live="polite"></span><label>每页<select id="${prefix}-page-size" aria-label="每页条数"><option>30</option><option>50</option><option>100</option></select></label><button id="${prefix}-prev" type="button">上一页</button><button id="${prefix}-next" type="button">下一页</button><label>跳至<input id="${prefix}-jump" type="number" min="1" value="1" inputmode="numeric" aria-label="跳转页码"></label><button id="${prefix}-go" type="button">跳页</button></div>`;
+  }
+
+  function bindPager(prefix, onChange) {
+    let page = 1, totalPages = 1;
+    const get = (id) => document.getElementById(`${prefix}-${id}`);
+    const change = (next) => { page = Math.max(1, Math.min(totalPages, Math.trunc(Number(next)) || 1)); onChange(page, Number(get("page-size").value)); };
+    get("prev").addEventListener("click", () => change(page - 1));
+    get("next").addEventListener("click", () => change(page + 1));
+    get("go").addEventListener("click", () => change(get("jump").value));
+    get("jump").addEventListener("keydown", (event) => { if (event.key === "Enter") change(event.target.value); });
+    get("page-size").addEventListener("change", () => change(1));
+    return (data) => {
+      page = data.page; totalPages = Math.max(1, data.totalPages);
+      get("page-label").textContent = `第 ${page} / ${totalPages} 页 · 共 ${num(data.total, 0)} 条`;
+      get("prev").disabled = page <= 1; get("next").disabled = page >= totalPages;
+      get("jump").max = totalPages;
+      if (document.activeElement !== get("jump")) get("jump").value = page;
+    };
+  }
+
+  /* Move chart and account detail nodes into the replacement tree. Chart instances,
+     active gestures, and expanded account panels therefore survive SSE refresh. */
+  function patch(container, markup) {
+    if (container.dataset.markup === markup) return;
+    const template = document.createElement("template"); template.innerHTML = markup;
+    // Capture folds before persistent nodes are moved out of the old tree.
+    const opened = new Set([...container.querySelectorAll("details[data-fold][open]")].map((node) => node.dataset.fold));
+    for (const selector of ["[data-persist-key]", "[data-chart-key]"]) {
+      const attribute = selector.includes("persist") ? "data-persist-key" : "data-chart-key";
+      const old = new Map([...container.querySelectorAll(selector)].map((node) => [node.getAttribute(attribute), node]));
+      template.content.querySelectorAll(selector).forEach((placeholder) => { const node = old.get(placeholder.getAttribute(attribute)); if (node) placeholder.replaceWith(node); });
+    }
+    template.content.querySelectorAll("details[data-fold]").forEach((node) => { node.open = opened.has(node.dataset.fold); });
+    container.replaceChildren(template.content); container.dataset.markup = markup;
+    for (const [key, record] of charts) if (!record.node.isConnected) { record.chart.dispose(); charts.delete(key); }
+  }
+
+  const charts = new Map();
+  function renderChart(node, key, points, options = {}) {
+    if (!node) return;
+    if (!root.echarts) {
+      node.classList.add("paper-chart-unavailable");
+      node.textContent = "图表资源缺失：本地 ECharts 5.6.0 未加载。数值摘要与账本表格仍可查看，请检查 /vendor/echarts-5.6.0.min.js。";
+      return;
+    }
+    if (!points?.length) { node.textContent = "暂无已结算记录，曲线将在官方结算后出现。"; return; }
+    node.classList.remove("paper-chart-unavailable");
+    let record = charts.get(key);
+    if (record && record.node !== node) { record.chart.dispose(); charts.delete(key); record = null; }
+    if (!record) { node.textContent = ""; record = { node, chart: root.echarts.init(node, null, { renderer: "canvas" }) }; charts.set(key, record); }
+    const chart = record.chart, previous = chart.getOption() || {};
+    const style = getComputedStyle(document.documentElement), token = (name, fallback) => style.getPropertyValue(name).trim() || fallback;
+    const colors = [token("--color-primary", "#62a5ff"), token("--color-accent", "#d8a8ff"), token("--color-success", "#54cfa0"), token("--color-danger", "#fb8181")];
+    const text = token("--color-secondary-text", "#b0b8c5"), border = token("--color-border", "#3a4250");
+    const at = (p) => Number(p.ts ?? p.atUs) / 1000;
+    const pair = Boolean(options.pair), capital = finite(options.capital);
+    let peak = 0;
+    const drawdowns = points.map((p) => { const pnl = finite(pair ? p.combined : p.pnl ?? finite(p.equity) - capital); peak = Math.max(peak, pnl); return [at(p), p.drawdown ?? Math.max(0, peak - pnl)]; });
+    const line = (name, keyName, color) => ({ name, type: "line", showSymbol: false, symbolSize: 5, animation: false, lineStyle: { width: 2, color }, itemStyle: { color }, data: points.map((p) => [at(p), finite(p[keyName])]) });
+    const series = pair ? [line("A 累计收益", "a", colors[0]), line("B 累计收益", "b", colors[1]), line("组合累计收益", "combined", colors[2])]
+      : [{ ...line("已结算净值", "equity", colors[0]), data: points.map((p) => [at(p), p.equity ?? capital + finite(p.pnl)]) }];
+    series.push({ name: "回撤 U", type: "line", xAxisIndex: 1, yAxisIndex: 1, showSymbol: false, animation: false, lineStyle: { width: 1.5, color: colors[3] }, areaStyle: { color: colors[3], opacity: 0.13 }, itemStyle: { color: colors[3] }, data: drawdowns });
+    const axisLabel = (v) => new Date(v).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+    const zoom = previous.dataZoom?.[0] || {};
+    chart.setOption({ animation: false, aria: { enabled: true }, color: colors, backgroundColor: "transparent",
+      legend: { top: 0, textStyle: { color: text }, selected: previous.legend?.[0]?.selected || {} },
+      tooltip: { trigger: "axis", confine: true, axisPointer: { type: "cross" }, formatter: (items) => `${esc(axisLabel(items[0]?.value?.[0]))} 北京时间<br>${items.map((item) => `${item.marker}${esc(item.seriesName)}：${num(item.value[1], 3)}U`).join("<br>")}` },
+      axisPointer: { link: [{ xAxisIndex: "all" }] }, toolbox: { right: 12, top: 24, feature: { restore: { title: "重置视图" }, saveAsImage: { title: "保存曲线", name: "纸上账户曲线" } }, iconStyle: { borderColor: text } },
+      grid: [{ left: 72, right: 26, top: 58, height: "47%" }, { left: 72, right: 26, top: "67%", height: "16%" }],
+      xAxis: [0, 1].map((gridIndex) => ({ type: "time", gridIndex, axisLine: { lineStyle: { color: border } }, axisLabel: { color: text, formatter: axisLabel, hideOverlap: true }, splitLine: { show: false } })),
+      yAxis: [{ type: "value", name: pair ? "累计收益 U" : "已结算净值 U", scale: true, nameTextStyle: { color: text }, axisLabel: { color: text }, splitLine: { lineStyle: { color: border } } }, { type: "value", name: "回撤 U", gridIndex: 1, inverse: true, min: 0, nameTextStyle: { color: text }, axisLabel: { color: text }, splitLine: { lineStyle: { color: border } } }],
+      dataZoom: [{ type: "inside", xAxisIndex: [0, 1], start: zoom.start ?? 0, end: zoom.end ?? 100, filterMode: "none" }, { type: "slider", xAxisIndex: [0, 1], bottom: 0, height: 22, start: zoom.start ?? 0, end: zoom.end ?? 100, borderColor: border, textStyle: { color: text }, filterMode: "none" }], series
+    }, { notMerge: false, lazyUpdate: true });
+    chart.resize();
+  }
+
+  function summaryMarkup(metrics, fixed) {
+    return `<dl class="paper-summary"><div><dt>已结算净收益</dt><dd>${money(metrics.pnl)}</dd></div><div><dt>本金收益率</dt><dd>${pct(metrics.roiPct ?? finite(metrics.returnRate) * 100)}</dd></div><div><dt>最大回撤 / 本金</dt><dd>${num(metrics.maxDrawdown, 3)}U / ${pct(metrics.maxDrawdownPct)}</dd></div><div><dt>已结算样本 / 观察跨度</dt><dd>${num(metrics.settledTrades, 0)} / ${num(metrics.observationSpanDays ?? metrics.observationDays, 2)}天</dd></div><div><dt>${esc(metrics.lossStreakLabel || "最长连亏")}</dt><dd>${num(metrics.maxLossStreak, 0)}笔</dd></div><div><dt>${fixed ? "固定预算" : "11档失败 / 状态"}</dt><dd>${fixed ? "1U · 失败轮不适用" : `${num(metrics.failures, 0)}轮 / ${esc({ active: "观察中", historical_failure: "旧账曾失败仍观察", insufficient_balance: "余额停止", depleted: "余额耗尽", failure_stopped: "失败停止" }[metrics.balanceStatus] || metrics.balanceStatus || "—")}`}</dd></div></dl>`;
+  }
+
+  function accountMount(source, a) {
+    const key = `${source}:${a.id}`;
+    return `<section class="paper-account-detail" data-persist-key="${esc(key)}" data-account-source="${esc(source)}" data-account-id="${esc(a.id)}" aria-label="完整纸上账本分析"><p role="status">正在读取完整账本分析…</p></section>`;
+  }
+
+  function table(headers, rows, empty) {
+    return `<div class="table-scroll" tabindex="0"><table class="candidate-table"><thead><tr>${headers.map((v) => `<th>${v}</th>`).join("")}</tr></thead><tbody>${rows.join("") || `<tr><td colspan="${headers.length}">${empty}</td></tr>`}</tbody></table></div>`;
+  }
+
+  function analyticsMarkup(data, node) {
+    const m = data.metrics || {}, fixed = m.sizing === "fixed" || node.dataset.accountId.endsWith(":fixed");
+    const key = `account:${node.dataset.accountSource}:${node.dataset.accountId}`;
+    const histogram = Object.entries(data.lossRunSummary?.countsByLength || {}).map(([length, count]) => `${num(length, 0)}连亏 × ${num(count, 0)}段`).join(" · ");
+    const runRows = (data.lossRuns || []).map((r) => `<tr><td>${stamp(r.startTs ?? r.startUs)}</td><td>${stamp(r.endTs ?? r.endUs)}</td><td>${num(r.length, 0)}笔</td><td>${money(-Math.abs(finite(r.lossU)))}</td><td>${r.accountStopped ? "账户已停止（末段）" : r.open ? "进行中" : "已结束"}${r.crossesGap ? ` · 跨明确断档${num(r.gapCount, 0)}次` : r.possibleGap ? " · 可能跨断档（检查点区间）" : ""}</td></tr>`);
+    const trades = (data.trades || []).map((t) => `<tr><td>${stamp(t.executionUs ?? t.entryTs ?? t.atUs ?? t.entryUs)}</td><td>${esc(t.marketId)}</td><td>${esc(t.side)}</td><td>${num(t.cost ?? t.budget, 3)}U</td><td>${t.pnl == null ? "待结算" : money(t.pnl)}</td></tr>`);
+    const roundLabels = { unfinished: "进行中", completed: "赢单重置", gap: "断档中断", failure: "11档失败", stop: "余额停止", win: "赢单重置" };
+    const rounds = (data.rounds || []).map((r) => `<tr><td>${stamp(r.startTs ?? r.startUs)}</td><td>${stamp(r.endTs ?? r.endUs)}</td><td>${esc(r.reason ?? roundLabels[r.kind] ?? r.kind ?? r.type ?? "—")}</td><td>${num(r.trades ?? r.length, 0)}</td><td>${money(r.pnl)}</td></tr>`);
+    const pages = (kind, page) => page ? `<div class="paper-detail-pages"><span>第${page.page} / ${Math.max(1, page.totalPages)}页 · 共${num(page.total, 0)}条</span><button type="button" data-account-page="${kind}" data-page="${page.page - 1}" ${page.page <= 1 ? "disabled" : ""}>上一页</button><button type="button" data-account-page="${kind}" data-page="${page.page + 1}" ${page.page >= page.totalPages ? "disabled" : ""}>下一页</button></div>` : "";
+    return `<p class="paper-detail-error" role="status" ${data.meta?.complete === false ? "" : "hidden"}>${data.meta?.complete === false ? "账本回读中，当前统计尚未完整；页面会继续刷新。" : ""}</p>${summaryMarkup(m, fixed)}<p class="candidate-note">记录起点 ${stamp(m.observationStartUs)} · 截止 ${stamp(m.lastObservedAtUs || m.observationEndUs)}（北京时间） · 观察跨度包含中断，不代表有效完整覆盖；${m.gapCoverageComplete === false ? "旧账缺少精确断档事件，断档总数未知" : `明确断档${num(m.dataGapCount, 0)}次`}。</p><div class="paper-chart-toolbar"><span>已结算净值与回撤联动 · 北京时间</span><button type="button" data-chart-reset="${esc(key)}">重置缩放</button></div><div class="paper-chart" data-chart-key="${esc(key)}" role="img" aria-label="已结算净值和回撤交互曲线"></div><p class="candidate-note">滚轮或拖动底部滑块缩放，悬停查看时间与数值，点击图例开关系列。指标按完整账本计算，曲线最多${num(data.curveInfo?.returnedPoints ?? 400, 0)}个展示点。</p>
+      <details data-fold="${esc(key)}:loss"><summary>连亏起止日期与长度 · ${num(data.lossRunsPage?.total ?? runRows.length, 0)}段</summary><p class="candidate-note">${esc(histogram || "尚无已结算亏损")}。按完整连续段计数，包含当前未结束段。</p>${table(["开始（北京时间）", "最近亏损（北京时间）", "长度", "净亏损", "状态"], runRows, "尚无连亏段；未结算订单不算亏损。")}${pages("loss", data.lossRunsPage)}</details>
+      <details data-fold="${esc(key)}:rounds"><summary>全程轮次拆分${fixed ? " · 固定1U无11档失败轮" : ""}</summary>${table(["开始", "结束", "结束原因", "结算笔数", "轮净收益"], rounds, "暂无已结束轮次。")}${pages("round", data.roundsPage)}</details>
+      <details data-fold="${esc(key)}:trades"><summary>成交与结算明细 · ${num(data.tradesPage?.total ?? trades.length, 0)}笔</summary>${table(["入场（北京时间）", "市场", "方向", "成本", "已结算净收益"], trades, "暂无成交记录。")}${pages("trade", data.tradesPage)}</details>
+      ${root.PaperQuality?.accountMount(node.dataset.accountSource, node.dataset.accountId) || ""}
+      <p class="candidate-note">批次 ${esc(m.batchId || "原有账本")} · 规则 ${esc(m.definitionVersion || "原有冻结版本")} · 执行模型 ${esc(m.executionModelVersion || "原有冻结模型")} · 启用 ${stamp(m.enabledAtUs || m.startedUs || m.observationStartUs)} · 费用 ${esc(m.feeModelVersion || "冻结系数0.07")}</p>`;
+  }
+
+  async function loadAccount(node, force = false) {
+    if (!node?.isConnected || node.closest("[hidden], details:not([open])") || node.dataset.busy === "true") return;
+    if (!force && Date.now() - finite(node.dataset.fetchedAt) < 5000) return;
+    node.dataset.busy = "true";
+    const params = new URLSearchParams({ source: node.dataset.accountSource, accountId: node.dataset.accountId, lossPage: node.dataset.lossPage || 1, roundPage: node.dataset.roundPage || 1, tradePage: node.dataset.tradePage || 1, lossPageSize: 30, tradePageSize: 30, roundPageSize: 30 });
+    try {
+      const response = await fetch(`/api/paper-analytics?${params}`, { cache: "no-store" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      if (!node.isConnected) return;
+      patch(node, analyticsMarkup(data, node));
+      const status = node.querySelector(".paper-detail-error");
+      if (status) {
+        status.hidden = data.meta?.complete !== false;
+        status.textContent = data.meta?.complete === false ? "账本回读中，当前统计尚未完整；页面会继续刷新。" : "";
+      }
+      const chartNode = node.querySelector("[data-chart-key]");
+      renderChart(chartNode, chartNode.dataset.chartKey, data.curve || [], { capital: data.metrics?.initialCapital ?? data.metrics?.capital });
+      node.dataset.fetchedAt = Date.now();
+      root.PaperQuality?.refreshAccounts(node);
+    } catch (error) {
+      const message = `完整账本分析暂不可用：${error.message}。上方账户状态仍可查看；不会用最近事件冒充全程统计。`;
+      const status = node.querySelector(".paper-detail-error");
+      if (status) { status.hidden = false; status.textContent = message; }
+      else node.innerHTML = `<p role="status">${esc(message)}</p><button type="button" data-account-retry>重新读取</button>`;
+      node.dataset.fetchedAt = Date.now();
+    } finally { node.dataset.busy = "false"; }
+  }
+
+  function refreshAccounts(container = document) { container.querySelectorAll("[data-account-id]").forEach((node) => loadAccount(node)); }
+  const rulebooks = new Map();
+  async function refreshRules(container = document) {
+    for (const node of container.querySelectorAll("[data-rule-source]")) {
+      if (node.closest("[hidden], details:not([open])") || node.dataset.loaded || node.dataset.busy) continue;
+      const source = node.dataset.ruleSource;
+      node.dataset.busy = "true";
+      try {
+        if (!rulebooks.has(source)) rulebooks.set(source, fetch(`/api/inventory-rules?${new URLSearchParams({ source })}`, { cache: "no-store" }).then(async (response) => {
+          const book = await response.json(); if (!response.ok) throw new Error(book.error || `HTTP ${response.status}`); return book;
+        }).catch((error) => { rulebooks.delete(source); throw error; }));
+        const book = await rulebooks.get(source), rule = book.rules?.[node.dataset.ruleId];
+        if (!rule) throw new Error("该批次没有返回此策略的冻结规则");
+        const rows = [...(rule.rows || []), ...(book.execution || []), ...(book.sizing?.[node.dataset.ruleSizing] || [])];
+        node.innerHTML = `<p>批次 ${esc(source)} · 指纹 ${esc(book.fingerprint)}</p>${table(["规则", "本批次冻结定义"], rows.map((r) => `<tr><th>${esc(r.label)}</th><td>${esc(r.text)}</td></tr>`), "尚无规则说明")}`;
+        node.dataset.loaded = "true";
+      } catch (error) { node.innerHTML = `<p class="rules-warning">该批次规则暂不可用：${esc(error.message)}。请关闭后重新展开；不会用旧参数说明替代。</p>`; }
+      finally { delete node.dataset.busy; }
+    }
+  }
+  if (typeof document !== "undefined") {
+    document.addEventListener("toggle", (event) => { if (event.target.matches?.("details[open]")) { refreshAccounts(event.target); refreshRules(event.target); } }, true);
+    document.addEventListener("click", (event) => {
+      const button = event.target.closest("button"); if (!button) return;
+      if (button.dataset.chartReset) { const chart = charts.get(button.dataset.chartReset)?.chart; if (chart) chart.dispatchAction({ type: "dataZoom", start: 0, end: 100 }); }
+      const node = button.closest("[data-account-id]");
+      if (node && button.dataset.accountPage) { node.dataset[`${button.dataset.accountPage}Page`] = button.dataset.page; loadAccount(node, true); }
+      if (node && button.hasAttribute("data-account-retry")) loadAccount(node, true);
+    });
+    root.addEventListener("resize", () => charts.forEach(({ chart }) => chart.resize()));
+    root.addEventListener("monitor-tab-change", () => { charts.forEach(({ chart }) => chart.resize()); refreshAccounts(); });
+  }
+  const api = { esc, num, money, stamp, pct, accountMetrics, matchesFilters, paginate, filterMarkup, readFilters, bindFilters, updateFilterContext, pagerMarkup, bindPager, patch, renderChart, summaryMarkup, accountMount, refreshAccounts, refreshRules };
+  root.PaperUI = api;
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+})(typeof window !== "undefined" ? window : globalThis);

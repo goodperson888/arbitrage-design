@@ -10,17 +10,24 @@
   const stamp = (us) => us ? new Date(Number(us) / 1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "—";
   let latest = null;
   let sizing = "fixed";
-  const tabs = [get("tab-original"), get("tab-candidates"), get("tab-inventory"), get("tab-combinations")];
-  const hashes = ["#original", "#candidates", "#inventory", "#combinations"];
-  function selectTab(index, focus = false) {
+  let page = 1, pageSize = 30, sourceIndex = 0;
+  const UI = window.PaperUI;
+  const tabs = [get("tab-original"), get("tab-strategies"), get("tab-combinations"), get("tab-quality")];
+  const sources = [get("tab-inventory"), get("tab-candidates")];
+  function selectTab(index, focus = false, updateHash = true) {
     tabs.forEach((tab, i) => {
       tab.setAttribute("aria-selected", String(i === index));
       tab.tabIndex = i === index ? 0 : -1;
       get(tab.getAttribute("aria-controls")).hidden = i !== index;
     });
     if (focus) tabs[index].focus();
-    if (index !== 1) hideHelp();
-    history.replaceState(null, "", hashes[index]);
+    sources.forEach((tab, i) => {
+      tab.setAttribute("aria-selected", String(i === sourceIndex));
+      tab.tabIndex = i === sourceIndex ? 0 : -1;
+      get(tab.getAttribute("aria-controls")).hidden = i !== sourceIndex;
+    });
+    if (index !== 1 || sourceIndex !== 1) hideHelp();
+    if (updateHash) history.replaceState(null, "", index === 1 ? ["#inventory", "#candidates"][sourceIndex] : ["#original", "", "#combinations", "#quality"][index]);
     window.dispatchEvent(new CustomEvent("monitor-tab-change"));
   }
   tabs.forEach((tab, index) => {
@@ -31,12 +38,29 @@
       selectTab(event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length, true);
     });
   });
-  // Defer until all help state is initialized, including deep links on reload.
-  queueMicrotask(() => selectTab(Math.max(0, hashes.indexOf(location.hash))));
-  window.addEventListener("hashchange", () => selectTab(Math.max(0, hashes.indexOf(location.hash))));
-  document.querySelectorAll('input[name="candidate-sizing"]').forEach((input) => {
-    input.addEventListener("change", () => { sizing = input.value; if (latest) render(latest); });
+  sources.forEach((tab, index) => {
+    const select = (focus = false) => { sourceIndex = index; selectTab(1); if (focus) tab.focus(); };
+    tab.addEventListener("click", () => select());
+    tab.addEventListener("keydown", (event) => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      event.preventDefault(); sourceIndex = event.key === "Home" ? 0 : event.key === "End" ? 1 : 1 - index;
+      selectTab(1); sources[sourceIndex].focus();
+    });
   });
+  const restoreRoute = () => {
+    const hash = location.hash;
+    sourceIndex = hash === "#candidates" ? 1 : 0;
+    selectTab(["#inventory", "#candidates", "#strategies"].includes(hash) ? 1 : hash === "#combinations" ? 2 : hash === "#quality" ? 3 : 0, false, false);
+  };
+  // Defer until all help state is initialized, including deep links on reload.
+  queueMicrotask(restoreRoute);
+  window.addEventListener("hashchange", restoreRoute);
+  document.querySelectorAll('input[name="candidate-sizing"]').forEach((input) => {
+    input.addEventListener("change", () => { sizing = input.value; page = 1; if (latest) render(latest); });
+  });
+  UI.bindFilters("candidate", () => { page = 1; if (latest) render(latest); });
+  get("candidate-pagination").innerHTML = UI.pagerMarkup("candidate");
+  const updatePager = UI.bindPager("candidate", (next, size) => { page = next; pageSize = size; if (latest) render(latest); });
   const descriptions = {
     S1_net: "1分钟 ATR10×3 翻转 · 含费单位成本≤0.50",
     S1_gross: "1分钟 ATR10×3 翻转 · 名义价格≤0.50",
@@ -108,6 +132,7 @@
     if (!helpPinned && document.activeElement !== helpTrigger) hideTimer = setTimeout(hideHelp, 180);
   }
   const cards = get("candidate-cards");
+  cards.addEventListener("toggle", (event) => { if (event.target.matches(".paper-candidate-expansion") && event.target.open) UI.refreshAccounts(event.target); }, true);
   cards.addEventListener("mouseover", (event) => {
     const trigger = event.target.closest(".candidate-title-trigger");
     if (trigger && !trigger.contains(event.relatedTarget) && !helpPinned) showHelp(trigger);
@@ -172,9 +197,15 @@
     get("candidate-error").hidden = !error;
     get("candidate-error").textContent = error || "";
     const v = c.coverage || {};
-    get("candidate-coverage").textContent = `开始记录：${stamp(c.firstRecordedUs)} · 入场窗口观察${num(v.eligibleSeconds, 0)}秒 · 双边新鲜盘口${num(v.freshBothBookSeconds, 0)}秒 · 新鲜Spot${num(v.freshSpotSeconds, 0)}秒 · 指标就绪${num(v.indicatorReadySeconds, 0)}秒 · 锚点就绪${num(v.anchorReadySeconds, 0)}秒 · 调度漏秒${num(v.missedDecisionSeconds, 0)}`;
+    get("candidate-coverage").textContent = `开始记录：${stamp(c.firstRecordedUs)} · 截止：${stamp(c.observedAtUs)}（北京时间） · 入场窗口观察${num(v.eligibleSeconds, 0)}秒 · 双边新鲜盘口${num(v.freshBothBookSeconds, 0)}秒 · 新鲜Spot${num(v.freshSpotSeconds, 0)}秒 · 指标就绪${num(v.indicatorReadySeconds, 0)}秒 · 锚点就绪${num(v.anchorReadySeconds, 0)}秒 · 调度漏秒${num(v.missedDecisionSeconds, 0)}${c.observedAtUs && state.generatedAtUs - c.observedAtUs > 60000000 ? " · 此来源最后记录已超过60秒，请按截止时间理解数据" : ""}`;
     get("candidate-capital").textContent = sizing === "fixed" ? "各100U虚拟本金 · 每笔含费预算1U" : "各2047U虚拟本金 · 1U起，最多11档 · 各账户独立倍投";
-    const accounts = (c.accounts || []).filter((a) => a.sizing === sizing);
+    const allAccounts = (c.accounts || []).filter((a) => a.sizing === sizing).map((a) => UI.accountMetrics({ ...a, source: "legacy" }, c.observedAtUs || state.generatedAtUs));
+    UI.updateFilterContext("candidate", allAccounts, sizing === "fixed");
+    const filtered = allAccounts.filter((a) => UI.matchesFilters(a, UI.readFilters("candidate", sizing === "fixed")));
+    const paged = UI.paginate(filtered, page, pageSize);
+    page = paged.page; updatePager(paged);
+    get("candidate-count").textContent = `早期6候选 · ${sizing === "fixed" ? "固定1U" : "11档倍投"} · 匹配${filtered.length} / ${allAccounts.length}本账户 · 每本账户独立统计`;
+    const accounts = paged.rows;
     if (accounts.length) {
       cards.querySelectorAll(":scope > :not(.candidate-card)").forEach((node) => node.remove());
       cards.querySelectorAll(".candidate-card").forEach((node) => {
@@ -195,15 +226,15 @@
         // Keep the title node stable across live refreshes so hover and
         // keyboard focus survive the once-per-second metrics update.
         card.innerHTML = `<div class="panel-heading"><h2><button class="candidate-title-trigger" type="button" data-rule="${esc(a.rule)}" data-name="${esc(a.name)}" aria-expanded="false" aria-controls="candidate-strategy-help" aria-label="${esc(a.name)}：查看详细开仓逻辑">${esc(a.name)}<span>开仓逻辑</span></button></h2><span class="quiet-badge">${esc(a.rule)}</span></div>
-          <p class="candidate-note">${esc(descriptions[a.rule])}</p><div class="candidate-live"></div>`;
+          <p class="candidate-note">${esc(descriptions[a.rule])}</p><div class="candidate-live"></div><details class="paper-candidate-expansion"><summary>收益曲线与完整账本</summary><div class="candidate-account-analysis"></div></details>`;
         cards.appendChild(card);
       }
-      card.querySelector(".candidate-live").innerHTML = `<p class="candidate-note">本账户开始记录：${stamp(a.startedUs || c.firstRecordedUs)}</p><dl class="candidate-metrics">
+      card.querySelector(".candidate-live").innerHTML = `<p class="candidate-note">本账户开始记录：${stamp(a.enabledAtUs || a.startedUs || c.firstRecordedUs)} · 批次 ${esc(a.batchId)}</p>${UI.summaryMarkup(a, sizing === "fixed")}<dl class="candidate-metrics">
           <div><dt>已结算 / 成交</dt><dd>${n} / ${a.fills}</dd></div>
           <div><dt>胜率</dt><dd>${pct(a.winRate)}</dd></div>
           <div><dt>胜 / 负</dt><dd>${a.wins} / ${a.losses}</dd></div>
           <div><dt>累计净收益</dt><dd>${money(a.pnl)}</dd></div>
-          <div><dt>收益 / 累计投入</dt><dd>${pct(a.roi)}</dd></div>
+          <div><dt>收益 / 累计投入（另口径）</dt><dd>${pct(a.roi)}</dd></div>
           <div><dt>最大连续亏损</dt><dd>${a.maxLossStreak}</dd></div>
           <div><dt>已结算最大回撤</dt><dd>${num(a.maxDrawdown, 3)}U</dd></div>
           <div><dt>可用虚拟余额</dt><dd>${num(a.cash, 3)}U</dd></div>
@@ -215,14 +246,17 @@
         <p class="candidate-reason">${esc(error ? "账户已暂停，请查看上方错误" : a.reason)}</p>
         ${sizing === "martin11" ? `<p class="candidate-note">11连亏周期 ${a.capLossCycles}次 · 赢单后周期仍亏 ${a.negativeWinCycles}次</p>` : ""}
       `;
+      const analysis = card.querySelector(".candidate-account-analysis");
+      UI.patch(analysis, UI.accountMount("legacy", a));
     });
-    if (!accounts.length) { hideHelp(); cards.innerHTML = '<article class="panel">尚无候选账户。启用模块后会显示六个策略。</article>'; }
+    if (!accounts.length) { hideHelp(); cards.innerHTML = '<article class="panel">当前条件没有匹配账户；可清空条件查看全部，原始账本保留。</article>'; }
+    UI.refreshAccounts(cards);
     if (helpTrigger && !help.hidden) {
       if (helpSizing !== sizing) showHelp(helpTrigger); else positionHelp();
     }
-    const weeks = [...new Set(accounts.flatMap((a) => Object.keys(a.weekly)))].sort().reverse();
-    get("candidate-week-head").innerHTML = `<th>周一日期</th>${accounts.map((a) => `<th>${esc(a.name)}</th>`).join("")}`;
-    get("candidate-weeks").innerHTML = weeks.length ? weeks.map((w) => `<tr><th>${esc(w)}</th>${accounts.map((a) => `<td>${a.weekly[w] || 0}</td>`).join("")}</tr>`).join("") : `<tr><td colspan="${accounts.length + 1}">尚无模拟成交，不代表没有行情</td></tr>`;
+    const weeks = [...new Set(filtered.flatMap((a) => Object.keys(a.weekly || {})))].sort().reverse();
+    get("candidate-week-head").innerHTML = `<th>周一日期</th>${filtered.map((a) => `<th>${esc(a.name)}</th>`).join("")}`;
+    get("candidate-weeks").innerHTML = weeks.length ? weeks.map((w) => `<tr><th>${esc(w)}</th>${filtered.map((a) => `<td>${a.weekly?.[w] || 0}</td>`).join("")}</tr>`).join("") : `<tr><td colspan="${filtered.length + 1}">尚无模拟成交，不代表没有行情</td></tr>`;
     const names = Object.fromEntries((c.accounts || []).map((a) => [a.id, a.name]));
     const events = [...(c.recentEvents || [])].filter((e) => e.accountId?.endsWith(`:${sizing}`)).reverse();
     get("candidate-events").innerHTML = events.length ? events.map((e) => `<tr><td>${esc(stamp(e.atUs))}</td><td>${esc(names[e.accountId])}</td><td>${esc(types[e.type] || e.type)}${e.type === "SETTLED" ? (e.won ? " · 胜" : " · 负") : ""}</td><td>${esc(e.marketId)}<br>${esc(e.side)}</td><td>${e.budget ? `${num(e.budget)}U` : "—"} / ${num(e.vwap, 4)}</td><td>${e.pnl != null ? money(e.pnl) : esc(e.reason || "—")}</td></tr>`).join("") : '<tr><td colspan="6">尚无候选订单</td></tr>';

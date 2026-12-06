@@ -316,3 +316,51 @@ def test_truncated_source_is_reported_without_replacing_old_totals(tmp_path):
     observer.refresh()
     assert observer.query(mode="all")["meta"]["status"] == "error"
     assert observer.query(mode="all")["rows"] == old
+
+
+def test_numeric_and_filters_apply_to_entire_population_before_jump_pagination(tmp_path):
+    observer = CombinationObserver(tmp_path / "absent.ndjson", DEFINITIONS)
+    for i, row in enumerate(row for row in observer.snapshot if row["sizing"] == "martin11"):
+        row.update(pnl=i + 1, maxDrawdown=i, roiPct=i / 10)
+    filters = [dict(field="pnl", op="gte", value=2), dict(field="maxDrawdown", op="lte", value=2)]
+    first = observer.query(mode="all", filters=filters, page=1, page_size=1, sort="pnl")
+    second = observer.query(mode="all", filters=filters, page=2, page_size=1, sort="pnl")
+    assert first["total"] == second["total"] == 2
+    assert first["totalPages"] == second["totalPages"] == 2
+    assert first["rows"][0]["pnl"] == 3 and second["rows"][0]["pnl"] == 2
+    assert observer.query(mode="all", filters=filters, page=99, page_size=1)["page"] == 2
+
+
+def test_pair_loss_runs_and_leg_failure_details_use_full_ledger_not_recent_market_page():
+    index = CombinationIndex(DEFINITIONS)
+    for i in range(65):
+        a = fill("A", f"m{i}", at=10 + i * 30)
+        index.consume(a)
+        if i == 30:
+            index.consume(dict(type="DATA_GAP", atUs=a["atUs"] + 1, fingerprint="fixture", account=a["account"]))
+        closed = settle(a, winner="DOWN", at=a["atUs"] + 10)
+        if i == 64:
+            closed["account"].update(capLossCycles=1, failureStopped=True,
+                failureStoppedAtUs=closed["atUs"], stopReason="11档失败")
+        index.consume(closed)
+    result = index.detail("martin11", "A", "B", market_page=2, market_page_size=10, curve_limit=20)
+    assert result["marketCount"] == result["marketsPage"]["total"] == 65
+    assert len(result["markets"]) == 10 and result["marketsPage"]["page"] == 2
+    assert result["lossRuns"][0]["length"] == 65
+    assert result["lossRuns"][0]["crossesGap"] and result["lossRuns"][0]["open"]
+    assert result["netMaxLossStreak"] == 65
+    assert result["perLeg"][0]["lossRunSummary"]["maxLength"] == 65
+    assert result["perLeg"][0]["failureEvents"][0]["atUs"] == closed["atUs"]
+    assert result["perLeg"][0]["metrics"]["balanceStatus"] == "failure_stopped"
+    assert result["maxDrawdown"] == 65
+    assert len(result["curve"]) <= 20
+
+
+def test_zero_net_settlement_remains_the_peak_time_for_later_drawdown():
+    index = CombinationIndex(DEFINITIONS)
+    a, b = fill("A", "first"), fill("B", "first", side="DOWN", at=11)
+    later = fill("A", "second", at=40)
+    for row in (a, b, settle(a, at=30), settle(b, at=30), later, settle(later, winner="DOWN", at=60)):
+        index.consume(row)
+    detail = index.detail("martin11", "A", "B")
+    assert detail["maxDrawdownEvent"] == dict(startTs=30, endTs=60, lossU=1)

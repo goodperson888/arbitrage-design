@@ -31,6 +31,54 @@ def test_external_data_survives_configuration_and_commands(tmp_path, monkeypatch
     assert ledger.read_bytes() == b"existing account"
 
 
+def test_offline_audit_reuses_data_and_never_launches_or_checks_proxy(tmp_path, monkeypatch):
+    import arb_research.live.book_audit as audit_module
+    settings = tmp_path / "launcher.json"
+    data = tmp_path / "external-data"
+    raw = data / "live_monitor/raw/sample.ndjson"
+    raw.parent.mkdir(parents=True)
+    original = b'{"unchanged":"original"}\n'
+    raw.write_bytes(original)
+    settings.write_text(json.dumps({"data_root": str(data), "proxy": "http://127.0.0.1:7890"}))
+    monkeypatch.setenv("ARB_SETTINGS_FILE", str(settings))
+    calls = []
+    monkeypatch.setattr(audit_module, "main", calls.append)
+    def forbidden(*args, **kwargs):
+        pytest.fail("offline audit must not start a worker, change configuration or check network")
+    for name in ("configure", "start_one", "check_local_proxy", "doctor", "worker"):
+        monkeypatch.setattr(manager, name, forbidden)
+    output = tmp_path / "report"
+    monkeypatch.setattr(sys, "argv", ["manager", "audit-data", "--output-dir", str(output),
+                                     "--start", "2026-11-01", "--end", "2026-11-30"])
+    assert manager.main() == 0
+    assert calls == [["--data-dir", str(data / "live_monitor"), "--output-dir", str(output),
+                      "--start", "2026-11-01", "--end", "2026-11-30"]]
+    assert raw.read_bytes() == original
+
+
+def test_default_audit_report_is_outside_data_and_unique(tmp_path, monkeypatch):
+    import arb_research.live.book_audit as audit_module
+    settings = tmp_path / "launcher.json"
+    data = tmp_path / "external-data"
+    settings.write_text(json.dumps({"data_root": str(data), "proxy": ""}))
+    monkeypatch.setenv("ARB_SETTINGS_FILE", str(settings))
+    monkeypatch.setattr(manager, "ROOT", tmp_path / "app")
+    calls = []
+    monkeypatch.setattr(audit_module, "main", calls.append)
+    monkeypatch.setattr(sys, "argv", ["manager", "audit-data"])
+    assert manager.main() == manager.main() == 0
+    first, second = (Path(call[3]) for call in calls)
+    assert first != second
+    assert first.parent == second.parent == tmp_path / "app/outputs/book_audit"
+    assert not data.exists()
+
+
+def test_offline_audit_bootstrap_skips_runtime_downloads():
+    source = (ROOT / "tools/windows/launch.ps1").read_text(encoding="utf-8-sig")
+    assert "$readOnlyOrStop = $ManagerArgs[0] -in @('stop', 'status', 'open', 'audit-data')" in source
+    assert "if (-not $readOnlyOrStop)" in source
+
+
 def test_browser_and_status_use_recorded_actual_port(tmp_path, monkeypatch, capsys):
     data = tmp_path / "data"
     settings = tmp_path / "settings.json"

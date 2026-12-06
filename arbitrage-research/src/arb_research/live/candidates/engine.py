@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timedelta
-from decimal import Decimal, ROUND_FLOOR
+from decimal import Decimal
 import hashlib
 import gzip
 from arb_research.platform_io import exclusive_lock
@@ -20,6 +20,9 @@ from zoneinfo import ZoneInfo
 from uuid import uuid4
 
 from ..log_storage import partition_lock
+from .governance import failure_stop, metadata, public_account
+from ..execution_quality import execution_evidence
+from ...portable_strategy.liquidity import buy_budget, fresh
 
 SECOND = 1_000_000
 D = Decimal
@@ -62,45 +65,13 @@ def price_cap(net: bool) -> Decimal:
     return low
 
 
-def buy_budget(levels, budget: Decimal, cap: Decimal):
-    remaining, quantity, principal, fee = budget, D(0), D(0), D(0)
-    worst = D(0)
-    for raw_price, raw_size in sorted(levels, key=lambda r: D(str(r[0]))):
-        p, size = D(str(raw_price)), D(str(raw_size))
-        if not (0 < p <= cap and size > 0):
-            continue
-        unit_fee = FEE * p * (1 - p)
-        take = (min(size, remaining / (p + unit_fee)) / D(".01")).to_integral_value(rounding=ROUND_FLOOR) * D(".01")
-        if take <= 0:
-            continue
-        quantity += take
-        principal += take * p
-        fee += take * unit_fee
-        remaining -= take * (p + unit_fee)
-        worst = p
-        if remaining <= D(".01"):
-            break
-    if remaining > D(".01") or quantity <= 0:
-        return None
-    return {key: str(value) for key, value in {
-        "quantity": quantity, "principal": principal, "fee": fee, "cost": principal + fee,
-        "vwap": principal / quantity, "effectivePrice": (principal + fee) / quantity,
-        "worstPrice": worst}.items()}
-
-
-def fresh(value: dict | None, now: int):
-    tolerance = min(501_000, max(0, int((value or {}).get("clockUncertaintyUs", 0))))
-    return bool(value and all((-tolerance if key == "sourceUs" else 0) <= now - int(value.get(key, 0)) <= 2 * SECOND
-                              for key in ("sourceUs", "receivedUs")))
-
-
 def week_key(at: int):
-    date = datetime.fromtimestamp(at / SECOND, ZoneInfo("Asia/Shanghai")).date()
+    date = datetime.fromtimestamp(at / SECOND, ZoneInfo('Asia/Shanghai')).date()
     return (date - timedelta(days=date.weekday())).isoformat()
 
 
 class CandidateEngine:
-    def __init__(self, directory: Path, started_us: int):
+    def __init__(self, directory: Path, started_us: int, *, stop_after_failure=False):
         self.directory = directory
         directory.mkdir(parents=True, exist_ok=True)
         try:
@@ -108,6 +79,7 @@ class CandidateEngine:
         except OSError:
             raise RuntimeError("已有进程使用候选账本，禁止重复启动同一数据目录") from None
         self.journal = directory / "accounts.ndjson"
+        self.stop_after_failure = bool(stop_after_failure)
         self.accounts = {}
         self.recent = []
         self.reasons = {}
@@ -169,6 +141,7 @@ class CandidateEngine:
                 if a["id"] not in restored or "startedUs" not in a:
                     a["startedUs"] = self.first_us if a["rule"] in {r[0] for r in LEGACY_RULES} else started_us
                     self._append("ACCOUNT_STARTED", started_us, a, rule=a["rule"])
+                self._apply_failure_stop(a, started_us)
         except Exception:
             self.close()
             raise
@@ -177,6 +150,9 @@ class CandidateEngine:
 
     def _append(self, kind: str, now: int, account=None, **details):
         row = {"type": kind, "atUs": now, "fingerprint": FINGERPRINT, **details}
+        row["metadata"] = metadata(account or {}, batch_id="existing-legacy",
+                                   definition_version="candidate-paper-v1",
+                                   stop_after_failure=self.stop_after_failure, label="早期六候选")
         if kind == "OBSERVATION":
             partition = datetime.fromtimestamp(now / SECOND, ZoneInfo("UTC")).strftime("%Y-%m-%d/%H")
             if partition != self._observation_partition:
@@ -210,6 +186,13 @@ class CandidateEngine:
         if kind != "OBSERVATION":
             self.recent.append({k: v for k, v in row.items() if k != "account"})
             self.recent = self.recent[-80:]
+
+    def _apply_failure_stop(self, a, now):
+        if failure_stop(a, now, self.stop_after_failure):
+            if a["pending"]:
+                self._no_fill(a, now, "11档失败归档，取消尚未执行的模拟订单")
+            self.reasons[a["id"]] = "11档失败，账户已归档；持仓继续结算"
+            self._append("FAILURE_STOP", now, a, reason="11档失败")
 
     def _close_observations(self):
         try:
@@ -281,31 +264,33 @@ class CandidateEngine:
             return None, "Supertrend方向未确认或不一致", features
         return side, "方向条件满足", features
 
-    def _no_fill(self, a, now, reason):
+    def _no_fill(self, a, now, reason, book=None, time_sync=None):
         p = a["pending"]
         a["pending"] = None
         a["noFills"] += 1
-        self._append("NO_FILL", now, a, marketId=p["market"]["marketId"], side=p["side"], reason=reason)
+        self._append("NO_FILL", now, a, marketId=p["market"]["marketId"], side=p["side"], reason=reason,
+                     executionEvidence=execution_evidence(p, book, now, reason=reason, time_sync=time_sync))
         self.reasons[a["id"]] = reason
 
-    def _execute(self, a, market, books, now):
+    def _execute(self, a, market, books, now, time_sync=None):
         p = a["pending"]
         if now < p["dueUs"]:
             return
-        if now - p["dueUs"] > SECOND:
-            return self._no_fill(a, now, "执行调度超时，禁止用后来有利盘口补单")
-        if not market or market["marketId"] != p["market"]["marketId"] or now >= p["market"]["endUs"]:
-            return self._no_fill(a, now, "市场已切换或结束")
         book = books.get(p["side"])
+        if now - p["dueUs"] > SECOND:
+            return self._no_fill(a, now, "执行调度超时，禁止用后来有利盘口补单", book, time_sync)
+        if not market or market["marketId"] != p["market"]["marketId"] or now >= p["market"]["endUs"]:
+            return self._no_fill(a, now, "市场已切换或结束", book, time_sync)
         if not fresh(book, now):
-            return self._no_fill(a, now, "执行时盘口缺失、来源时间缺失或陈旧")
+            return self._no_fill(a, now, "执行时盘口缺失、来源时间缺失或陈旧", book, time_sync)
         fill = buy_budget(book["asks"], D(p["budget"]), D(p["cap"]))
         if not fill:
-            return self._no_fill(a, now, "执行时限价内不足完整预算")
+            return self._no_fill(a, now, "执行时限价内不足完整预算", book, time_sync)
         if a["netCap"] and D(fill["effectivePrice"]) > D(".50"):
-            return self._no_fill(a, now, "执行时含费单位成本超过0.50")
+            return self._no_fill(a, now, "执行时含费单位成本超过0.50", book, time_sync)
         a["pending"] = None
         a["position"] = {**p, **fill, "executionUs": now, "executionBook": book,
+                         "executionEvidence": execution_evidence(p, book, now, fill=fill, time_sync=time_sync),
                          "actualDelayMs": (now - p["decisionUs"]) / 1000}
         a["cash"] = str(D(a["cash"]) - D(fill["cost"]))
         a["spent"] = str(D(a["spent"]) + D(fill["cost"]))
@@ -315,7 +300,8 @@ class CandidateEngine:
         week = week_key(now)
         a["weekly"][week] = a["weekly"].get(week, 0) + 1
         self._append("FILLED", now, a, marketId=market["marketId"], side=p["side"],
-                     budget=p["budget"], **fill, actualDelayMs=a["position"]["actualDelayMs"])
+                     budget=p["budget"], **fill, actualDelayMs=a["position"]["actualDelayMs"],
+                     executionEvidence=a["position"]["executionEvidence"])
         self.reasons[a["id"]] = "已模拟成交，等待官方结算"
 
     def settle(self, market_id, winner, now):
@@ -350,6 +336,7 @@ class CandidateEngine:
                 a["position"] = None
                 self._append("SETTLED", now, a, marketId=market_id, side=p["side"],
                              winner=winner, won=won, pnl=str(pnl), executionUs=p["executionUs"])
+                self._apply_failure_stop(a, now)
 
     def tick(self, market, books, feed, settlements, now):
         with self.lock:
@@ -373,7 +360,7 @@ class CandidateEngine:
         for original in list(self.accounts.values()):
             if original["pending"]:
                 clock_ready = "timeSync" not in feed or feed["timeSync"].get("status") == "synced"
-                self._execute(deepcopy(original), market, books if clock_ready else {}, now)
+                self._execute(deepcopy(original), market, books if clock_ready else {}, now, feed.get("timeSync"))
         grid = now // SECOND
         if grid == self.last_grid:
             return
@@ -404,7 +391,9 @@ class CandidateEngine:
         for original in list(self.accounts.values()):
             a = deepcopy(original)
             reason = None
-            if a["position"]:
+            if a.get("stopped"):
+                reason = "11档失败，账户已归档" if a.get("failureStopped") else "余额不足，账户已停止"
+            elif a["position"]:
                 reason = "已有持仓，等待官方结算"
             elif a["pending"]:
                 reason = "模拟订单等待执行"
@@ -425,6 +414,9 @@ class CandidateEngine:
                     reason = "本场该方向已尝试，不补单"
                 elif D(a["cash"]) < budget:
                     reason = "虚拟余额不足下一笔预算"
+                    if self.stop_after_failure:
+                        a.update(stopped=True, stopReason="余额不足")
+                        self._append("BANKROLL_STOP", now, a, budget=str(budget))
                 elif not fresh(book, now):
                     reason = "决策时盘口来源时间缺失或超过2秒"
                 elif not book["asks"] or not D(".30") <= D(str(book["asks"][0][0])) <= D(".50"):
@@ -445,7 +437,9 @@ class CandidateEngine:
         with self.lock:
             accounts = []
             for original in self.accounts.values():
-                a = deepcopy(original)
+                a = public_account(original, batch_id="existing-legacy",
+                                   definition_version="candidate-paper-v1",
+                                   stop_after_failure=self.stop_after_failure, label="早期六候选")
                 for key in ("attempted",):
                     a.pop(key)
                 n = a["wins"] + a["losses"]
@@ -455,6 +449,7 @@ class CandidateEngine:
                 a["reason"] = self.reasons.get(a["id"], "等待行情预热")
                 accounts.append(a)
             return {"enabled": True, "model": MODEL, "fingerprint": FINGERPRINT,
+                    "batchId": "existing-legacy", "label": "早期六候选", "observedAtUs": self._last_tick_us,
                     "firstRecordedUs": self.first_us, "failure": self.failure,
                     "feed": {k: v for k, v in self.last_input.items() if k != "opens"},
                     "coverage": dict(self.coverage), "accounts": accounts,

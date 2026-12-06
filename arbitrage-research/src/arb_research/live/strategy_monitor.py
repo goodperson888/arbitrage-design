@@ -19,6 +19,8 @@ from ..experiments.orderbook_depth import BookLevel, consume_asks, consume_bids
 from ..market_clock import market_clock
 from .log_storage import COMPRESSED_PAPER_STREAMS, disk_space_state, partition_lock
 from .price_history import PriceHistory
+from .book_update_policy import decide_book_update, source_timestamp_us
+from .quality_events import BookQualityRecorder
 
 
 GAMMA_URL = "https://gamma-api.polymarket.com"
@@ -72,6 +74,7 @@ class LiveMonitorConfig:
     settlement_interval_seconds: float = 5.0
     proxy: str | None = None
     candidates_enabled: bool = False
+    paper_batches_path: Path | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
         result = asdict(self)
@@ -244,6 +247,7 @@ class PaperLedger:
                 "timeCohorts": signal["payload"].get("timeCohorts", []),
                 "bookStableMs": signal["payload"].get("bookStableMs"),
                 "crossMarket": signal["payload"].get("crossMarket"),
+                "executionEvidence": signal["payload"].get("executionEvidence"),
                 "paperOnly": True,
             },
             "market": {
@@ -383,6 +387,12 @@ class ResearchPaperMonitor:
         self.proxies = {"http": config.proxy, "https": config.proxy} if config.proxy else None
         self.stop_event = asyncio.Event()
         self.started_us = now_us()
+        self.quality = BookQualityRecorder(
+            config.data_dir / "quality", self.started_us,
+            max_source_age_us=config.max_book_age_ms * 1_000,
+        )
+        self._connection_id: str | None = None
+        self._connection_receive_sequence = 0
         self.active_market: LiveMarket | None = None
         self.known_markets: dict[str, LiveMarket] = {}
         self._restore_open_markets()
@@ -391,6 +401,7 @@ class ResearchPaperMonitor:
         self._settlement_attempts: dict[str, int] = {}
         self.books: dict[str, dict[str, Decimal]] = {}
         self.book_updated_us: dict[str, int] = {}
+        self.book_receive_sequence: dict[str, int] = {}
         self.book_executable_since_us: dict[str, int] = {}
         self.price_history: dict[str, PriceHistory] = {}
         self._book_levels_cache: dict[tuple[str, str], list[BookLevel]] = {}
@@ -408,6 +419,7 @@ class ResearchPaperMonitor:
             "paperNoFills": 0,
             "paperExits": 0,
             "connectionErrors": 0,
+            "outOfOrderBookUpdates": 0,
             "signalEvaluationsByOutcome": {outcome: 0 for outcome in config.outcomes},
             "qualifiedSignalsByOutcome": {outcome: 0 for outcome in config.outcomes},
             "paperFillsByOutcome": {outcome: 0 for outcome in config.outcomes},
@@ -420,6 +432,9 @@ class ResearchPaperMonitor:
         self._cross_market_cache_read_us = 0
         self._state_lock = threading.RLock()
         self.book_source_us: dict[str, int] = {}
+        # A separate watermark survives timestamp-less messages.  Such messages
+        # must not make an older, timestamped update look new again.
+        self._book_source_high_water_us: dict[str, int] = {}
         self.candidate_books_initialized: set[str] = set()
         self.candidate_settlements: dict[str, dict[str, Any]] = {}
         self.candidate_engine = None
@@ -427,6 +442,7 @@ class ResearchPaperMonitor:
         self.candidate_error: str | None = None
         self.inventory_engine = None
         self.inventory_indicators = None
+        self.paper_batches = None
         self.inventory_error: str | None = None
         self.inventory_settlements: dict[str, dict[str, Any]] = {}
         if config.candidates_enabled:
@@ -434,7 +450,7 @@ class ResearchPaperMonitor:
             from .candidates.feed import BinanceFeed
             try:
                 directory = config.data_dir / "candidates" / "v1"
-                self.candidate_engine = CandidateEngine(directory, self.started_us)
+                self.candidate_engine = CandidateEngine(directory, self.started_us, stop_after_failure=True)
                 self.candidate_feed = BinanceFeed(directory, config.proxy)
                 for saved in self.candidate_engine.open_markets():
                     self.known_markets[saved["marketId"]] = LiveMarket(
@@ -449,10 +465,13 @@ class ResearchPaperMonitor:
                 from .candidates.inventory_indicators import InventoryIndicators
                 try:
                     inventory_dir = config.data_dir / "candidates" / "inventory-v1"
-                    self.inventory_engine = InventoryEngine(inventory_dir, self.started_us)
+                    self.inventory_engine = InventoryEngine(inventory_dir, self.started_us, stop_after_failure=True)
                     self.inventory_indicators = InventoryIndicators(inventory_dir / "indicators.json")
                     self.candidate_feed.closed_bar_observer = self.inventory_indicators.accept_bar
-                    for saved in self.inventory_engine.open_markets():
+                    from .candidates.batches import PaperBatchManager
+                    self.paper_batches = PaperBatchManager(
+                        config.data_dir / "candidates" / "batches", config.paper_batches_path, self.started_us)
+                    for saved in self.inventory_engine.open_markets() + self.paper_batches.open_markets():
                         self.known_markets[saved["marketId"]] = LiveMarket(
                             slug=saved["marketId"], condition_id=saved["conditionId"],
                             start_us=saved["startUs"], end_us=saved["endUs"],
@@ -518,12 +537,22 @@ class ResearchPaperMonitor:
                 self.inventory_engine.close()
             except Exception as exc:
                 self.inventory_error = f"新增候选关闭失败：{type(exc).__name__}: {exc}"
+        if self.paper_batches is not None:
+            try:
+                self.paper_batches.close()
+            except Exception as exc:
+                self.inventory_error = f"新增批次关闭失败：{type(exc).__name__}: {exc}"
+        self.quality.close(now_us())
         self.session.close()
         self.store.close()
 
     async def run(self, duration_seconds: float | None = None) -> None:
-        async with market_clock.client(self.config.proxy) as clock_client:
-            await self._run_with_clock(clock_client, duration_seconds)
+        unsubscribe_clock = market_clock.add_sync_listener(self.quality.record_clock_sync)
+        try:
+            async with market_clock.client(self.config.proxy) as clock_client:
+                await self._run_with_clock(clock_client, duration_seconds)
+        finally:
+            unsubscribe_clock()
 
     async def _run_with_clock(self, clock_client, duration_seconds: float | None) -> None:
         await market_clock.synchronize(client=clock_client)
@@ -559,7 +588,13 @@ class ResearchPaperMonitor:
                     await asyncio.to_thread(self.inventory_indicators.checkpoint)
                 except Exception as exc:
                     self.inventory_error = f"新增指标保存失败：{type(exc).__name__}: {exc}"
+            if self.paper_batches is not None:
+                try:
+                    await asyncio.to_thread(self.paper_batches.close)
+                except Exception as exc:
+                    self.inventory_error = f"新增批次关闭失败：{type(exc).__name__}: {exc}"
             self.connection_status = "stopped"
+            await asyncio.to_thread(self.quality.close, now_us())
             self._write_latest_state()
             self.close()
 
@@ -589,6 +624,7 @@ class ResearchPaperMonitor:
                             "sourceUs": self.book_source_us.get(token, 0),
                             "receivedUs": self.book_updated_us.get(token, 0),
                             "clockUncertaintyUs": int((market_clock.snapshot()["uncertaintyMs"] or 0) * 1000),
+                            "quality": self._book_quality_metadata(token),
                         }
                 settlements = dict(self.candidate_settlements)
                 feed = self.candidate_feed.snapshot()
@@ -625,7 +661,8 @@ class ResearchPaperMonitor:
                             books[side] = dict(asks=[[str(x.price), str(x.size)] for x in relevant],
                                                sourceUs=self.book_source_us.get(token, 0),
                                                receivedUs=self.book_updated_us.get(token, 0),
-                                               clockUncertaintyUs=int((market_clock.snapshot()["uncertaintyMs"] or 0) * 1000))
+                                               clockUncertaintyUs=int((market_clock.snapshot()["uncertaintyMs"] or 0) * 1000),
+                                               quality=self._book_quality_metadata(token))
                 labels = dict(self.inventory_settlements)
                 feed = self.candidate_feed.snapshot()
             try:
@@ -633,6 +670,8 @@ class ResearchPaperMonitor:
                     raise RuntimeError(self.candidate_feed.observer_error)
                 data = self.inventory_indicators.snapshot()
                 await asyncio.to_thread(self.inventory_engine.tick, definition, books, feed, data, labels, current_us)
+                if self.paper_batches is not None:
+                    await asyncio.to_thread(self.paper_batches.tick, definition, books, feed, data, labels, current_us)
                 with self._state_lock:
                     for key, label in labels.items():
                         if self.inventory_settlements.get(key) == label:
@@ -710,13 +749,20 @@ class ResearchPaperMonitor:
             "assets_ids": assets,
             "type": "market",
         }
+        self.quality.interrupt(now_us(), "connection_replaced_before_observed_recovery")
         self.books = {}
         self.book_updated_us = {}
+        self.book_receive_sequence = {}
         self.book_source_us = {}
+        self._book_source_high_water_us = {}
         self.candidate_books_initialized = set()
         self.book_executable_since_us = {}
         self.price_history = {}
         self._book_levels_cache.clear()
+        connection_id = uuid4().hex
+        self._connection_id = connection_id
+        connection_message_count = 0
+        self._connection_receive_sequence = 0
         proxy: str | bool | None = self.config.proxy if self.config.proxy else True
         async with websockets.connect(
             WSS_URL,
@@ -745,6 +791,8 @@ class ResearchPaperMonitor:
                     continue
                 parsed = json.loads(message)
                 self.counters["receivedMessages"] += 1
+                connection_message_count += 1
+                self._connection_receive_sequence = connection_message_count
                 if self._should_record_raw(parsed, received_us):
                     self.store.append(
                         "raw",
@@ -752,6 +800,10 @@ class ResearchPaperMonitor:
                             "schemaVersion": 1,
                             "receivedTimeUs": str(received_us),
                             "marketId": market.market_id,
+                            "connectionId": connection_id,
+                            "monitorSessionStartedUs": str(self.started_us),
+                            "receiveSequence": self.counters["receivedMessages"],
+                            "connectionReceiveSequence": connection_message_count,
                             "message": parsed,
                         },
                         received_us,
@@ -796,7 +848,9 @@ class ResearchPaperMonitor:
             event_type = str(message.get("event_type", ""))
             if event_type == "book":
                 asset_id = str(message.get("asset_id", ""))
-                source_us = int(message.get("timestamp", received_us // 1_000)) * 1_000
+                source_us = source_timestamp_us(message) or received_us
+                if self._reject_old_book_update(asset_id, message, received_us, market.market_id):
+                    return
                 had_book = asset_id in self.books
                 self.books[asset_id] = {
                     f"BID:{level['price']}": Decimal(str(level["size"]))
@@ -810,7 +864,8 @@ class ResearchPaperMonitor:
                 })
                 self._invalidate_book_levels(asset_id)
                 self.book_updated_us[asset_id] = received_us
-                self.book_source_us[asset_id] = int(message.get("timestamp", 0)) * 1_000
+                self.book_receive_sequence[asset_id] = self.counters["receivedMessages"]
+                self.book_source_us[asset_id] = source_timestamp_us(message)
                 self.candidate_books_initialized.add(asset_id)
                 self._record_price_observation(asset_id, source_us)
                 self._update_executable_stability(asset_id, received_us)
@@ -823,9 +878,17 @@ class ResearchPaperMonitor:
                 )
                 self._try_paper_exits(market, received_us)
             elif event_type == "price_change":
-                source_us = int(message.get("timestamp", received_us // 1_000)) * 1_000
+                source_us = source_timestamp_us(message) or received_us
+                accepted = False
+                rejected_by_token: dict[str, bool] = {}
                 for change in message.get("price_changes", []):
                     asset_id = str(change.get("asset_id", ""))
+                    if asset_id not in rejected_by_token:
+                        rejected_by_token[asset_id] = self._reject_old_book_update(
+                            asset_id, message, received_us, market.market_id)
+                    if rejected_by_token[asset_id]:
+                        continue
+                    accepted = True
                     side = "BID" if str(change.get("side", "")).upper() == "BUY" else "ASK"
                     key = f"{side}:{change['price']}"
                     size = Decimal(str(change["size"]))
@@ -836,9 +899,12 @@ class ResearchPaperMonitor:
                         book.pop(key, None)
                     self._invalidate_book_levels(asset_id, side)
                     self.book_updated_us[asset_id] = received_us
-                    self.book_source_us[asset_id] = int(message.get("timestamp", 0)) * 1_000
+                    self.book_receive_sequence[asset_id] = self.counters["receivedMessages"]
+                    self.book_source_us[asset_id] = source_timestamp_us(message)
                     self._record_price_observation(asset_id, source_us)
                     self._update_executable_stability(asset_id, received_us)
+                if not accepted:
+                    return
                 self._record_derived_snapshot(market, token_to_outcome, message, received_us)
                 self._try_paper_exits(market, received_us)
             elif event_type == "last_trade_price":
@@ -852,6 +918,32 @@ class ResearchPaperMonitor:
                 winner = normalize_outcome(str(message.get("winning_outcome", "")))
                 if winner in {"UP", "DOWN"}:
                     self._record_settlement(market, winner, received_us)
+
+    def _reject_old_book_update(self, token: str, message: dict[str, Any],
+                                received_us: int | None = None, market_id: str = "") -> bool:
+        """Reject strict source-time regressions within one WS connection.
+
+        Equal millisecond timestamps are common and can contain distinct level
+        updates.  The connection reset above clears this watermark, so the new
+        connection's full snapshot can initialize at any source timestamp.
+        """
+        source_us = source_timestamp_us(message)
+        previous = self._book_source_high_water_us.get(token, 0)
+        decision = decide_book_update(source_us, previous)
+        self.quality.observe(token, message, decision, received_us or now_us(), market_id,
+                             self._connection_id, self.counters["receivedMessages"],
+                             self._connection_receive_sequence)
+        if not decision.accepted:
+            self.counters["outOfOrderBookUpdates"] = self.counters.get("outOfOrderBookUpdates", 0) + 1
+            return True
+        if decision.high_water_us:
+            self._book_source_high_water_us[token] = decision.high_water_us
+        return False
+
+    def _book_quality_metadata(self, token: str) -> dict[str, Any]:
+        return self.quality.metadata(token, self.book_source_us.get(token, 0),
+                                     self.book_updated_us.get(token, 0),
+                                     self._connection_id, self.book_receive_sequence.get(token, 0))
 
     def _record_market_definition(self, market: LiveMarket) -> None:
         event = {
@@ -882,7 +974,7 @@ class ResearchPaperMonitor:
         message: dict[str, Any],
         received_us: int,
     ) -> dict[str, Any]:
-        source_us = int(message.get("timestamp", received_us // 1_000)) * 1_000
+        source_us = source_timestamp_us(message) or received_us
         event = {
             "schemaVersion": 1,
             "eventId": f"live-trade-{message.get('transaction_hash') or uuid4().hex}-{source_us}",
@@ -943,7 +1035,7 @@ class ResearchPaperMonitor:
             })
         if not outcomes:
             return
-        source_us = int(source_message.get("timestamp", received_us // 1_000)) * 1_000
+        source_us = source_timestamp_us(source_message) or received_us
         event = {
             "schemaVersion": 1,
             "eventId": f"live-book-{market.market_id}-{source_us}-{uuid4().hex[:8]}",
@@ -1035,6 +1127,7 @@ class ResearchPaperMonitor:
                     ) if included
                 ],
                 "bookAgeMs": decimal_string(book_age_ms),
+                "executionEvidence": self._execution_evidence(token, received_us),
                 "bookStableMs": decimal_string(book_stable_ms),
                 "entryVwapPreview": (
                     decimal_string(entry_vwap) if entry_vwap is not None else None
@@ -1094,6 +1187,7 @@ class ResearchPaperMonitor:
             payload["reasons"] = ["oneTradePerMarket"]
             return
         token = market.token_by_outcome.get(outcome)
+        payload["executionEvidence"] = self._execution_evidence(token, received_us)
         if not token or token not in self.books:
             payload["status"] = "NO_FILL"
             payload["reasons"] = ["missingOrderBook"]
@@ -1151,6 +1245,42 @@ class ResearchPaperMonitor:
         payload["feePerShare"] = decimal_string(fee_per_share)
         self.counters["paperFills"] += 1
         self.counters["paperFillsByOutcome"][outcome] += 1
+
+    def _execution_evidence(self, token: str | None, received_us: int) -> dict[str, Any]:
+        token = token or ""
+        asks = self._levels(token, "ASK")
+        relevant = [level for level in asks if level.price <= self.config.price_max]
+        source_us = self.book_source_us.get(token, 0)
+        book_received_us = self.book_updated_us.get(token, 0)
+        quality = self._book_quality_metadata(token)
+        flags = []
+        if not source_us:
+            flags.append("source_timestamp_missing")
+        elif received_us - source_us > self.config.max_book_age_ms * 1000:
+            flags.append("source_age_exceeded")
+        elif source_us - received_us > self.config.max_book_age_ms * 1000:
+            flags.append("source_clock_ahead")
+        if not book_received_us or received_us - book_received_us > self.config.max_book_age_ms * 1000:
+            flags.append("receive_age_exceeded")
+        if not quality["anomalyEvidenceComplete"]:
+            flags.append("log_evidence_incomplete")
+        if len(relevant) > 64:
+            flags.append("depth_evidence_truncated")
+        return {
+            "schemaVersion": 1, "instrumentationVersion": 1,
+            "decisionTimeUs": str(received_us), "executionTimeUs": str(received_us),
+            "bookReceivedTimeUs": str(book_received_us) if book_received_us else None,
+            "bookSourceTimeUs": str(source_us) if source_us else None,
+            "bookReceiveAgeUs": received_us - book_received_us if book_received_us else None,
+            "bookSourceAgeUs": received_us - source_us if source_us else None,
+            "requestedQuantity": str(self.config.paper_quantity),
+            "priceCap": str(self.config.price_max), "maxBookAgeMs": self.config.max_book_age_ms,
+            "askLevels": [[str(level.price), str(level.size)] for level in relevant[:64]],
+            "depthEvidenceTruncated": len(relevant) > 64,
+            "quality": quality, "flags": flags,
+            "model": "immediate_depth_walk_independent_accounts",
+            "latencySimulated": False, "matchingQueueSimulated": False,
+        }
 
     def _execution_preview(
         self, token: str | None
@@ -1325,6 +1455,12 @@ class ResearchPaperMonitor:
 
     def _record_health(self, level: str, message: str) -> None:
         received_us = now_us()
+        self.quality.journal.append({
+            "eventType": "MONITOR_HEALTH", "receivedTimeUs": str(received_us),
+            "marketId": self.active_market.market_id if self.active_market else None,
+            "connectionId": self._connection_id,
+            "payload": {"level": level, "message": message[:2000]},
+        })
         self.store.append(
             "health",
             {
@@ -1410,6 +1546,7 @@ class ResearchPaperMonitor:
                 },
                 "strategy": self.config.to_public_dict(),
                 "storage": dict(self._disk_state),
+                "dataQuality": self.quality.snapshot(),
                 "market": market_state,
                 "counters": dict(self.counters),
                 "paperStats": self.ledger.stats(strategy_id=self.config.strategy_id),
@@ -1439,6 +1576,8 @@ class ResearchPaperMonitor:
                                        if self.inventory_engine is not None else {
                                            "enabled": False, "runtimeError": self.inventory_error,
                                        }),
+                "paperBatches": (self.paper_batches.state() if self.paper_batches is not None else
+                                 {"batches": [], "errors": {}, "enabled": False}),
             }
 
 

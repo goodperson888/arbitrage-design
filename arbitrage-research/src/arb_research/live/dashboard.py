@@ -11,7 +11,10 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from .combinations import CombinationObserver
+from .paper_analytics import PaperAnalyticsObserver
+from .paper_quality import PaperQualityObserver
 from .candidates.rulebook import build_rulebook
+from .strategy_export import export_strategy
 
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -82,6 +85,10 @@ class DashboardServer:
         port: int = 8765,
         gate_state_path: Path | None = None,
         inventory_journal: Path | None = None,
+        legacy_journal: Path | None = None,
+        paper_journals: dict[str, Path] | None = None,
+        data_dir: Path | None = None,
+        audit_reports_dir: Path | None = None,
     ) -> None:
         self.state_provider = state_provider
         self.host = host
@@ -93,6 +100,14 @@ class DashboardServer:
         if inventory_journal is not None:
             from .candidates.inventory import FINGERPRINT, REGISTRY
             self.combinations = CombinationObserver(inventory_journal, REGISTRY['strategies'], FINGERPRINT)
+        sources = dict(paper_journals or {})
+        if inventory_journal is not None:
+            sources["inventory"] = inventory_journal
+        if legacy_journal is not None:
+            sources["legacy"] = legacy_journal
+        # Sources are supplied by the launcher, never resolved from URL paths.
+        self.paper_analytics = {source: PaperAnalyticsObserver(path, source) for source, path in sources.items()}
+        self.paper_quality = PaperQualityObserver(data_dir, audit_reports_dir)
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -101,12 +116,70 @@ class DashboardServer:
         gate_state_path = self.gate_state_path
         observer = self.combinations
         inventory_rules = self._inventory_rules
+        analytics = self.paper_analytics
+        quality = self.paper_quality
+        allowed_host = self.host
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler contract.
                 url = urlsplit(self.path)
+                if url.path == "/api/strategy-export":
+                    request_hostname = urlsplit("http://" + self.headers.get("Host", "")).hostname
+                    origin = self.headers.get("Origin")
+                    if request_hostname not in {"localhost", "127.0.0.1", "::1", allowed_host} or (
+                            origin is not None and origin != "http://" + self.headers.get("Host", "")):
+                        self._send(b'{"error":"local same-origin request required"}', "application/json", 403)
+                        return
+                    try:
+                        args = parse_qs(url.query, keep_blank_values=True, max_num_fields=3)
+                        if set(args) - {"source", "strategyId", "sizing"} or any(len(v) != 1 for v in args.values()):
+                            raise ValueError("仅允许单个source、strategyId、sizing参数")
+                        strategy_id = args.get("strategyId", [""])[0]
+                        if not strategy_id:
+                            raise ValueError("请选择要导出的策略")
+                        payload, filename = export_strategy(provider(), args.get("source", ["inventory"])[0],
+                                                            strategy_id, args.get("sizing", ["fixed"])[0])
+                    except LookupError as exc:
+                        self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 404)
+                        return
+                    except (ValueError, TypeError) as exc:
+                        self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
+                        return
+                    self._send(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode(),
+                               "application/json; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+                    return
+                if url.path == "/api/paper-quality":
+                    args = parse_qs(url.query, keep_blank_values=True)
+                    value = lambda key, default="": args.get(key, [default])[0]
+                    try:
+                        account = None
+                        if value("accountId"):
+                            reader = analytics.get(value("source", "inventory"))
+                            if reader is None:
+                                raise KeyError("该账本来源未配置")
+                            account = reader.execution_query(value("accountId"), trade_page=int(value("tradePage", "1")),
+                                trade_page_size=int(value("tradePageSize", "30")))
+                        payload = quality.query(provider().get("dataQuality"), account)
+                    except (ValueError, KeyError) as exc:
+                        self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
+                        return
+                    self._send(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(), "application/json")
+                    return
                 if url.path == "/api/inventory-rules":
-                    self._send(inventory_rules, "application/json")
+                    source = parse_qs(url.query).get("source", ["inventory"])[0]
+                    if source in {"inventory", "existing-inventory"}:
+                        payload = inventory_rules
+                    else:
+                        batch = next((batch for batch in provider().get("paperBatches", {}).get("batches", [])
+                                      if batch.get("batchId") == source), None)
+                        if batch is None or not batch.get("definitions"):
+                            self._send(json.dumps({"error": "该账本未配置规则说明"}, ensure_ascii=False).encode(), "application/json", 404)
+                            return
+                        book = build_rulebook(batch["definitions"])
+                        book.update(batchId=source, definitionVersion=batch.get("definitionVersion"),
+                                    fingerprint=batch.get("fingerprint", book["fingerprint"]))
+                        payload = json.dumps(book, ensure_ascii=False).encode()
+                    self._send(payload, "application/json")
                     return
                 if url.path == "/api/combinations":
                     if observer is None:
@@ -119,7 +192,43 @@ class DashboardServer:
                             sort=value("sort", "offsetRate"), search=value("search"), rule=value("rule"), peer=value("peer"),
                             offset=int(value("offset", "0")), limit=int(value("limit", "30")),
                             favorites=set(value("favorites").split(",")) if "favorites" in args else None,
-                            pair=value("pair"), since=max(0, int(value("since", "0"))))
+                            pair=value("pair"), since=max(0, int(value("since", "0"))),
+                            filters=value("filters", value("filter", "[]")),
+                            page=int(value("page")) if "page" in args else None,
+                            page_size=int(value("pageSize")) if "pageSize" in args else None,
+                            loss_page=int(value("lossPage", "1")), loss_page_size=int(value("lossPageSize", "50")),
+                            market_page=int(value("marketPage", "1")), market_page_size=int(value("marketPageSize", "50")),
+                            curve_limit=int(value("curveLimit", "400")))
+                    except (ValueError, KeyError) as exc:
+                        self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
+                        return
+                    self._send(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(), "application/json")
+                    return
+                if url.path == "/api/paper-analytics":
+                    args = parse_qs(url.query, keep_blank_values=True)
+                    value = lambda key, default="": args.get(key, [default])[0]
+                    source = value("source", "inventory")
+                    reader = analytics.get(source)
+                    if reader is None:
+                        payload = dict(meta=dict(status="disabled", source=source, readOnly=True,
+                            error="该账本来源未配置", metricScope="complete_ledger"), rows=[], total=0,
+                            page=1, pageSize=30, totalPages=1)
+                        self._send(json.dumps(payload, ensure_ascii=False).encode(), "application/json", 404)
+                        return
+                    try:
+                        state = provider()
+                        source_state = state.get("candidateInventory" if source == "inventory" else "candidates", {})
+                        if source not in {"inventory", "legacy"}:
+                            source_state = next((batch for batch in state.get("paperBatches", {}).get("batches", [])
+                                                 if batch.get("batchId") == source), {})
+                        display_accounts = {account["id"]: account for account in source_state.get("accounts", [])}
+                        payload = reader.query(value("accountId"), sizing=value("sizing"),
+                            page=int(value("page", "1")), page_size=int(value("pageSize", "30")),
+                            filters=value("filters", value("filter", "[]")),
+                            loss_page=int(value("lossPage", "1")), loss_page_size=int(value("lossPageSize", "50")),
+                            trade_page=int(value("tradePage", "1")), trade_page_size=int(value("tradePageSize", "50")),
+                            round_page=int(value("roundPage", "1")), round_page_size=int(value("roundPageSize", "50")),
+                            curve_limit=int(value("curveLimit", "400")), display_accounts=display_accounts)
                     except (ValueError, KeyError) as exc:
                         self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
                         return
@@ -142,7 +251,7 @@ class DashboardServer:
                     self._send(json.dumps(payload, ensure_ascii=False).encode(), "application/json")
                     return
                 name = "index.html" if self.path in {"/", "/index.html"} else self.path.lstrip("/")
-                if name not in {"index.html", "monitor.css", "monitor.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js"}:
+                if name not in {"index.html", "monitor.css", "monitor.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js", "paper-ui.js", "data-quality.js", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
                     self.send_error(404)
                     return
                 path = STATIC_DIR / name
@@ -150,15 +259,48 @@ class DashboardServer:
                     ".html": "text/html; charset=utf-8",
                     ".css": "text/css; charset=utf-8",
                     ".js": "text/javascript; charset=utf-8",
+                    ".txt": "text/plain; charset=utf-8",
                 }[path.suffix]
                 self._send(path.read_bytes(), content_type)
 
-            def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
+            def do_POST(self) -> None:  # noqa: N802
+                if self.path != "/api/book-audit":
+                    self.send_error(404)
+                    return
+                try:
+                    request_hostname = urlsplit("http://" + self.headers.get("Host", "")).hostname
+                    if request_hostname not in {"localhost", "127.0.0.1", "::1", allowed_host}:
+                        self._send(b'{"error":"local host required"}', "application/json", 403)
+                        return
+                    origin = self.headers.get("Origin")
+                    if origin is not None and origin != "http://" + self.headers.get("Host", ""):
+                        self._send(b'{"error":"same-origin request required"}', "application/json", 403)
+                        return
+                    if self.headers.get_content_type() != "application/json":
+                        raise ValueError("校对请求必须为JSON")
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= 8192:
+                        raise ValueError("校对请求大小无效")
+                    body = json.loads(self.rfile.read(length))
+                    if not isinstance(body, dict) or set(body) != {"start", "end"}:
+                        raise ValueError("仅允许开始和结束日期；输入/输出目录由服务固定配置")
+                    job = quality.start_audit(body["start"], body["end"])
+                except RuntimeError as exc:
+                    self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 409)
+                    return
+                except (ValueError, TypeError) as exc:
+                    self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
+                    return
+                self._send(json.dumps({"audit": job}, ensure_ascii=False).encode(), "application/json", 202)
+
+            def _send(self, body: bytes, content_type: str, status: int = 200, *, headers: dict | None = None) -> None:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                for key, value in (headers or {}).items():
+                    self.send_header(key, value)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -178,10 +320,16 @@ class DashboardServer:
         self._thread.start()
         if observer is not None:
             observer.start()
+        for reader in analytics.values():
+            reader.start()
+        quality.start()
 
     def stop(self) -> None:
+        self.paper_quality.stop()
         if self.combinations is not None:
             self.combinations.stop()
+        for reader in self.paper_analytics.values():
+            reader.stop()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
