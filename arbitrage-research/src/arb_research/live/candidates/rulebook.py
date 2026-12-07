@@ -9,6 +9,9 @@ from __future__ import annotations
 def entry_rows(spec):
     """Return plain text, so the browser can escape every registry value."""
     mode = spec['mode']
+    if mode == 'NEW':
+        from .new_methods import entry_rows as new_entry_rows
+        return [dict(label=label, text=text) for label, text in new_entry_rows(spec)]
     window = mode in ('window', 'engulfing')
     tf, period, factor = spec['timeframe'], spec['period'], spec['factor']
     atr = f'{tf}分钟ATR{period}'
@@ -101,6 +104,7 @@ def build_rulebook(definitions=None):
     from .inventory import FINGERPRINT, MODEL, REGISTRY
 
     m = MODEL
+    specs = REGISTRY['strategies'] if definitions is None else list(definitions)
     execution = [
         ('校时与盘口', f'每秒评估入场；校时状态须有效。盘口来源和接收时间均不得超过{m["maxAgeMs"]}毫秒。'),
         ('模拟执行', f'提交后至少{m["orderDelayMs"]}毫秒，用届时盘口逐档重新计算份额、VWAP、最坏价及滑点。'
@@ -126,8 +130,17 @@ def build_rulebook(definitions=None):
              '余额不足下一档也会停止，原因单列。赢一笔重置不保证整轮盈利，未完成轮已结算亏损仍计入总收益。'),
         ],
     }
+    if specs and all(s.get('mode') == 'NEW' for s in specs):
+        delays = sorted({s.get('executionDelayMs', 300) for s in specs})
+        delay_text = ' / '.join(str(d) for d in delays)
+        execution[0] = ('校时与盘口', '每秒检查本场决策点；决策和执行均须校时有效，盘口来源与接收时间均在2秒以内且不来自未来。')
+        execution[1] = ('模拟执行', f'按本批次{delay_text}毫秒延迟，用执行时盘口重新检查完整预算、严格价格上限、VWAP和最坏价。'
+                        '超过计划1秒、剩余不超过60秒、市场切换、盘口或校时无效时不成交，本场不补单。')
+        execution[2] = ('机会与深度', '连续局序列在开场1秒冻结方向，符合账户按当前完整注额等待第一个足额可成交的秒级机会；'
+                        '概率、现货响应和成交流类只在固定检查点判断一次，不因后来深度改善补找。'
+                        '不同虚拟账户独立使用所见深度，不联合扣减流动性。')
     return dict(version='inventory-rulebook-v1', fingerprint=FINGERPRINT,
                 rules={s['id']: dict(name=s['name'], rows=entry_rows(s))
-                       for s in (REGISTRY['strategies'] if definitions is None else definitions)},
+                       for s in specs},
                 execution=[dict(label=k, text=v) for k, v in execution],
                 sizing={key: [dict(label=k, text=v) for k, v in rows] for key, rows in sizing.items()})

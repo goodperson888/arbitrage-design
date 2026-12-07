@@ -5,6 +5,30 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const UI = require('../../src/arb_research/live/static/paper-ui.js');
 
+test('batch filters describe old ledgers and execution observations in Chinese without exposing English IDs', () => {
+  assert.equal(UI.batchDisplayLabel('existing-inventory'), '原候选81条 · 旧账本');
+  assert.equal(UI.batchDisplayLabel('existing-legacy'), '原6条候选 · 旧账本');
+  assert.equal(UI.batchDisplayLabel('new-methods-20261206-d300'), '新方法首批 · 300毫秒');
+  assert.equal(UI.batchDisplayLabel('new-methods-20261206-d1000'), '新方法首批 · 1秒');
+  assert.equal(UI.batchDisplayLabel('unexplained-english', 2), '新增观察批次（第3批）');
+  assert.equal(UI.batchDisplayLabel('internal', 0, '客户自选观察批次'), '客户自选观察批次');
+});
+
+test('filter dropdown keeps its ledger identifier while displaying a translated batch name', () => {
+  const previous = globalThis.document;
+  const batch = { value: 'existing-inventory', dataset: {}, innerHTML: '' };
+  const nodes = { 'test-failures': {}, 'test-balance': { value: 'active', options: [] }, 'test-batch': batch, 'test-filter-status': {} };
+  globalThis.document = { getElementById: (id) => nodes[id] };
+  try {
+    UI.updateFilterContext('test', [UI.accountMetrics({ batchId: 'existing-inventory', sizing: 'martin11' })], false);
+    assert.match(batch.innerHTML, /value="existing-inventory">原候选81条 · 旧账本/);
+    assert.equal(batch.value, 'existing-inventory');
+    UI.updateFilterContext('test', [UI.accountMetrics({ batchId: 'existing-inventory', sizing: 'martin11', batchLabel: '原策略观察批次' })], false);
+    assert.match(batch.innerHTML, />原策略观察批次</);
+    assert.equal(batch.value, 'existing-inventory');
+  } finally { globalThis.document = previous; }
+});
+
 test('all AND conditions apply before pagination, including matches beyond the first page', () => {
   const rows = Array.from({ length: 81 }, (_, i) => UI.accountMetrics({ id: String(i), sizing: 'martin11', wins: i, losses: 1,
     pnl: i, maxDrawdown: i % 4, maxLossStreak: i % 5, capLossCycles: i % 7 === 0 ? 1 : 0,

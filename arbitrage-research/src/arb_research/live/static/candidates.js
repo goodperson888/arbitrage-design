@@ -12,7 +12,7 @@
   let sizing = "fixed";
   let page = 1, pageSize = 30, sourceIndex = 0;
   const UI = window.PaperUI;
-  const tabs = [get("tab-original"), get("tab-strategies"), get("tab-combinations"), get("tab-quality")];
+  const tabs = [get("tab-original"), get("tab-strategies"), get("tab-combinations"), get("tab-quality"), get("tab-live-comparison")];
   const sources = [get("tab-inventory"), get("tab-candidates")];
   function selectTab(index, focus = false, updateHash = true) {
     tabs.forEach((tab, i) => {
@@ -27,7 +27,7 @@
       get(tab.getAttribute("aria-controls")).hidden = i !== sourceIndex;
     });
     if (index !== 1 || sourceIndex !== 1) hideHelp();
-    if (updateHash) history.replaceState(null, "", index === 1 ? ["#inventory", "#candidates"][sourceIndex] : ["#original", "", "#combinations", "#quality"][index]);
+    if (updateHash) history.replaceState(null, "", index === 1 ? ["#inventory", "#candidates"][sourceIndex] : ["#original", "", "#combinations", "#quality", "#live-comparison"][index]);
     window.dispatchEvent(new CustomEvent("monitor-tab-change"));
   }
   tabs.forEach((tab, index) => {
@@ -50,7 +50,7 @@
   const restoreRoute = () => {
     const hash = location.hash;
     sourceIndex = hash === "#candidates" ? 1 : 0;
-    selectTab(["#inventory", "#candidates", "#strategies"].includes(hash) ? 1 : hash === "#combinations" ? 2 : hash === "#quality" ? 3 : 0, false, false);
+    selectTab(["#inventory", "#candidates", "#strategies"].includes(hash) ? 1 : hash === "#combinations" ? 2 : hash === "#quality" ? 3 : hash === "#live-comparison" ? 4 : 0, false, false);
   };
   // Defer until all help state is initialized, including deep links on reload.
   queueMicrotask(restoreRoute);

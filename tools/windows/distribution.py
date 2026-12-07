@@ -22,6 +22,7 @@ FILES = {
         "arbitrage-research/configs/research/live_paper_monitor_v1.json",
         "arbitrage-research/configs/research/paper_batches_v1.json",
         "arbitrage-research/src/arb_research/live/candidates/inventory_registry.json",
+        "arbitrage-research/src/arb_research/live/candidates/new_methods_registry.py",
         "arbitrage-research/src/arb_research/live/static/vendor/echarts-5.6.0.min.js",
         "arbitrage-research/src/arb_research/live/static/vendor/echarts-LICENSE.txt",
         "arbitrage-research/configs/research/cross_market_5m_validation_v1.json",

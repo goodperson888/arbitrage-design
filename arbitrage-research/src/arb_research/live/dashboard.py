@@ -15,6 +15,7 @@ from .paper_analytics import PaperAnalyticsObserver
 from .paper_quality import PaperQualityObserver
 from .candidates.rulebook import build_rulebook
 from .strategy_export import export_strategy
+from .reconciliation.service import LiveComparisonObserver
 
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -89,6 +90,7 @@ class DashboardServer:
         paper_journals: dict[str, Path] | None = None,
         data_dir: Path | None = None,
         audit_reports_dir: Path | None = None,
+        combination_sources: list[dict[str, Any]] | None = None,
     ) -> None:
         self.state_provider = state_provider
         self.host = host
@@ -96,10 +98,24 @@ class DashboardServer:
         self.gate_state_path = gate_state_path
         # Built once for display; no extra per-tick work or journal changes.
         self._inventory_rules = json.dumps(build_rulebook(), ensure_ascii=False).encode()
-        self.combinations = None
+        self.combination_observers: dict[str, CombinationObserver] = {}
+        self.combination_sources: list[dict[str, Any]] = []
         if inventory_journal is not None:
             from .candidates.inventory import FINGERPRINT, REGISTRY
-            self.combinations = CombinationObserver(inventory_journal, REGISTRY['strategies'], FINGERPRINT)
+            self.combination_observers["inventory"] = CombinationObserver(
+                inventory_journal, REGISTRY["strategies"], FINGERPRINT)
+            self.combination_sources.append(dict(source="inventory", label="原有81个候选策略",
+                executionDelayMs=None, definitions=len(REGISTRY["strategies"])))
+        for config in combination_sources or []:
+            source = config.get("source")
+            if not isinstance(source, str) or not source or source == "inventory" or source in self.combination_observers:
+                raise ValueError("组合观察来源必须唯一，且不能覆盖原有策略")
+            self.combination_observers[source] = CombinationObserver(
+                Path(config["journal"]), config["definitions"], config["fingerprint"])
+            self.combination_sources.append(dict(source=source, label=config.get("label", source),
+                executionDelayMs=config.get("executionDelayMs"), definitions=len(config["definitions"])))
+        # Preserve the original observer alias for existing callers.
+        self.combinations = self.combination_observers.get("inventory")
         sources = dict(paper_journals or {})
         if inventory_journal is not None:
             sources["inventory"] = inventory_journal
@@ -108,21 +124,41 @@ class DashboardServer:
         # Sources are supplied by the launcher, never resolved from URL paths.
         self.paper_analytics = {source: PaperAnalyticsObserver(path, source) for source, path in sources.items()}
         self.paper_quality = PaperQualityObserver(data_dir, audit_reports_dir)
+        self.live_comparison = LiveComparisonObserver(data_dir, sources)
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
         provider = self.state_provider
         gate_state_path = self.gate_state_path
-        observer = self.combinations
+        combination_observers = self.combination_observers
+        combination_sources = self.combination_sources
         inventory_rules = self._inventory_rules
         analytics = self.paper_analytics
         quality = self.paper_quality
+        comparison = self.live_comparison
         allowed_host = self.host
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler contract.
                 url = urlsplit(self.path)
+                if url.path == "/api/live-comparison":
+                    if not self._local_request():
+                        return
+                    try:
+                        args = parse_qs(url.query, keep_blank_values=True, max_num_fields=6)
+                        if set(args) - {"instanceId", "from", "to", "status", "page", "pageSize"} or any(
+                                len(value) != 1 for value in args.values()):
+                            raise ValueError("实盘对照仅接受单个策略、日期、状态及分页条件")
+                        value = lambda key, default="": args.get(key, [default])[0]
+                        payload = comparison.query(instance_id=value("instanceId"), date_from=value("from"),
+                            date_to=value("to"), status=value("status"), page=int(value("page", "1")),
+                            page_size=int(value("pageSize", "30")))
+                    except (ValueError, KeyError, TypeError) as exc:
+                        self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
+                        return
+                    self._send(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(), "application/json")
+                    return
                 if url.path == "/api/strategy-export":
                     request_hostname = urlsplit("http://" + self.headers.get("Host", "")).hostname
                     origin = self.headers.get("Origin")
@@ -182,11 +218,20 @@ class DashboardServer:
                     self._send(payload, "application/json")
                     return
                 if url.path == "/api/combinations":
-                    if observer is None:
-                        self._send(json.dumps({"meta": {"status": "disabled"}, "rows": [], "total": 0}).encode(), "application/json")
-                        return
                     args = parse_qs(url.query, keep_blank_values=True)
                     value = lambda key, default="": args.get(key, [default])[0]
+                    source = value("source", "inventory")
+                    observer = combination_observers.get(source)
+                    if observer is None:
+                        if source != "inventory":
+                            self._send(json.dumps({"error": "未配置该组合观察批次", "source": source,
+                                "sources": combination_sources}, ensure_ascii=False).encode(), "application/json", 400)
+                        else:
+                            self._send(json.dumps({"meta": {"status": "disabled", "source": source},
+                                "source": source, "sources": combination_sources, "rows": [], "total": 0},
+                                ensure_ascii=False).encode(), "application/json")
+                        return
+                    source_info = next(item for item in combination_sources if item["source"] == source)
                     try:
                         payload = observer.query(sizing=value("sizing", "martin11"), mode=value("mode", "reverse"),
                             sort=value("sort", "offsetRate"), search=value("search"), rule=value("rule"), peer=value("peer"),
@@ -202,6 +247,12 @@ class DashboardServer:
                     except (ValueError, KeyError) as exc:
                         self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
                         return
+                    payload.update(source=source, label=source_info["label"],
+                        executionDelayMs=source_info["executionDelayMs"], sources=combination_sources)
+                    payload["meta"].update(source=source, label=source_info["label"],
+                        executionDelayMs=source_info["executionDelayMs"])
+                    if source != "inventory":
+                        payload["meta"]["scope"] = source
                     self._send(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(), "application/json")
                     return
                 if url.path == "/api/paper-analytics":
@@ -251,7 +302,7 @@ class DashboardServer:
                     self._send(json.dumps(payload, ensure_ascii=False).encode(), "application/json")
                     return
                 name = "index.html" if self.path in {"/", "/index.html"} else self.path.lstrip("/")
-                if name not in {"index.html", "monitor.css", "monitor.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js", "paper-ui.js", "data-quality.js", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
+                if name not in {"index.html", "monitor.css", "monitor.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js", "paper-ui.js", "data-quality.js", "live-comparison.js", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
                     self.send_error(404)
                     return
                 path = STATIC_DIR / name
@@ -264,34 +315,63 @@ class DashboardServer:
                 self._send(path.read_bytes(), content_type)
 
             def do_POST(self) -> None:  # noqa: N802
-                if self.path != "/api/book-audit":
+                if self.path not in {"/api/book-audit", "/api/book-audit/cancel", "/api/live-comparison/link", "/api/live-comparison/unlink"}:
                     self.send_error(404)
                     return
                 try:
-                    request_hostname = urlsplit("http://" + self.headers.get("Host", "")).hostname
-                    if request_hostname not in {"localhost", "127.0.0.1", "::1", allowed_host}:
-                        self._send(b'{"error":"local host required"}', "application/json", 403)
+                    if not self._local_request():
                         return
-                    origin = self.headers.get("Origin")
-                    if origin is not None and origin != "http://" + self.headers.get("Host", ""):
-                        self._send(b'{"error":"same-origin request required"}', "application/json", 403)
-                        return
+                    request_label = "实盘对照" if self.path.startswith("/api/live-comparison/") else "校对"
                     if self.headers.get_content_type() != "application/json":
-                        raise ValueError("校对请求必须为JSON")
+                        raise ValueError(f"{request_label}请求必须为JSON")
                     length = int(self.headers.get("Content-Length", "0"))
                     if not 0 < length <= 8192:
-                        raise ValueError("校对请求大小无效")
+                        raise ValueError(f"{request_label}请求大小无效")
                     body = json.loads(self.rfile.read(length))
-                    if not isinstance(body, dict) or set(body) != {"start", "end"}:
-                        raise ValueError("仅允许开始和结束日期；输入/输出目录由服务固定配置")
-                    job = quality.start_audit(body["start"], body["end"])
+                    if self.path.startswith("/api/live-comparison/"):
+                        if self.path.endswith("/link"):
+                            if not isinstance(body, dict) or set(body) != {"path"} or not isinstance(body["path"], str):
+                                raise ValueError("连接实盘日志仅接受本机数据目录path")
+                            payload = comparison.link(body["path"])
+                        else:
+                            if body != {}:
+                                raise ValueError("解除实盘日志连接不接受其他参数")
+                            payload = comparison.unlink()
+                        self._send(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(), "application/json")
+                        return
+                    if self.path == "/api/book-audit/cancel":
+                        if not isinstance(body, dict) or set(body) - {"jobId"}:
+                            raise ValueError("停止校对仅允许当前任务jobId")
+                        if "jobId" in body and (not isinstance(body["jobId"], str) or not body["jobId"]):
+                            raise ValueError("jobId需要非空字符串")
+                        job = quality.cancel_audit(body.get("jobId"))
+                    else:
+                        if not isinstance(body, dict) or set(body) != {"start", "end"}:
+                            raise ValueError("仅允许开始和结束日期；输入/输出目录由服务固定配置")
+                        job = quality.start_audit(body["start"], body["end"])
                 except RuntimeError as exc:
                     self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 409)
                     return
                 except (ValueError, TypeError) as exc:
                     self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
                     return
-                self._send(json.dumps({"audit": job}, ensure_ascii=False).encode(), "application/json", 202)
+                status = 202 if job.get("status") in {"running", "cancelling"} else 200
+                self._send(json.dumps({"audit": job}, ensure_ascii=False).encode(), "application/json", status)
+
+            def _local_request(self) -> bool:
+                try:
+                    request_hostname = urlsplit("http://" + self.headers.get("Host", "")).hostname
+                except ValueError:
+                    self._send(b'{"error":"invalid host"}', "application/json", 403)
+                    return False
+                if request_hostname not in {"localhost", "127.0.0.1", "::1", allowed_host}:
+                    self._send(b'{"error":"local host required"}', "application/json", 403)
+                    return False
+                origin = self.headers.get("Origin")
+                if origin is not None and origin != "http://" + self.headers.get("Host", ""):
+                    self._send(b'{"error":"same-origin request required"}', "application/json", 403)
+                    return False
+                return True
 
             def _send(self, body: bytes, content_type: str, status: int = 200, *, headers: dict | None = None) -> None:
                 self.send_response(status)
@@ -318,16 +398,18 @@ class DashboardServer:
             Path(os.environ["ARB_WEB_READY_FILE"]).write_text(str(self.port), encoding="ascii")
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
-        if observer is not None:
+        for observer in combination_observers.values():
             observer.start()
         for reader in analytics.values():
             reader.start()
         quality.start()
+        comparison.start()
 
     def stop(self) -> None:
+        self.live_comparison.stop()
         self.paper_quality.stop()
-        if self.combinations is not None:
-            self.combinations.stop()
+        for observer in self.combination_observers.values():
+            observer.stop()
         for reader in self.paper_analytics.values():
             reader.stop()
         if self._server is not None:

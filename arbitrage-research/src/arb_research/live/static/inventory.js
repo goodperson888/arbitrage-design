@@ -52,7 +52,35 @@
       status.textContent = `导出失败：${error.message || error}。本策略和纸上账户未改变，可重试。`;
     } finally { area.dataset.exportBusy = "false"; button.disabled = false; button.textContent = "导出实盘策略包"; }
   }
-  const exportAPI = { exportMount, exportFilename, downloadStrategy, handleExport };
+  function batchLabel(batch = {}, index = 0) {
+    if (/[\u4e00-\u9fff]/.test(String(batch.label || ""))) return String(batch.label);
+    if (/^new-methods-20261206(?:-|$)/.test(batch.batchId || "")) return "新方法首批 · 63条候选";
+    return `新增观察批次（第${index + 1}批）`;
+  }
+  function observationCohorts(batches = []) {
+    const groups = [{ id: "inventory", label: "原81条保留参数 · 旧账本", batches: [] }], byId = new Map();
+    batches.forEach((batch, index) => {
+      const id = batch.executionGroupId || batch.batchId;
+      if (!id) return;
+      if (!byId.has(id)) { const cohort = { id, label: batchLabel(batch, index), batches: [] }; byId.set(id, cohort); groups.push(cohort); }
+      byId.get(id).batches.push(batch);
+    });
+    for (const cohort of groups) cohort.batches.sort((a, b) => Number(a.executionDelayMs || 0) - Number(b.executionDelayMs || 0));
+    return groups;
+  }
+  function executionLabel(delay) {
+    if (delay == null || !Number.isFinite(Number(delay))) return "原执行模型";
+    return Number(delay) >= 1000 ? `${Number(delay) / 1000}秒` : `${Number(delay)}毫秒`;
+  }
+  function resolveCohortSource(cohorts, cohortId, delay = 300) {
+    const cohort = cohorts.find((item) => item.id === cohortId);
+    if (!cohort || cohort.id === "inventory") return "inventory";
+    return (cohort.batches.find((batch) => Number(batch.executionDelayMs) === Number(delay)) || cohort.batches[0])?.batchId || "inventory";
+  }
+  function isNewMethods(batch = {}, definition = {}) {
+    return Boolean(batch.newFamily || batch.exportSupported === false || batch.family === "new_methods" || definition.family === "new_methods" || /^new-methods-20261206(?:-|$)/.test(batch.batchId || ""));
+  }
+  const exportAPI = { exportMount, exportFilename, downloadStrategy, handleExport, batchLabel, observationCohorts, executionLabel, resolveCohortSource, isNewMethods };
   root.InventoryStrategyExport = exportAPI;
   if (typeof module !== "undefined" && module.exports) module.exports = exportAPI;
   if (typeof document === "undefined" || !$("inventory-rows")) return;
@@ -60,7 +88,7 @@
   const money = (v) => v == null ? "—" : `${Number(v) >= 0 ? "+" : ""}${num(v, 3)}U`;
   const stamp = (us) => us ? new Date(Number(us) / 1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "—";
   const UI = window.PaperUI;
-  let latest, group = "all", sizing = "martin11", source = "inventory", page = 1, pageSize = 30, renderedGroups = "", renderedRows = "";
+  let latest, group = "all", sizing = "martin11", source = "inventory", executionDelay = 300, page = 1, pageSize = 30, renderedGroups = "", renderedRows = "";
   const expanded = new Set();
   const labels = { ACCOUNT_STARTED: "账户启用", ATTEMPT: "提交", FILLED: "成交", NO_FILL: "未成交", RESIZE_REJECTED: "金额深度不足", SETTLED: "结算", DATA_GAP: "数据断档", TRIGGER_SEEN: "触发信号", WINDOW_ENDED: "跟随窗口结束", BANKROLL_STOP: "余额停止" };
 
@@ -98,7 +126,8 @@
   }));
   $("inventory-search").addEventListener("input", () => { page = 1; if (latest) render(latest); });
   $("inventory-sort").addEventListener("change", () => { page = 1; if (latest) render(latest); });
-  $("inventory-source").addEventListener("change", () => { source = $("inventory-source").value; group = "all"; page = 1; expanded.clear(); renderedGroups = ""; if (latest) render(latest); });
+  $("inventory-source").addEventListener("change", () => { source = resolveCohortSource(observationCohorts(latest?.paperBatches?.batches), $("inventory-source").value, executionDelay); group = "all"; page = 1; expanded.clear(); renderedGroups = ""; if (latest) render(latest); });
+  $("inventory-execution")?.addEventListener("change", () => { source = $("inventory-execution").value; const batch = latest?.paperBatches?.batches?.find((item) => item.batchId === source); executionDelay = batch?.executionDelayMs ?? executionDelay; page = 1; expanded.clear(); if (latest) render(latest); });
   UI.bindFilters("inventory", () => { page = 1; if (latest) render(latest); });
   $("inventory-pagination").innerHTML = UI.pagerMarkup("inventory");
   const updatePager = UI.bindPager("inventory", (next, size) => { page = next; pageSize = size; expanded.clear(); if (latest) render(latest); });
@@ -118,9 +147,13 @@
     if (!a || !d) return "";
     const h = d.historical || {}, p = a.position, up = a.byOutcome?.UP || {}, down = a.byOutcome?.DOWN || {};
     const events = (c.recentEvents || []).filter((e) => e.accountId === a.id).reverse().slice(0, 12);
+    const peers = c.executionGroupId ? (latest?.paperBatches?.batches || []).filter((batch) => batch.executionGroupId === c.executionGroupId) : [];
+    const comparison = peers.length > 1 ? `<details data-fold="${esc(c.executionGroupId + ':' + a.rule + ':' + sizing)}:execution"><summary>同一策略的300毫秒 / 1秒对照</summary><p class="candidate-note">两种执行观察共用信号和行情，分别按延迟后的盘口模拟成交，各有独立账本。收益不可相加；切换展示不会启停账户。</p><div class="table-scroll"><table class="candidate-table"><thead><tr><th>模拟执行观察</th><th>成交 / 胜负</th><th>已结算收益</th><th>最大回撤</th><th>未成交</th></tr></thead><tbody>${peers.map((batch) => { const account = (batch.accounts || []).find((item) => item.rule === selected && item.sizing === sizing); return `<tr><td>${esc(executionLabel(batch.executionDelayMs))}${batch.batchId === source ? "（当前展示）" : ""}</td><td>${num(account?.fills, 0)}笔 · ${num(account?.wins, 0)}胜 / ${num(account?.losses, 0)}负</td><td>${money(account?.pnl)}</td><td>${num(account?.maxDrawdown, 3)}U</td><td>${num(account?.noFills, 0)}</td></tr>`; }).join("")}</tbody></table></div></details>` : "";
+    const historical = h.n != null ? `${num(h.n, 0)}笔 · 历史净收益${money(h.netPnl)} · 连续段最长连亏${num(h.maxSegmentLosses, 0)} / 跨断档${num(h.maxLosses, 0)}。仅为历史参数筛选，未计入上表新统计。` : "历史筛选依据保留在本批次冻结规则中；回测结果未写入本页账户。";
     return `<section class="row-detail" aria-label="${esc(d.name)}详情"><h3>${esc(d.name)} · ${sizing === "fixed" ? "固定1U" : "11级倍投"}</h3>
-      ${exportMount(source, d.id, sizing)}
+      ${isNewMethods(c, d) ? '<p class="candidate-note">新方法候选目前用于纸上验证；接入实盘前仍需独立适配并验证执行，暂不提供实盘策略包导出。</p>' : exportMount(source, d.id, sizing)}
       ${UI.accountMount(source, a)}
+      ${comparison}
       <details data-fold="${esc(source + ':' + a.id)}:rules"><summary>策略规则、成交口径与历史参考</summary>
       ${source === "inventory" ? window.InventoryRules.rule(d.id, c.fingerprint) + window.InventoryRules.shared(sizing, c.fingerprint, `inventory:${d.id}`) : `<div data-persist-key="rules:${esc(source + ':' + a.id)}" data-rule-source="${esc(source)}" data-rule-id="${esc(d.id)}" data-rule-sizing="${esc(sizing)}"><p role="status">正在读取该批次冻结规则…</p></div>`}
       <p>UP / DOWN共享本账户；账户启用：${stamp(a.startedUs)}。</p>
@@ -128,9 +161,9 @@
       <tr><th>收益核对</th><td>赢单重置 ${money(a.completedPnl)} ＋ 断档 ${money(a.gapPnl)} ＋ 失败轮 ${money(a.failurePnl)} ＋ 余额停止 ${money(a.stopPnl)} ＋ 未完成已结算 ${money(a.unfinishedPnl)} ＝ ${money(a.pnl)}</td></tr>
       <tr><th>轮次</th><td>赢单重置${a.completedRounds}轮，其中整轮仍亏${a.negativeWinCycles}轮；断档中断${a.gapRounds}轮；${sizing === "fixed" ? "固定1U不适用11档失败轮" : `11档失败${a.capLossCycles}轮`}</td></tr>
       <tr><th>资金 / 费用</th><td>可用 ${num(a.cash)}U · 累计投入 ${num(a.spent)}U · 模拟费 ${num(a.fees, 4)}U · 已结算最大回撤 ${num(a.maxDrawdown)}U</td></tr>
-      <tr><th>方向拆分</th><td>UP ${up.wins}胜${up.losses}负 ${money(up.pnl)}；DOWN ${down.wins}胜${down.losses}负 ${money(down.pnl)}</td></tr>
+      <tr><th>方向拆分</th><td>UP ${num(up.wins, 0)}胜${num(up.losses, 0)}负 ${money(up.pnl)}；DOWN ${num(down.wins, 0)}胜${num(down.losses, 0)}负 ${money(down.pnl)}</td></tr>
       <tr><th>当前持仓</th><td>${p ? `${esc(p.side)} ${num(p.quantity)}份 · 投入${num(p.cost)}U · VWAP ${num(p.vwap, 4)} · 最坏价${num(p.worstPrice, 4)} · 滑点${num(p.slippage, 4)} · 实际延迟${num(p.actualDelayMs)}ms` : a.pending ? "模拟执行等待中" : "无未结算持仓"}</td></tr>
-      <tr><th>历史筛选参考</th><td>${num(h.n, 0)}笔 · 历史净收益${money(h.netPnl)} · 连续段最长连亏${h.maxSegmentLosses} / 跨断档${h.maxLosses}。仅为历史参数筛选，未计入上表新统计。</td></tr>
+      <tr><th>历史筛选参考</th><td>${historical}</td></tr>
       </tbody></table></div>
       <p>当前原因：${esc(a.reason)}</p></details><details data-fold="${esc(source + ':' + a.id)}:events"><summary>最近账户事件（完整成交记录见上方账本明细）</summary>
       <div class="table-scroll"><table class="candidate-table"><thead><tr><th>北京时间</th><th>最近事件</th><th>方向 / 市场</th><th>数值 / 原因</th></tr></thead><tbody>${events.length ? events.map((e) => `<tr><td>${stamp(e.atUs)}</td><td>${esc(labels[e.type] || e.type)}</td><td>${esc(e.side || "—")}<br>${esc(e.marketId || "—")}</td><td>${e.pnl != null ? money(e.pnl) : e.vwap != null ? `VWAP ${num(e.vwap, 4)} · 滑点${num(e.slippage, 4)}` : esc(e.reason || (e.budget ? `${e.budget}U` : "—"))}</td></tr>`).join("") : '<tr><td colspan="4">暂无本账户最近事件；完整记录保存在独立账本。</td></tr>'}</tbody></table></div></details></section>`;
@@ -139,17 +172,24 @@
   function render(state) {
     latest = state;
     const batches = state.paperBatches?.batches || [];
-    const sourceOptions = '<option value="inventory">原81条保留参数 · 旧账本</option>' + batches.map((b) => `<option value="${esc(b.batchId)}">${esc(b.label || b.batchId)} · 独立批次</option>`).join("");
-    if ($("inventory-source").dataset.options !== sourceOptions) { $("inventory-source").innerHTML = sourceOptions; $("inventory-source").value = source; $("inventory-source").dataset.options = sourceOptions; }
+    const cohorts = observationCohorts(batches);
+    if (source !== "inventory" && !batches.some((batch) => batch.batchId === source)) source = "inventory";
+    const cohort = cohorts.find((item) => item.id === source || item.batches.some((batch) => batch.batchId === source)) || cohorts[0];
+    const sourceOptions = cohorts.map((item) => `<option value="${esc(item.id)}">${esc(item.label)}</option>`).join("");
+    if ($("inventory-source").dataset.options !== sourceOptions) { $("inventory-source").innerHTML = sourceOptions; $("inventory-source").dataset.options = sourceOptions; }
+    $("inventory-source").value = cohort.id;
+    const execution = $("inventory-execution"), delayOptions = cohort.batches.length ? cohort.batches.map((batch) => `<option value="${esc(batch.batchId)}">${esc(executionLabel(batch.executionDelayMs))}</option>`).join("") : '<option value="inventory">原执行模型</option>';
+    if (execution) { if (execution.dataset.options !== delayOptions) { execution.innerHTML = delayOptions; execution.dataset.options = delayOptions; } execution.value = source; execution.disabled = cohort.batches.length < 2; }
     const c = source === "inventory" ? state.candidateInventory || {} : batches.find((b) => b.batchId === source) || {};
     const definitions = c.definitions || [], accounts = c.accounts || [];
-    $("inventory-source-description").textContent = source === "inventory" ? "原81条保留参数（80条严格筛选＋4／2条件候选）沿用原账本；从各自启用时开始统计，历史回测收益未写入账户。" : `${c.label || source} · ${definitions.length}条冻结参数 / ${accounts.length}本独立账户。与原81条保留参数分别统计，参数与执行模型请展开查看本批次规则。`;
+    const sourceName = source === "inventory" ? "原81条保留参数" : cohort.label;
+    $("inventory-source-description").textContent = source === "inventory" ? "原81条保留参数（80条严格筛选＋4／2条件候选）沿用原账本；从各自启用时开始统计，历史回测收益未写入账户。" : `${sourceName} · 当前展示${executionLabel(c.executionDelayMs)}执行观察，${definitions.length}条冻结参数，每条分别设固定1U和11级倍投账户。各执行观察与原81条旧账户独立统计，历史收益不写入新账户。`;
     const error = c.runtimeError || c.failure;
     $("inventory-error").hidden = !error;
     $("inventory-error").textContent = error || "";
     const feed = state.candidates?.feed || {}, clock = feed.timeSync || {}, indicator = c.indicators || {};
     const statuses = { live: "已连接", warming: "预热中", reconnecting: "重连中", starting: "连接中", synced: "有效", stale: "过期", pending: "等待" };
-    $("inventory-health").textContent = !c.enabled ? "新增模块尚未启用" : `${definitions.length}条参数 / ${accounts.length}本独立账户 · Binance ${statuses[feed.status] || "等待行情"} · 多周期指标${statuses[indicator.status] || "等待"} · 校时${statuses[clock.status] || "等待"}${indicator.error ? ` · ${indicator.error}` : ""}`;
+    $("inventory-health").textContent = !c.enabled ? "新增模块尚未启用" : `${definitions.length}条参数 / ${accounts.length}本独立账户 · Binance ${statuses[feed.status] || "等待行情"} · ${isNewMethods(c) ? "新方法特征" : "多周期指标"}${statuses[indicator.status] || "等待"} · 校时${statuses[clock.status] || "等待"}${indicator.error ? ` · ${indicator.error}` : ""}`;
     const v = c.coverage || {};
     $("inventory-coverage").textContent = `开始：${stamp(c.firstRecordedUs)} · 截止：${stamp(c.observedAtUs)}（北京时间） · 已记录${num(v.ticks || 0, 0)}秒 · 双边新鲜盘口${num(v.freshBothBookSeconds || 0, 0)}秒 · 漏秒${num(v.missedSeconds || 0, 0)} · 断档${num(v.gaps || 0, 0)}次 · 最近计算及写盘${num(v.lastTickMs)}ms${c.observedAtUs && state.generatedAtUs - c.observedAtUs > 60000000 ? " · 此来源最后记录已超过60秒，请按截止时间理解数据" : ""}`;
     const groups = { all: "全部", ...(c.groups || {}) }, groupsKey = JSON.stringify(groups);
@@ -160,7 +200,7 @@
     }
     const query = $("inventory-search").value.trim().toLowerCase();
     const specs = new Map(definitions.map((d) => [d.id, d]));
-    const allAccounts = accounts.filter((a) => a.sizing === sizing).map((a) => UI.accountMetrics({ ...a, source }, c.observedAtUs || state.generatedAtUs));
+    const allAccounts = accounts.filter((a) => a.sizing === sizing).map((a) => UI.accountMetrics({ ...a, source, batchLabel: `${sourceName}${c.executionDelayMs == null ? "" : ` · ${executionLabel(c.executionDelayMs)}`}` }, c.observedAtUs || state.generatedAtUs));
     UI.updateFilterContext("inventory", allAccounts, sizing === "fixed");
     const filters = UI.readFilters("inventory", sizing === "fixed");
     let shown = allAccounts.filter((a) => (group === "all" || a.group === group) && `${a.rule} ${a.name}`.toLowerCase().includes(query) && UI.matchesFilters(a, filters));
@@ -168,14 +208,15 @@
     if (order === "pnl") shown.sort((a, b) => Number(b.pnl) - Number(a.pnl));
     if (order === "fills") shown.sort((a, b) => b.fills - a.fills);
     if (order === "streak") shown.sort((a, b) => a.maxSegmentLossStreak - b.maxSegmentLossStreak);
-    $("inventory-count").textContent = `${c.label || "原81条保留参数"} · ${groups[group]} · ${sizing === "fixed" ? "固定1U" : "11级倍投"} · 匹配${shown.length} / ${allAccounts.length}条`;
+    $("inventory-count").textContent = `${sourceName}${c.executionDelayMs == null ? "" : ` · ${executionLabel(c.executionDelayMs)}`} · ${groups[group]} · ${sizing === "fixed" ? "固定1U" : "11级倍投"} · 匹配${shown.length} / ${allAccounts.length}条`;
     const capitals = [...new Set(allAccounts.map((a) => num(a.initialCapital, 0)))].join(" / ") || "—";
     $("inventory-capital").textContent = `${sizing === "fixed" ? `固定1U每本原账户本金${capitals}U，失败轮不适用。` : `11档每本原账户本金${capitals}U；失败账户始终保留，可切换查看全部。`}收益、回撤按已结算统计，策略间不合并收益。`;
     const paged = UI.paginate(shown, page, pageSize); page = paged.page; updatePager(paged);
     const rows = paged.rows.map((a) => {
       const d = specs.get(a.rule), p = a.position;
       const open = expanded.has(a.rule), detailId = `inventory-detail-${a.rule}`;
-      return `<tr class="${open ? "is-expanded" : ""}"><th scope="row"><button type="button" class="inventory-rule" data-rule="${esc(a.rule)}" aria-expanded="${open}" aria-controls="${esc(detailId)}"><span class="row-chevron" aria-hidden="true">›</span>${esc(a.name)}</button><span class="inventory-sub">${esc(a.rule)}${d?.classification === "conditional" ? " · 条件候选" : ""}<br>卖一${num(d?.askMin)}–${num(d?.askMax)} · 余${num(d?.maxRemaining)}–${num(d?.minRemaining)}s<br>批次 ${esc(a.batchId)}</span></th><td>${a.fills}笔<br>${a.wins}胜 / ${a.losses}负</td><td>${a.winRate == null ? "—" : `${num(a.winRate * 100, 1)}%`}</td><td>${money(a.completedPnl)}<br><span class="inventory-sub">${a.completedRounds}轮</span></td><td>${money(a.gapPnl)}</td><td>${money(a.unfinishedPnl)}</td><td>${money(a.pnl)}<span class="inventory-sub">本金收益率 ${UI.pct(a.roiPct)}<br>回撤 ${num(a.maxDrawdown, 3)}U / ${UI.pct(a.maxDrawdownPct)}</span></td><td>${a.maxSegmentLossStreak} / ${a.maxLossStreak}</td><td>${num(a.nextBudget)}U<br>${num(a.maxBudget)}U</td><td>${a.noFills}</td><td>${a.failureStopped ? "11档失败停止" : a.stopped ? "余额停止" : p ? `持有${esc(p.side)} · ${num(p.cost)}U` : a.pending ? "待执行" : "等待信号"}<span class="inventory-sub">${esc(error ? "模块暂停" : a.reason)}</span></td></tr><tr id="${esc(detailId)}" class="detail-row" ${open ? "" : "hidden"}><td colspan="11">${open ? detailMarkup(c, a.rule) : ""}</td></tr>`;
+      const ranges = d?.askMin != null && d?.askMax != null ? `卖一${num(d.askMin)}–${num(d.askMax)} · 余${num(d.maxRemaining)}–${num(d.minRemaining)}s` : "入场条件详见本策略冻结规则";
+      return `<tr class="${open ? "is-expanded" : ""}"><th scope="row"><button type="button" class="inventory-rule" data-rule="${esc(a.rule)}" aria-expanded="${open}" aria-controls="${esc(detailId)}"><span class="row-chevron" aria-hidden="true">›</span>${esc(a.name)}</button><span class="inventory-sub">${esc(a.rule)}${d?.classification === "conditional" ? " · 条件候选" : ""}<br>${esc(ranges)}<br>${esc(sourceName)}${c.executionDelayMs == null ? "" : ` · ${executionLabel(c.executionDelayMs)}`}</span></th><td>${a.fills}笔<br>${a.wins}胜 / ${a.losses}负</td><td>${a.winRate == null ? "—" : `${num(a.winRate * 100, 1)}%`}</td><td>${money(a.completedPnl)}<br><span class="inventory-sub">${a.completedRounds}轮</span></td><td>${money(a.gapPnl)}</td><td>${money(a.unfinishedPnl)}</td><td>${money(a.pnl)}<span class="inventory-sub">本金收益率 ${UI.pct(a.roiPct)}<br>回撤 ${num(a.maxDrawdown, 3)}U / ${UI.pct(a.maxDrawdownPct)}</span></td><td>${a.maxSegmentLossStreak} / ${a.maxLossStreak}</td><td>${num(a.nextBudget)}U<br>${num(a.maxBudget)}U</td><td>${a.noFills}</td><td>${a.failureStopped ? "11档失败停止" : a.stopped ? "余额停止" : p ? `持有${esc(p.side)} · ${num(p.cost)}U` : a.pending ? "待执行" : "等待信号"}<span class="inventory-sub">${esc(error ? "模块暂停" : a.reason)}</span></td></tr><tr id="${esc(detailId)}" class="detail-row" ${open ? "" : "hidden"}><td colspan="11">${open ? detailMarkup(c, a.rule) : ""}</td></tr>`;
     }).join("") || '<tr><td colspan="11">没有匹配账户</td></tr>';
     if (rows !== renderedRows) {
       const active = $("inventory-rows").contains(document.activeElement) ? document.activeElement : null;

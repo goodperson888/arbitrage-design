@@ -29,6 +29,8 @@ def export_strategy(state: dict, source: str, strategy_id: str, sizing: str) -> 
     spec = next((row for row in definitions if row.get("id") == strategy_id), None)
     if spec is None:
         raise LookupError("该来源中未找到策略")
+    if spec.get("mode") == "NEW":
+        raise BundleValidationError("新方法候选目前仅供纸上观察，需完成独立实盘适配后才能导出")
     bundle = build_bundle(spec, source=source, account_id=f"{namespace}:{strategy_id}:{sizing}",
                           registry_fingerprint=fingerprint, definition_version=version, sizing=sizing)
     return bundle, f"{source}-{strategy_id}-{sizing}.strategy.json"

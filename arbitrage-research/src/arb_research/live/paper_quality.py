@@ -32,6 +32,10 @@ def _json(path, maximum=2 * 1024 * 1024):
     return json.loads(raw)
 
 
+class _AuditCancelled(Exception):
+    """The owner requested cancellation; this is not an audit failure."""
+
+
 class PaperQualityObserver:
     def __init__(self, data_dir: Path | None, reports_dir: Path | None = None):
         self.data_dir = Path(data_dir).resolve() if data_dir else None
@@ -53,6 +57,8 @@ class PaperQualityObserver:
         self.thread = None
         self.job_thread = None
         self.audit_process = None
+        self.audit_cancel_event = threading.Event()
+        self.terminating_processes = set()
         self.session_statuses = []
         self.job = dict(status="idle", message="选择北京时间日期后可只读校对；不修改原收益或胜负。")
 
@@ -173,12 +179,27 @@ class PaperQualityObserver:
         for path in paths:
             if len(reports) >= 10:
                 break
-            signature = path.stat().st_mtime_ns, path.stat().st_size
             key = path.parent.name
+            marker = path.parent.parent / f".{key}.job.json"
+            marker_state = _json(marker, 64 * 1024) if marker.exists() and not marker.is_symlink() else None
+            with self.lock:
+                if key == self.job.get("jobId"):
+                    marker_state = dict(self.job)
+            if marker_state and marker_state.get("status") in {"running", "cancelling"}:
+                continue
+            signature = (path.stat().st_mtime_ns, path.stat().st_size,
+                         marker.stat().st_mtime_ns if marker_state else None)
             if self.report_signatures.get(key) != signature:
                 summary = _json(path)
                 if self.data_dir is None or Path(summary.get("dataDir", "")).resolve() != self.data_dir:
                     continue
+                interrupted = marker_state and marker_state.get("status") != "completed"
+                if interrupted:
+                    # A process can finish writing summary.json just as Stop is
+                    # clicked. Never expose that interrupted run as verified.
+                    summary = dict(summary, verificationValid=False, reportUsable=False,
+                                   partialReport=marker_state.get("partialReport", True),
+                                   jobStatus=marker_state.get("status"))
                 strategies, checks, incidents = {}, defaultdict(list), []
                 intersections = defaultdict(list)
                 details_complete = True
@@ -209,7 +230,8 @@ class PaperQualityObserver:
                             else:
                                 incidents.append(row)
                 value = dict(id=key, generatedAtUs=path.stat().st_mtime_ns // 1000,
-                    status="completed" if summary.get("verificationValid") else "invalid",
+                    status=marker_state.get("status") if interrupted else
+                        "completed" if summary.get("verificationValid") else "invalid",
                     summary=summary, limitations=summary.get("limitations", []),
                     detailScanComplete=details_complete, detailLimitPerArtifact=2000,
                     incidents=incidents[:100])
@@ -247,17 +269,68 @@ class PaperQualityObserver:
 
     def stop(self):
         self.stop_event.set()
-        with self.lock:
-            process = self.audit_process
-        if process and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=2)
+        self.cancel_audit(reason="服务停止，后台校对已停止；原数据未修改。")
+        if self.job_thread and self.job_thread is not threading.current_thread():
+            self.job_thread.join(timeout=5)
         if self.thread:
             self.thread.join(timeout=3)
+
+    def _persist_job(self):
+        """Persist only this generated run's status, outside the input data."""
+        with self.lock:
+            row = dict(self.job, dataDir=str(self.data_dir))
+            if not self.reports_dir or not row.get("jobId"):
+                return
+            self.reports_dir.mkdir(parents=True, exist_ok=True)
+            target = self.reports_dir / f".{row['jobId']}.job.json"
+            temporary = target.with_name(target.name + "." + uuid4().hex + ".tmp")
+            temporary.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(temporary, target)
+
+    def _terminate_audit_process(self, process):
+        """Bound cancellation without blocking the dashboard request thread."""
+        with self.lock:
+            if process in self.terminating_processes or process.poll() is not None:
+                return
+            self.terminating_processes.add(process)
+        def terminate():
+            try:
+                if process.poll() is None:
+                    process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                with self.lock:
+                    self.errors.append(f"校对子进程停止异常：{type(exc).__name__}: {exc}")
+            finally:
+                with self.lock:
+                    self.terminating_processes.discard(process)
+        threading.Thread(target=terminate, daemon=True, name="paper-audit-cancel").start()
+
+    def cancel_audit(self, job_id=None, *, reason=None):
+        with self.lock:
+            if job_id is not None and job_id != self.job.get("jobId"):
+                raise RuntimeError("该校对任务已变化，请刷新后停止当前任务")
+            if self.job.get("status") not in {"running", "cancelling"}:
+                return dict(self.job)
+            self.audit_cancel_event.set()
+            self.job.setdefault("cancelRequestedAtUs", time.time_ns() // 1000)
+            self.job.update(status="cancelling",
+                message=reason or "正在停止历史校对；实时监控和采集继续运行。",
+                verificationValid=False, reportUsable=False)
+            process = self.audit_process
+            try:
+                self._persist_job()
+            except OSError as exc:
+                self.errors.append(f"校对停止状态保存失败：{exc}")
+            result = dict(self.job)
+        if process is not None:
+            self._terminate_audit_process(process)
+        return result
 
     def _run_audit(self, output, start, end, progress):
         # A separate, lower-priority interpreter avoids putting the CPU-heavy
@@ -271,24 +344,37 @@ class PaperQualityObserver:
                        errors="replace", env=env)
         if os.name == "nt":
             options["creationflags"] = subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW
+        if self.audit_cancel_event.is_set() or self.stop_event.is_set():
+            raise _AuditCancelled()
         process = subprocess.Popen(command, **options)
         with self.lock:
             self.audit_process = process
-            stopping = self.stop_event.is_set()
+            stopping = self.audit_cancel_event.is_set() or self.stop_event.is_set()
         if stopping:
-            process.terminate()
+            self._terminate_audit_process(process)
         if os.name != "nt" and hasattr(os, "setpriority"):
             try:
                 os.setpriority(os.PRIO_PROCESS, process.pid, 10)
             except (OSError, ProcessLookupError):
                 pass
-        for line in process.stdout:
-            progress(line.rstrip()[:1000])
-        code = process.wait()
-        with self.lock:
-            self.audit_process = None
-        if self.stop_event.is_set():
-            raise RuntimeError("服务停止，后台校对已中断；原数据未修改")
+        try:
+            for line in process.stdout:
+                progress(line.rstrip()[:1000])
+            code = process.wait()
+        finally:
+            if process.poll() is None:
+                self._terminate_audit_process(process)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if process.stdout:
+                process.stdout.close()
+            with self.lock:
+                if self.audit_process is process and process.poll() is not None:
+                    self.audit_process = None
+        if self.audit_cancel_event.is_set() or self.stop_event.is_set():
+            raise _AuditCancelled()
         if code not in {0, 3}:
             raise RuntimeError(f"校对子进程退出（{code}）；请查看进度信息和独立报告目录")
         return _json(output / "summary.json")
@@ -305,29 +391,57 @@ class PaperQualityObserver:
         if not 0 <= (last - first).days <= 30:
             raise ValueError("单次网页校对请选择1～31天，可分批运行")
         with self.lock:
-            if self.job.get("status") == "running":
-                raise RuntimeError("已有只读校对运行中，请等待结束")
+            if self.stop_event.is_set():
+                raise RuntimeError("服务正在停止，不能启动新的校对")
+            if (self.job.get("status") in {"running", "cancelling"}
+                    or self.job_thread and self.job_thread.is_alive()
+                    or self.audit_process is not None and self.audit_process.poll() is None):
+                raise RuntimeError("已有只读校对运行或停止中，请等待结束")
             key = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
+            self.audit_cancel_event = threading.Event()
             self.job = dict(status="running", jobId=key, startedAtUs=time.time_ns() // 1000,
-                start=start, end=end, message="后台只读校对运行中；不会回写原账本。")
+                start=start, end=end, message="后台只读校对运行中；不会回写原账本。",
+                verificationValid=False, reportUsable=False)
+            try:
+                self._persist_job()
+            except OSError as exc:
+                self.job.update(status="failed", message=f"校对输出目录不可写：{exc}")
+                raise ValueError("校对输出目录不可写，请检查磁盘和权限") from exc
         def run():
             def progress(message):
                 with self.lock:
-                    self.job["message"] = str(message)
+                    if not self.audit_cancel_event.is_set():
+                        self.job["message"] = str(message)
             try:
                 result = self._run_audit(self.reports_dir / key, start, end, progress)
-                self.refresh()
                 with self.lock:
-                    self.job.update(status="completed" if result.get("verificationValid") else "invalid",
-                        reportId=key, message="校对完成；原账本、收益和胜负保持不变。",
+                    if self.audit_cancel_event.is_set() or self.stop_event.is_set():
+                        raise _AuditCancelled()
+                    valid = result.get("verificationValid") is True
+                    self.job.update(status="completed" if valid else "failed", verificationValid=valid,
+                        reportUsable=valid, partialReport=False, reportId=key,
+                        message="校对完成；原账本、收益和胜负保持不变。" if valid else
+                            "校对已结束，但输入一致性未通过；报告不能作为已验证结论。",
                         finishedAtUs=time.time_ns() // 1000)
+                    self._persist_job()
+                self.refresh()
             except Exception as exc:
                 with self.lock:
-                    self.job.update(status="error", message=f"{type(exc).__name__}: {exc}",
+                    cancelled = isinstance(exc, _AuditCancelled) or self.audit_cancel_event.is_set() or self.stop_event.is_set()
+                    self.job.update(status="cancelled" if cancelled else "failed", reportId=key,
+                        verificationValid=False, reportUsable=False, partialReport=True,
+                        message="历史校对已停止；部分输出保留，不能作为校对完成的结论。实时监控和采集不受影响。" if cancelled else
+                            f"校对失败：{type(exc).__name__}: {exc}",
                         finishedAtUs=time.time_ns() // 1000)
-        self.job_thread = threading.Thread(target=run, daemon=True, name="paper-book-audit")
-        self.job_thread.start()
-        return dict(self.job)
+                    try:
+                        self._persist_job()
+                    except OSError as marker_error:
+                        self.errors.append(f"校对状态保存失败：{marker_error}")
+                self.refresh()
+        with self.lock:
+            self.job_thread = threading.Thread(target=run, daemon=True, name="paper-book-audit")
+            self.job_thread.start()
+            return dict(self.job)
 
     def query(self, runtime=None, account=None):
         with self.lock:
@@ -433,7 +547,7 @@ class PaperQualityObserver:
             historicalAudit=report_summary,
             coverage=dict(status="observed_only" if any(t.get("executionEvidence") for t in account.get("trades", [])) else "undetermined",
                 message="新版本记录执行条件；旧单缺少证据不会补标为正常。异常与盈亏分别统计。"),
-            executionModel=dict(message="独立策略模拟：包含限价、手续费、300ms模拟延迟、2秒盘口新鲜度和预算内深度检查。",
+            executionModel=dict(message="独立策略按所选批次模拟：限价、手续费、盘口时效和完整预算深度分别检查；执行延迟以该批次及每笔订单证据为准。",
                 limitations=["多个策略独立使用相同深度，尚未扣减彼此流动性。",
                              "交易所排队、拒单、网络往返与其他参与者抢单未实盘验证。",
                              "异常日志只记录观察事实；历史采样缺口不能补造。",

@@ -6,6 +6,93 @@ const require = createRequire(import.meta.url);
 const quality = require('../../src/arb_research/live/static/data-quality.js');
 const UI = require('../../src/arb_research/live/static/paper-ui.js');
 
+test('paired token alerts retain all evidence while grouping notices by market and type', () => {
+  const alerts = [
+    { eventType: 'BOOK_SOURCE_DELAYED', marketId: 'market', tokenId: 'up-token', side: 'UP', receivedTimeUs: 1_000_000, sourceReceiveOffsetUs: 2_010_000 },
+    { eventType: 'BOOK_SOURCE_DELAYED', marketId: 'market', tokenId: 'down-token', side: 'DOWN', receivedTimeUs: 1_000_000, sourceReceiveOffsetUs: 2_010_000 },
+    { eventType: 'BOOK_SOURCE_DELAYED', marketId: 'market', tokenId: 'up-token', side: 'UP', receivedTimeUs: 2_000_000, sourceReceiveOffsetUs: 5_408_000 },
+    { eventType: 'QUALITY_LOG_GAP', marketId: 'market', tokenId: '<unsafe>', receivedTimeUs: 3_000_000, dropped: 4 },
+  ];
+  const groups = quality.groupAlerts(alerts);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].records.length, 3);
+  assert.equal(groups[0].tokens.size, 2);
+  assert.equal(groups[0].tokens.get('up-token').count, 2);
+  const markup = quality.alertsMarkup(alerts);
+  assert.match(markup, /4条原始记录/);
+  assert.match(markup, /3条 · 2个Token/);
+  assert.match(markup, /上涨（UP）/);
+  assert.match(markup, /下跌（DOWN）/);
+  assert.match(markup, /2,010 ms 至 5,408 ms/);
+  assert.match(markup, /quality-warning/);
+  assert.match(markup, /证据异常/);
+  assert.match(markup, /&lt;unsafe&gt;/);
+  assert.doesNotMatch(markup, /<unsafe>/);
+});
+
+test('cancelled partial reports never present their scanned prefix as a passed full audit', () => {
+  const markup = quality.reportsMarkup([{ id: 'partial', status: 'cancelled', partialReport: true,
+    summary: { verificationValid: true, affectedDecisions: 8 } }]);
+  assert.match(markup, /已停止，校对未完成/);
+  assert.match(markup, /不能作为校对通过或数据准确的依据/);
+  assert.match(markup, /时间窗交叠记录/);
+});
+
+test('audit controls distinguish running, cancelling and stopped and allow starting again', () => {
+  const running = quality.auditControlState({ status: 'running' });
+  assert.equal(running.startDisabled, true);
+  assert.equal(running.cancelDisabled, false);
+  assert.match(running.statusText, /实时监控和采集继续运行/);
+  assert.equal(quality.auditControlState({ status: 'cancelling' }).cancelDisabled, true);
+  const stopped = quality.auditControlState({ status: 'cancelled' });
+  assert.equal(stopped.startDisabled, false);
+  assert.equal(stopped.cancelDisabled, true);
+  assert.match(stopped.statusText, /部分结果不可作为校对通过/);
+});
+
+test('stop clicked while start is pending cancels the returned job, once, and ignores stale idle polls', async () => {
+  let release;
+  const calls = [], changes = [];
+  const controller = quality.createAuditController({ onChange: (state) => changes.push(state),
+    fetch: async (url, options) => {
+      calls.push([url, JSON.parse(options.body)]);
+      if (url === '/api/book-audit') { await new Promise((resolve) => { release = resolve; }); return { ok: true, json: async () => ({ audit: { status: 'running', jobId: 'returned-job' } }) }; }
+      return { ok: true, json: async () => ({ audit: { status: 'cancelled', jobId: 'returned-job', partialReport: true } }) };
+    } });
+  const started = controller.start({ start: '2026-12-01', end: '2026-12-02' });
+  controller.receive({ status: 'idle' });
+  assert.equal(controller.snapshot().audit.status, 'starting');
+  await controller.cancel();
+  assert.equal(controller.snapshot().cancelAfterStart, true);
+  await controller.start({ start: '2026-12-01', end: '2026-12-02' });
+  release(); await started;
+  assert.deepEqual(calls, [
+    ['/api/book-audit', { start: '2026-12-01', end: '2026-12-02' }],
+    ['/api/book-audit/cancel', { jobId: 'returned-job' }],
+  ]);
+  assert.equal(controller.snapshot().audit.status, 'cancelled');
+  assert.ok(changes.some((state) => state.cancelAfterStart));
+});
+
+test('failed cancellation keeps the live job visible and allows a retry rather than claiming stopped', async () => {
+  const errors = [], calls = [];
+  const controller = quality.createAuditController({ onError: (message) => errors.push(message), fetch: async (url, options) => {
+    calls.push([url, JSON.parse(options.body)]);
+    if (calls.length === 1) throw new Error('offline');
+    return { ok: true, json: async () => ({ audit: { status: 'cancelling', jobId: 'known-job' } }) };
+  } });
+  controller.receive({ status: 'running', jobId: 'known-job' });
+  await controller.cancel();
+  assert.equal(controller.snapshot().audit.status, 'running');
+  assert.equal(quality.auditControlState(controller.snapshot().audit, controller.snapshot()).cancelDisabled, false);
+  assert.match(errors[0], /尚不能视为已停止/);
+  await controller.cancel();
+  assert.equal(controller.snapshot().audit.status, 'cancelling');
+  controller.receive({ status: 'running', jobId: 'known-job' });
+  assert.equal(controller.snapshot().audit.status, 'cancelling');
+  assert.equal(calls.length, 2);
+});
+
 test('unknown durations stay unknown; measured milliseconds preserve negative clock differences', () => {
   assert.equal(quality.ms(null), '—');
   assert.equal(quality.ms(undefined), '—');

@@ -87,6 +87,7 @@ async def run(args: argparse.Namespace) -> None:
         inventory_journal=data_dir / "candidates" / "inventory-v1" / "accounts.ndjson",
         legacy_journal=data_dir / "candidates" / "v1" / "accounts.ndjson",
         paper_journals=monitor.paper_batches.journal_sources() if monitor.paper_batches is not None else None,
+        combination_sources=monitor.paper_batches.combination_sources() if monitor.paper_batches is not None else None,
         data_dir=data_dir,
         audit_reports_dir=args.audit_reports_dir,
     )

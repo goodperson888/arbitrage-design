@@ -15,6 +15,7 @@
     <script src="/candidates.js" defer></script>
     <script src="/inventory.js" defer></script>
     <script src="/combinations.js" defer></script>
+    <script src="/live-comparison.js" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main">跳到主要内容</a>
@@ -46,6 +47,7 @@
         <button id="tab-strategies" role="tab" aria-selected="false" aria-controls="panel-strategies" tabindex="-1" type="button">策略观察</button>
         <button id="tab-combinations" role="tab" aria-selected="false" aria-controls="panel-combinations" tabindex="-1" type="button">组合研究</button>
         <button id="tab-quality" role="tab" aria-selected="false" aria-controls="panel-quality" tabindex="-1" type="button">数据校验</button>
+        <button id="tab-live-comparison" role="tab" aria-selected="false" aria-controls="panel-live-comparison" tabindex="-1" type="button">实盘对照</button>
       </nav>
       <div id="panel-original" class="monitor-pane" role="tabpanel" aria-labelledby="tab-original">
       <section class="hero-grid" aria-labelledby="market-heading">
@@ -315,9 +317,9 @@
         </details>
       </section>
       <section id="panel-inventory" class="monitor-pane" role="tabpanel" aria-labelledby="tab-inventory" hidden>
-        <div class="candidate-toolbar inventory-controls"><label>独立观察批次<select id="inventory-source"><option value="inventory">原81条保留参数 · 旧账本</option></select></label><p class="candidate-note">每次只展示一个来源；新版批次不合并进旧81条账户。</p></div>
+        <div class="candidate-toolbar inventory-controls"><label>观察批次<select id="inventory-source"><option value="inventory">原81条保留参数 · 旧账本</option></select></label><label>模拟执行观察<select id="inventory-execution" disabled><option value="inventory">原执行模型</option></select></label><p class="candidate-note">观察批次代表一批同时启用的策略；切换仅改变展示。300毫秒与1秒分别记账，可在策略详情中对照。</p></div>
         <article class="panel candidate-intro">
-          <div class="panel-heading"><div><p class="section-label">T087 · 81条保留参数账本</p><h2>共享行情，各自验证</h2></div><span class="mode-badge">仅纸上交易</span></div>
+          <div class="panel-heading"><div><p class="section-label">候选策略 · 分批独立账本</p><h2>共享行情，各自验证</h2></div><span class="mode-badge">仅纸上交易</span></div>
           <p id="inventory-source-description">80条历史严格筛选参数＋单独标注的4／2条件候选，共81条。每条同时运行固定1U和11级倍投，UP / DOWN共享本策略的资金与进度。这里从启用时开始统计，历史回测收益没有写入新账户。</p>
           <p id="inventory-health" role="status">正在读取新增候选</p>
           <p id="inventory-coverage" class="candidate-note">等待覆盖记录</p>
@@ -339,13 +341,14 @@
           </article>
         </div>
         <details class="panel candidate-rules"><summary>成交、轮次、历史筛选与存储口径</summary>
-          <p>每条沿用自己的方向、价格和剩余时间窗口。历史分组中的重复对照仍各自保留，不代表81种独立信号。4／2在连续数据段内未到11连亏，但跨断档账本曾有11连亏，因此明确列为条件候选。</p>
-          <p>所有新账户使用同一份实时盘口和Binance Spot；多周期指标由同一连接的已收盘K线增量计算。初次启动会拉取公开K线预热。指标须实际收到且未过期，时钟校验不可用或盘口来源、接收任一超过2秒，暂停新单。</p>
-          <p>每秒判断，先找到1U能成交的首个机会，再按当前注额检查深度；模拟300毫秒后逐档重新计算份额、VWAP、最坏成交价和滑点。价格上限内不足完整预算则不成交，不把之后更好的盘口补作原单。份额步长0.01；预算余量最多0.01U。各账户独立假设成交，不共同扣减盘口流动性。</p>
+          <p>每条沿用自己的方向、价格和剩余时间窗口，具体要求以展开后的本批次冻结规则为准。原81条中的重复对照仍各自保留，不代表81种独立信号。原4／2在连续数据段内未到11连亏，但跨断档账本曾有11连亏，因此明确列为条件候选。</p>
+          <p>所有账户共用实时盘口和Binance Spot。旧模板的多周期指标由已收盘K线增量计算；新方法单独计算序列、距离、响应或成交流特征。所需特征必须实际收到且未过期；时钟校验不可用或盘口来源、接收任一超过2秒，暂停新单。</p>
+          <p>原81条及旧模板沿用每秒判断、先找1U首个机会再检查当前预算的模型，模拟延迟300毫秒。新方法序列类冻结信号后，按本账户当前完整预算等待首个可成交秒；距离、响应与成交流类只在固定检查点判断一次，不等待以后更有利的盘口。两种新方法执行观察分别延迟300毫秒和1秒，届时重新检查价格与完整预算深度。</p>
+          <p>模拟逐档计算份额、VWAP、最坏成交价和滑点；价格上限内不足完整预算则不成交。份额步长0.01，预算余量最多0.01U。各账户独立假设成交，不共同扣减盘口流动性。</p>
           <p>模拟手续费沿用历史研究公式：每份0.07×价格×(1−价格)，并非当前平台实际费率。纸上模型没有交易所排队、撮合确认或隐藏流动性，不能等同实盘成交保证。</p>
           <p>11档为1、2、4…1024U；赢一笔后重置1U，第11笔仍亏记为失败轮，余额不足下一注停止。赢单重置并不保证整轮赚钱。有限跟随窗口用完仍保留加仓档位等下个信号，只有赢单、失败轮或该规则规定的断档重置才结束一轮。</p>
           <p>已结算总收益＝赢单重置轮＋断档中断轮＋失败轮＋余额停止轮＋未完成轮已结算损益；未结算持仓投入另列。连续段与跨断档连亏同时保留，任何断档损失都不会删除。市场官方结算收到且结束至少60秒后释放资金。</p>
-          <p>新账本与每秒共享压缩快照独立保存在data/live_monitor/candidates/inventory-v1/；原策略、旧六候选及其历史目录继续保留。规则指纹不匹配会暂停新增模块，避免覆盖历史。</p>
+          <p>原81条账本保存在data/live_monitor/candidates/inventory-v1/；新增观察批次使用各自独立目录，原策略和旧六候选的历史目录继续保留。规则指纹不匹配会暂停对应模块，避免覆盖历史。页面切换批次、执行观察或金额模式只影响展示。</p>
           <p id="inventory-version"></p>
         </details>
       </section>
@@ -353,7 +356,7 @@
       <section id="panel-combinations" class="monitor-pane" role="tabpanel" aria-labelledby="tab-combinations" hidden>
         <article class="panel candidate-intro">
           <div class="panel-heading"><div><p class="section-label">共用行情 · 全量自动比较</p><h2>寻找能补回亏损、补充机会的搭档</h2></div><span class="mode-badge">独立账本组合观察</span></div>
-          <p>自动比较「全部候选」中的全部两两组合。反向对冲看同场相反持仓的亏损补偿；机会互补看仅A或仅B成交的收益。各策略沿用原下注与倍投进度，组合不会共同归1U。</p>
+          <p>自动比较所选批次内的全部两两组合。原81条、新方法63条的300毫秒与1秒观察分别比较，不跨批次或执行延迟混算。反向对冲看同场相反持仓的亏损补偿；机会互补看仅A或仅B成交的收益。各策略沿用自己的下注与倍投进度。</p>
           <p id="combination-health" role="status">打开页面后读取完整纸上账本</p>
           <p id="combination-coverage" class="candidate-note">历史研究回测不混入本页。已有纸上记录会完整回读；新记录在后台增量汇总。</p>
           <div id="combination-error" class="error-banner" role="alert" hidden></div>
@@ -365,6 +368,7 @@
         </div>
         <div id="combination-filters"></div>
         <div class="candidate-toolbar research-controls">
+          <label>组合观察批次<select id="combination-source"><option value="inventory">原候选81条</option></select></label>
           <label>账本<select id="combination-sizing"><option value="martin11">独立11档倍投</option><option value="fixed">固定1U</option></select></label>
           <label>排序<select id="combination-sort"><option value="offsetRate">亏损补偿比例</option><option value="offsetAmount">亏损补偿金额</option><option value="oppositeMarkets">反向场数</option><option value="oppositeRate">反向覆盖比例</option><option value="exclusivePnl">仅一腿参与的收益</option><option value="pnl">组合净收益 / 本金收益率</option><option value="maxMarketLoss">最大单场净亏损由小到大</option><option value="maxNetLoss">累计净亏损最高值由小到大</option><option value="currentDrawdown">当前回撤由小到大</option><option value="maxDrawdown">最大回撤由小到大</option><option value="drawdownReduction">回撤低于两条单腿的幅度</option><option value="markets">总参与场数</option></select></label>
           <label>搜索<input id="combination-search" type="search" placeholder="策略名称或编号"></label>
@@ -390,7 +394,8 @@
       <section id="panel-quality" class="monitor-pane" role="tabpanel" aria-labelledby="tab-quality" hidden>
         <article class="panel candidate-intro">
           <div class="panel-heading"><div><p class="section-label">异常证据 · 执行可信度</p><h2>先看数据质量，再判断策略表现</h2></div><button id="quality-refresh" class="quality-button" type="button">刷新校验</button></div>
-          <p>乱序旧消息会被拒绝，并独立记录证据。校验状态与交易胜负分开显示，校对不修改原收益或胜负。</p>
+          <p>这里检查共享行情与模拟成交证据。它帮助判断哪些数据或订单需要复查，不代表每一局、所有策略都已被证明准确。校对结果不会修改原交易胜负和收益。</p>
+          <div class="quality-scope"><div><h3>先看共享行情</h3><p>下方统计盘口乱序、时效、校时与日志缺口；多个策略共用这些行情，同一条提示可能涉及UP和DOWN两个Token。</p></div><div><h3>再按日期校对</h3><p>后台扫描已保存记录，核对异常与订单执行时间窗是否重叠。缺失的历史盘口不能补造；停止后部分报告不算校对通过。</p></div><div><h3>最后查看具体策略</h3><p>展开候选策略的“数据与模拟成交校验”，查看该账户每笔订单的关联证据。没有完整证据的订单显示“无法判定”。</p></div></div>
           <p id="quality-status" role="status">打开后读取异常与历史校对记录</p>
           <p id="quality-error" class="paper-detail-error" role="alert" hidden></p>
           <div id="quality-summary"></div>
@@ -402,12 +407,14 @@
         </article>
         <article class="panel">
           <div class="panel-heading"><h2>按日期校对历史</h2><span class="mode-badge">只读后台任务</span></div>
+          <p class="candidate-note">扫描范围越大耗时越长。可以随时停止本次历史校对，实时监控、采集及原账本继续保留。</p>
           <form id="quality-audit-form" class="quality-audit-form">
             <label>开始日期（北京时间）<input id="quality-audit-start" type="date" required></label>
             <label>结束日期（含当天）<input id="quality-audit-end" type="date" required></label>
             <button id="quality-audit-submit" class="quality-button" type="submit">开始校对</button>
+            <button id="quality-audit-cancel" class="quality-button" type="button" disabled>停止校对</button>
           </form>
-          <p id="quality-audit-status" class="candidate-note" role="status">选择日期后扫描已配置的数据；报告独立保存，原账本不变。</p>
+          <p id="quality-audit-status" class="candidate-note" role="status" aria-live="polite">选择日期后扫描已配置的数据；报告独立保存，原账本不变。</p>
           <p id="quality-audit-error" class="paper-detail-error" role="alert" hidden></p>
           <div id="quality-reports"></div>
         </article>
@@ -416,6 +423,39 @@
           <p>没有发现异常也不能证明行情完整或实盘一定成交。纸上交易无法复现交易所排队、真实撮合、网络往返与其他交易者抢单；各独立策略也没有共同消耗同一份深度。</p>
           <p>旧数据按原采样策略保存，无法补造缺失消息。新异常证据用于追溯，但记录丢失、写入失败或服务中断时仍会标出覆盖缺口。</p>
         </details>
+      </section>
+      <section id="panel-live-comparison" class="monitor-pane" role="tabpanel" aria-labelledby="tab-live-comparison" hidden>
+        <article class="panel lc-intro">
+          <div class="panel-heading"><div><p class="section-label">本机记录 · 只读关联</p><h2>把实盘成交与纸上记录放在一起看</h2></div><span class="mode-badge">只读对照</span></div>
+          <p>关联本机V2数据目录或 <code>live-v2.sqlite3</code>，按策略实例核对决策、盘口与成交结果。此页不需要交易密钥，也不能下单。</p>
+          <form id="lc-link-form" class="lc-link-form">
+            <label for="lc-path">本机V2数据目录或数据库绝对路径<input id="lc-path" type="text" autocomplete="off" spellcheck="false" placeholder="例如 C:\arbitrage-live-v2\data 或 /目录/live-v2.sqlite3" aria-describedby="lc-path-help"></label>
+            <button id="lc-link" type="submit">连接数据</button><button id="lc-unlink" type="button" disabled>解除关联</button><button id="lc-refresh" type="button">刷新对照</button>
+          </form>
+          <p id="lc-path-help" class="candidate-note">路径属于运行纸上服务的这台电脑。仅读取已保存记录；解除关联不删除数据，也不停止V2程序。</p>
+          <p id="lc-status" class="candidate-note" role="status" aria-live="polite">打开本页后读取关联状态；仅在本页可见时每10秒刷新。</p>
+          <p id="lc-error" class="paper-detail-error" role="alert" hidden></p>
+          <div id="lc-warnings" class="lc-warnings"></div>
+        </article>
+        <article class="panel">
+          <h2>筛选对照记录</h2>
+          <form id="lc-filter-form" class="lc-filters">
+            <label>策略实例<select id="lc-instance"><option value="">全部实例</option></select></label>
+            <label>开始日期（北京时间）<input id="lc-from" type="date"></label>
+            <label>结束日期（含当天）<input id="lc-to" type="date"></label>
+            <label>配对状态<select id="lc-filter-status"><option value="">全部状态</option><option value="matched">已配对</option><option value="account_mismatch">账户状态不同</option><option value="insufficient_evidence">缺少证据</option><option value="paper_only">仅纸上</option><option value="live_only">仅实盘</option><option value="pending">未决</option><option value="ambiguous">无法唯一配对</option></select></label>
+            <button type="submit">应用筛选</button><button id="lc-filter-reset" type="button">重置筛选</button>
+          </form>
+          <p class="candidate-note">所有条件同时生效，日期范围最多366天。账户预算、档位或本金不同的记录单独标注；不能把全部利润差直接当作执行误差。</p>
+          <div id="lc-scope" class="lc-scope"><p class="candidate-note">关联后显示对照范围和数据截止时间。</p></div>
+          <div id="lc-summary"><p class="candidate-note">关联后显示统计；缺少证据或未结算金额显示“—”。</p></div>
+        </article>
+        <article class="panel">
+          <div class="panel-heading"><h2>纸上与实盘逐单对照</h2><span id="lc-count" class="candidate-note">尚未加载</span></div>
+          <p class="candidate-note">差值统一为“实盘 − 纸上”。只有相应证据可比时才显示；展开当前行查看关联依据、账户状态与原始订单标识。</p>
+          <div class="table-scroll" tabindex="0" aria-label="纸上与实盘订单对照表，可横向滚动"><table class="candidate-table lc-table"><thead><tr><th>市场 / 方向</th><th>策略实例</th><th>配对状态</th><th>纸上成交</th><th>实盘成交</th><th>VWAP差</th><th>份额差</th><th>费用差</th><th>执行时间差</th><th>可比已结算收益差</th></tr></thead><tbody id="lc-rows"><tr><td colspan="10">请先连接本机V2数据。</td></tr></tbody></table></div>
+          <div id="lc-pagination"></div>
+        </article>
       </section>
       <div id="error-banner" class="error-banner" role="alert" hidden></div>
     </main>

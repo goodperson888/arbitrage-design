@@ -5,7 +5,23 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
-const { exportMount, exportFilename, downloadStrategy, handleExport } = require('../../src/arb_research/live/static/inventory.js');
+const { exportMount, exportFilename, downloadStrategy, handleExport, batchLabel, observationCohorts, resolveCohortSource, executionLabel } = require('../../src/arb_research/live/static/inventory.js');
+
+test('batch labels explain internal English identifiers and execution variants share one cohort', () => {
+  assert.equal(batchLabel({ batchId: 'old-english-internal-name', label: 'batch-v1' }, 2), '新增观察批次（第3批）');
+  const cohorts = observationCohorts([
+    { batchId: 'new-methods-20261206-d1000', executionGroupId: 'new-methods-20261206', executionDelayMs: 1000 },
+    { batchId: 'new-methods-20261206-d300', executionGroupId: 'new-methods-20261206', executionDelayMs: 300 },
+  ]);
+  assert.equal(cohorts.length, 2);
+  assert.equal(cohorts[1].label, '新方法首批 · 63条候选');
+  assert.equal(cohorts[1].batches.length, 2);
+  assert.equal(resolveCohortSource(cohorts, cohorts[1].id, 300), 'new-methods-20261206-d300');
+  assert.equal(resolveCohortSource(cohorts, cohorts[1].id, 1000), 'new-methods-20261206-d1000');
+  assert.equal(resolveCohortSource(cohorts, 'inventory', 1000), 'inventory');
+  assert.equal(executionLabel(300), '300毫秒');
+  assert.equal(executionLabel(1000), '1秒');
+});
 
 function downloadEnvironment(response) {
   const calls = [], anchors = [], revoked = [];
@@ -134,4 +150,27 @@ test('actual inventory renderer exports the selected account mode and the select
   view.node('inventory-source').value = 'new-batch'; view.node('inventory-source').listeners.change(); view.expand('batch-rule');
   assert.match(view.node('inventory-rows').innerHTML, /data-export-source="new-batch" data-export-strategy-id="batch-rule" data-export-sizing="fixed"/);
   assert.doesNotMatch(view.node('inventory-rows').innerHTML, /data-export-strategy-id="original-rule"/);
+});
+
+test('new-method cohort lists each rule once and directs detail requests to the selected execution ledger', () => {
+  const view = inventoryView();
+  const batch = (delay) => ({ enabled: true, batchId: `new-methods-20261206-d${delay}`, executionGroupId: 'new-methods-20261206', executionDelayMs: delay,
+    definitions: [{ id: 'new-rule', family: 'new_methods', name: '新规则' }], accounts: ['fixed', 'martin11'].map((sizing) => ({
+      id: `new-rule:${sizing}`, rule: 'new-rule', name: '新规则', sizing, fills: delay === 300 ? 3 : 1, wins: 1, losses: 0, pnl: delay === 300 ? 2 : 1, maxDrawdown: 0,
+    })) });
+  const state = { candidateInventory: { accounts: [], definitions: [] }, paperBatches: { batches: [batch(300), batch(1000)] } };
+  view.window.renderInventory(state);
+  assert.equal((view.node('inventory-source').innerHTML.match(/新方法首批/g) || []).length, 1);
+  view.node('inventory-source').value = 'new-methods-20261206'; view.node('inventory-source').listeners.change();
+  assert.match(view.node('inventory-count').textContent, /匹配1 \/ 1条/);
+  view.expand('new-rule');
+  let markup = view.node('inventory-rows').innerHTML;
+  assert.match(markup, /data-rule-source="new-methods-20261206-d300"/);
+  assert.match(markup, /同一策略的300毫秒 \/ 1秒对照/);
+  assert.match(markup, /暂不提供实盘策略包导出/);
+  assert.doesNotMatch(markup, /data-export-strategy/);
+  view.node('inventory-execution').value = 'new-methods-20261206-d1000'; view.node('inventory-execution').listeners.change(); view.expand('new-rule');
+  markup = view.node('inventory-rows').innerHTML;
+  assert.match(markup, /data-rule-source="new-methods-20261206-d1000"/);
+  assert.match(view.node('inventory-count').textContent, /1秒/);
 });

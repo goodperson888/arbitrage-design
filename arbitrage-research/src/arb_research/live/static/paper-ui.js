@@ -84,6 +84,15 @@
     });
   }
 
+  function batchDisplayLabel(id, index = 0, name = "") {
+    if (/[\u4e00-\u9fff]/.test(String(name))) return String(name);
+    if (["inventory", "existing-inventory"].includes(id)) return "原候选81条 · 旧账本";
+    if (["legacy", "existing-legacy"].includes(id)) return "原6条候选 · 旧账本";
+    const newMethods = String(id || "").match(/^new-methods-\d{8}-d(300|1000)$/);
+    if (newMethods) return `新方法首批 · ${newMethods[1] === "1000" ? "1秒" : "300毫秒"}`;
+    return /[\u4e00-\u9fff]/.test(String(id)) ? String(id) : `新增观察批次（第${index + 1}批）`;
+  }
+
   function updateFilterContext(prefix, rows, fixed) {
     const failure = document.getElementById(`${prefix}-failures`);
     failure.disabled = fixed;
@@ -93,9 +102,10 @@
     if (fixed && ["historical_failure", "failure_stopped"].includes(balance.value)) balance.value = "all";
     const batch = document.getElementById(`${prefix}-batch`), chosen = batch.value;
     const batches = [...new Set(rows.map((a) => a.batchId).filter(Boolean))].sort();
-    const key = batches.join("|");
+    const names = new Map(rows.filter((row) => row.batchId && row.batchLabel).map((row) => [row.batchId, row.batchLabel]));
+    const key = JSON.stringify(batches.map((id) => [id, names.get(id)]));
     if (batch.dataset.options !== key) {
-      batch.innerHTML = '<option value="">全部批次</option>' + batches.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+      batch.innerHTML = '<option value="">全部批次</option>' + batches.map((v, index) => `<option value="${esc(v)}">${esc(batchDisplayLabel(v, index, names.get(v)))}</option>`).join("");
       batch.value = batches.includes(chosen) ? chosen : ""; batch.dataset.options = key;
     }
     const excluded = rows.filter((a) => finite(a.failures) > 0).length;
@@ -255,7 +265,7 @@
         const book = await rulebooks.get(source), rule = book.rules?.[node.dataset.ruleId];
         if (!rule) throw new Error("该批次没有返回此策略的冻结规则");
         const rows = [...(rule.rows || []), ...(book.execution || []), ...(book.sizing?.[node.dataset.ruleSizing] || [])];
-        node.innerHTML = `<p>批次 ${esc(source)} · 指纹 ${esc(book.fingerprint)}</p>${table(["规则", "本批次冻结定义"], rows.map((r) => `<tr><th>${esc(r.label)}</th><td>${esc(r.text)}</td></tr>`), "尚无规则说明")}`;
+        node.innerHTML = `<p>${esc(batchDisplayLabel(source, 0, book.label))}</p>${table(["规则", "本批次冻结定义"], rows.map((r) => `<tr><th>${esc(r.label)}</th><td>${esc(r.text)}</td></tr>`), "尚无规则说明")}<details><summary>规则版本标识</summary><p class="candidate-note">内部批次：${esc(source)} · 指纹：${esc(book.fingerprint)}</p></details>`;
         node.dataset.loaded = "true";
       } catch (error) { node.innerHTML = `<p class="rules-warning">该批次规则暂不可用：${esc(error.message)}。请关闭后重新展开；不会用旧参数说明替代。</p>`; }
       finally { delete node.dataset.busy; }
@@ -273,7 +283,7 @@
     root.addEventListener("resize", () => charts.forEach(({ chart }) => chart.resize()));
     root.addEventListener("monitor-tab-change", () => { charts.forEach(({ chart }) => chart.resize()); refreshAccounts(); });
   }
-  const api = { esc, num, money, stamp, pct, accountMetrics, matchesFilters, paginate, filterMarkup, readFilters, bindFilters, updateFilterContext, pagerMarkup, bindPager, patch, renderChart, summaryMarkup, accountMount, refreshAccounts, refreshRules };
+  const api = { esc, num, money, stamp, pct, accountMetrics, matchesFilters, paginate, filterMarkup, readFilters, bindFilters, batchDisplayLabel, updateFilterContext, pagerMarkup, bindPager, patch, renderChart, summaryMarkup, accountMount, refreshAccounts, refreshRules };
   root.PaperUI = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

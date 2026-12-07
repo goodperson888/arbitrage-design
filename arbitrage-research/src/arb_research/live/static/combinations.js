@@ -9,18 +9,21 @@
   const UI = window.PaperUI, stamp = UI.stamp;
   const pnl = (v) => `<span class="${v < 0 ? "research-negative" : "research-positive"}">${money(v)}</span>`;
   const storageKey = "arb.combinations.v1.favorites";
-  let favorites = {}, mode = "reverse", page = 1, pageSize = 30, selected = null, scope = "all", lossPage = 1;
+  let favorites = {}, source = "inventory", latestState, mode = "reverse", page = 1, pageSize = 30, selected = null, scope = "all", lossPage = 1;
   let request = 0, busy = false, renderedRows = "", optionsKey = "", lastFetch = 0, debounce;
   const detailVersions = new WeakMap();
   UI.bindFilters("combination", changeFilter);
   $("combination-pagination").innerHTML = UI.pagerMarkup("combination");
   const updatePager = UI.bindPager("combination", (next, size) => { page = next; pageSize = size; selected = null; refresh(true); });
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
-    if (saved && typeof saved === "object" && !Array.isArray(saved)) {
-      favorites = Object.fromEntries(Object.entries(saved).filter(([id, at]) => id.includes("~") && Number.isFinite(at) && at > 0));
-    }
-  } catch { /* A restricted browser can still show all live results. */ }
+  const favoriteStorageKey = () => source === "inventory" ? storageKey : `${storageKey}.${source}`;
+  function readFavorites() {
+    favorites = {};
+    try { const saved = JSON.parse(localStorage.getItem(favoriteStorageKey()) || "{}");
+      if (saved && typeof saved === "object" && !Array.isArray(saved)) favorites = Object.fromEntries(Object.entries(saved).filter(([id, at]) => id.includes("~") && Number.isFinite(at) && at > 0));
+    } catch { /* A restricted browser can still show all live results. */ }
+  }
+  readFavorites();
+  const sourceLabel = () => source === "inventory" ? "原候选81条" : `${window.InventoryStrategyExport.batchLabel((latestState?.paperBatches?.batches || []).find((batch) => batch.batchId === source))} · ${window.InventoryStrategyExport.executionLabel((latestState?.paperBatches?.batches || []).find((batch) => batch.batchId === source)?.executionDelayMs)}`;
 
   function showError(text) {
     $("combination-error").hidden = !text;
@@ -28,7 +31,7 @@
   }
 
   function params() {
-    const q = new URLSearchParams({ mode, sizing: $("combination-sizing").value,
+    const q = new URLSearchParams({ source, mode, sizing: $("combination-sizing").value,
       sort: $("combination-sort").value, search: $("combination-search").value.trim(),
       rule: $("combination-rule").value, peer: $("combination-peer").value,
       page, pageSize, filters: JSON.stringify(UI.readFilters("combination", $("combination-sizing").value === "fixed")) });
@@ -47,7 +50,7 @@
     const meta = data.meta || {};
     const statuses = { ready: "已同步", replaying: "回读账本中", waiting: "等待候选账本", error: "汇总暂停", disabled: "组合观察未启用" };
     $("combination-health").textContent = `${meta.definitions || 0}条策略 · ${num(meta.totalPairs || 0, 0)}组自动比较 · 有反向${num(meta.reversePairs || 0, 0)}组 / 有独有订单${num(meta.exclusivePairs || 0, 0)}组 · ${statuses[meta.status] || "等待"}`;
-    $("combination-coverage").textContent = `纸上记录：${stamp(meta.firstUs)} 至 ${stamp(meta.lastUs)}（北京时间） · 成交${meta.fills || 0} / 结算${meta.settlements || 0}条（含两种账本） · 最近后台汇总${num(meta.updateMs)}ms · 原81条保留参数组合，不包含研究回测收益`;
+    $("combination-coverage").textContent = `纸上记录：${stamp(meta.firstUs)} 至 ${stamp(meta.lastUs)}（北京时间） · 成交${meta.fills || 0} / 结算${meta.settlements || 0}条（含两种账本） · 最近后台汇总${num(meta.updateMs)}ms · ${sourceLabel()}内组合，不包含研究回测收益，不跨批次或执行延迟混算`;
     showError(meta.error);
     const titles = { reverse: "反向对冲榜", exclusive: "机会互补榜", all: "全部组合" };
     $("combination-count").textContent = `${titles[mode]} · ${num(data.total || 0, 0)}组`;
@@ -66,7 +69,7 @@
         <td>单场 ${num(r.maxMarketLoss, 3)}U<span class="inventory-sub">累计净亏 ${num(r.maxNetLoss, 3)}U</span></td>
         <td>当前 ${num(r.currentDrawdown, 3)}U<br>最大 ${num(r.maxDrawdown, 3)}U<span class="inventory-sub">单腿最大 ${num(r.aMaxDrawdown)} / ${num(r.bMaxDrawdown)}U</span></td>
         <td>${badges(r)}</td><td><button class="research-favorite" type="button" data-favorite="${esc(r.id)}" aria-pressed="${Boolean(favorites[r.id])}" aria-label="${favorites[r.id] ? "取消收藏" : "收藏"} ${esc(r.nameA)} 与 ${esc(r.nameB)}">${favorites[r.id] ? "已收藏" : "收藏"}</button></td></tr>
-        <tr id="${esc(detailId)}" class="detail-row" ${open ? "" : "hidden"}><td colspan="12">${open ? `<section class="row-detail" data-persist-key="pair:${esc(r.id)}"><p role="status">正在读取组合详情…</p></section>` : ""}</td></tr>`;
+        <tr id="${esc(detailId)}" class="detail-row" ${open ? "" : "hidden"}><td colspan="12">${open ? `<section class="row-detail" data-persist-key="pair:${esc(source + ':' + r.id)}"><p role="status">正在读取组合详情…</p></section>` : ""}</td></tr>`;
     }).join("") || `<tr><td colspan="12">${mode === "reverse" ? "当前筛选下尚无实际反向持仓。可切换“机会互补榜”或“全部组合”，不会把没有反向记录的组隐藏在全部列表之外。" : "暂无匹配组合，请调整筛选或等待新的纸上交易记录。"}</td></tr>`;
     if (rows !== renderedRows) {
       const focus = $("combination-rows").contains(document.activeElement) ? document.activeElement : null;
@@ -79,7 +82,7 @@
   }
 
   function curveMarkup(points) {
-    const key = `pair:${selected}`;
+    const key = `pair:${source}:${selected}`;
     return `<div class="paper-chart-toolbar"><span>A / B / 组合累计收益与回撤 · 北京时间</span><button type="button" data-chart-reset="${esc(key)}">重置缩放</button></div><div class="paper-chart" data-chart-key="${esc(key)}" role="img" aria-label="A、B、组合累计收益与回撤联动图"></div><p class="candidate-note">${points.length ? `${stamp(points[0].atUs)} 至 ${stamp(points.at(-1).atUs)} ·` : "尚无已结算订单 ·"} 滚轮、底部滑块缩放，点击图例开关系列。展示最多400点，指标按完整账本计算。</p>`;
   }
 
@@ -105,9 +108,7 @@
       <p class="candidate-note">本组合记录起点 ${stamp(r.observationStartUs)} · 截止 ${stamp(r.lastObservedAtUs || r.observationEndUs)}（北京时间）；观察跨度含中断，不代表有效完整覆盖。筛选的最长连亏按单腿上限，下面另列组合市场净连亏。</p>
       ${curveMarkup(d.curve)}
       ${lossMarkup(d)}
-      <details data-fold="pair:${esc(r.id)}:rules"><summary>两腿冻结规则与共同执行口径</summary>${window.InventoryRules.rule(r.ruleA, data.meta.fingerprint, "A策略")}
-      ${window.InventoryRules.rule(r.ruleB, data.meta.fingerprint, "B策略")}
-      ${window.InventoryRules.shared(r.sizing, data.meta.fingerprint, `pair:${r.id}`)}</details>
+      <details data-fold="pair:${esc(source + ':' + r.id)}:rules"><summary>两腿冻结规则与共同执行口径</summary>${source === "inventory" ? `${window.InventoryRules.rule(r.ruleA, data.meta.fingerprint, "A策略")}${window.InventoryRules.rule(r.ruleB, data.meta.fingerprint, "B策略")}${window.InventoryRules.shared(r.sizing, data.meta.fingerprint, `pair:${r.id}`)}` : [r.ruleA, r.ruleB].map((rule, index) => `<h4>${index ? "B策略" : "A策略"}</h4><div data-persist-key="pair-rule:${esc(source + ':' + r.id + ':' + rule)}" data-rule-source="${esc(source)}" data-rule-id="${esc(rule)}" data-rule-sizing="${esc(r.sizing)}"><p role="status">正在读取本批次冻结规则…</p></div>`).join("")}</details>
       <details data-fold="pair:${esc(r.id)}:participation"><summary>参与、亏损补偿与资金明细</summary>
       <div class="table-scroll"><table class="candidate-table"><tbody>
       <tr><th>当前范围最大亏损</th><td>单场净亏损最大${num(d.maxMarketLoss, 3)}U（该场参与订单全部结算后净额）；累计净亏损最高${num(d.maxNetLoss, 3)}U（累计收益低于0的最大金额）</td></tr>
@@ -142,6 +143,7 @@
       const focusedScope = row.contains(document.activeElement) ? document.activeElement.dataset.scope : null;
       const focusedSummary = row.contains(document.activeElement) ? document.activeElement.dataset.rulesSummary : null;
       UI.patch(container, detailMarkup(data));
+      UI.refreshRules(container);
       const chartNode = container.querySelector("[data-chart-key]");
       UI.renderChart(chartNode, chartNode.dataset.chartKey, data.detail.curve, { pair: true, capital: data.detail.capital });
       detailVersions.set(container, version);
@@ -186,7 +188,7 @@
     } else if (button.dataset.favorite) {
       const id = button.dataset.favorite;
       if (favorites[id]) delete favorites[id]; else favorites[id] = Date.now() * 1000;
-      try { localStorage.setItem(storageKey, JSON.stringify(favorites)); }
+      try { localStorage.setItem(favoriteStorageKey(), JSON.stringify(favorites)); }
       catch { showError("浏览器不允许保存收藏，本次页面内仍可使用；关闭页面后不会保留。"); }
       if (selected === id) scope = "all";
       refresh(true);
@@ -198,11 +200,24 @@
       refresh(true);
     }
   });
+  $("combination-source")?.addEventListener("change", () => {
+    source = $("combination-source").value; readFavorites(); optionsKey = ""; renderedRows = "";
+    $("combination-rule").value = ""; $("combination-peer").value = "";
+    UI.patch($("combination-rows"), '<tr><td colspan="12" role="status">正在读取所选批次组合…</td></tr>');
+    if (latestState) window.renderCombinations(latestState);
+    changeFilter();
+  });
   window.renderCombinations = (state) => {
-    const sourceRows = (state.candidateInventory?.accounts || []).filter((a) => a.sizing === $("combination-sizing").value).map((a) => UI.accountMetrics(a, state.generatedAtUs));
+    latestState = state;
+    const batches = state.paperBatches?.batches || [], selector = $("combination-source");
+    const sources = [{ batchId: "inventory", label: "原候选81条" }, ...batches.filter((batch) => window.InventoryStrategyExport.isNewMethods(batch)).map((batch) => ({ ...batch, label: `新方法63条 · ${window.InventoryStrategyExport.executionLabel(batch.executionDelayMs)}` }))];
+    const sourceOptions = sources.map((item) => `<option value="${esc(item.batchId)}">${esc(item.label)}</option>`).join("");
+    if (selector && selector.dataset.options !== sourceOptions) { selector.innerHTML = sourceOptions; selector.dataset.options = sourceOptions; selector.value = source; }
+    const current = source === "inventory" ? state.candidateInventory || {} : batches.find((batch) => batch.batchId === source) || {};
+    const sourceRows = (current.accounts || []).filter((a) => a.sizing === $("combination-sizing").value).map((a) => UI.accountMetrics({ ...a, source, batchLabel: sourceLabel() }, state.generatedAtUs));
     UI.updateFilterContext("combination", sourceRows, $("combination-sizing").value === "fixed");
-    const definitions = state.candidateInventory?.definitions || [];
-    const key = definitions.map((d) => d.id).join("|");
+    const definitions = current.definitions || [];
+    const key = source + ':' + definitions.map((d) => d.id).join("|");
     if (key !== optionsKey) {
       for (const id of ["combination-rule", "combination-peer"]) {
         const value = $(id).value;

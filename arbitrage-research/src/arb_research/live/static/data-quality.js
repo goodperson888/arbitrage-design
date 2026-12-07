@@ -8,7 +8,7 @@
     clean: "未见已记录异常", observed_anomaly: "发现异常证据", undetermined: "无法判定",
     partial: "证据不完整", unavailable: "尚无证据", disabled: "未启用", ready: "已就绪", waiting: "等待证据", observed_only: "仅运行时观察", invalid: "输入校验未通过",
     open: "尚未观测恢复", recovered: "已观测恢复", interrupted: "连接中断，恢复未知",
-    starting: "提交校对中", running: "正在校对", queued: "等待校对", completed: "校对完成", failed: "校对失败", idle: "尚未启动校对",
+    starting: "提交校对中", running: "正在校对", queued: "等待校对", cancelling: "正在停止校对", cancelled: "已停止，校对未完成", completed: "校对完成", failed: "校对失败", idle: "尚未启动校对",
   };
   const labels = {
     rejectedUpdates: "拒绝旧更新", incidentCount: "异常片段", openIncidents: "未恢复片段",
@@ -26,6 +26,30 @@
   const alertLabels = { QUALITY_LOG_GAP: "异常日志存在缺口", BOOK_TIMESTAMP_MISSING: "盘口缺少来源时间", BOOK_SOURCE_DELAYED: "来源盘口超过时效", BOOK_CLOCK_OFFSET: "来源时间超前" };
   const kindLabels = { rejected_update_episode: "旧更新拒绝片段", hypothetical_book_divergence: "假设旧盘口分歧" };
   const table = (headers, rows, empty) => `<div class="table-scroll" tabindex="0"><table class="candidate-table quality-table"><thead><tr>${headers.map((v) => `<th>${v}</th>`).join("")}</tr></thead><tbody>${rows.join("") || `<tr><td colspan="${headers.length}">${esc(empty)}</td></tr>`}</tbody></table></div>`;
+  function groupAlerts(alerts = []) {
+    const groups = new Map();
+    for (const alert of alerts) {
+      const key = JSON.stringify([alert.eventType || "unknown", alert.marketId || ""]);
+      if (!groups.has(key)) groups.set(key, { key, eventType: alert.eventType, marketId: alert.marketId, records: [], tokens: new Map() });
+      const group = groups.get(key), token = String(alert.tokenId || alert.token || "未记录Token");
+      group.records.push(alert);
+      if (!group.tokens.has(token)) group.tokens.set(token, { token, side: alert.outcome || alert.side || "", count: 0 });
+      group.tokens.get(token).count += 1;
+    }
+    return [...groups.values()];
+  }
+  function alertsMarkup(alerts = []) {
+    if (!alerts.length) return "";
+    return `<section data-quality-alerts class="quality-alert-groups"><h3>行情与日志提示 · ${num(alerts.length, 0)}条原始记录</h3><p class="candidate-note">同一类型、同一市场合并展示；UP / DOWN两个Token和多次提示都计入原始条数，证据未删除。来源与接收时间差含时钟偏差，不能视为纯网络延迟，也不等于订单成交错误。</p>${groupAlerts(alerts).map((group) => {
+      const error = /LOG_GAP|WRITE|ERROR|DROPPED/.test(group.eventType || ""), records = group.records;
+      const times = records.map((a) => Number(a.receivedTimeUs)).filter(Number.isFinite);
+      const offsets = records.map((a) => a.sourceReceiveOffsetUs).filter((v) => v != null && Number.isFinite(Number(v))).map(Number);
+      const sideName = (side) => ({ UP: "上涨（UP）", DOWN: "下跌（DOWN）" })[String(side).toUpperCase()] || (side ? String(side) : "方向未标注");
+      const tokens = [...group.tokens.values()].map((token) => `<li>${esc(sideName(token.side))} · Token ${esc(token.token)} · ${num(token.count, 0)}条</li>`).join("");
+      const message = records.find((a) => a.message || a.reason);
+      return `<details class="quality-alert-group ${error ? "quality-alert" : "quality-warning"}" data-fold="quality-alert:${esc(group.key)}"><summary>${error ? "证据异常" : "时效提示"}：${esc(alertLabels[group.eventType] || group.eventType || "日志提示")} · ${num(records.length, 0)}条 · ${num(group.tokens.size, 0)}个Token</summary><p>${esc(group.marketId || "未记录市场")}</p><p class="candidate-note">记录时间：${times.length ? `${stamp(Math.min(...times))} 至 ${stamp(Math.max(...times))}` : "未记录"}${offsets.length ? ` · 来源接收差范围 ${ms(Math.min(...offsets) / 1000)} 至 ${ms(Math.max(...offsets) / 1000)}（含时钟偏差）` : ""}</p>${message ? `<p>${esc(message.message || message.reason)}</p>` : ""}<ul class="quality-token-list">${tokens}</ul><details><summary>查看原始提示证据</summary><pre class="quality-json">${esc(JSON.stringify(records, null, 2).slice(0, 12000))}</pre><p class="candidate-note">页面最多显示12000字符；原始日志单独保留。</p></details></details>`;
+    }).join("")}</section>`;
+  }
   function clockOffset(value) {
     if (value == null || !Number.isFinite(Number(value))) return "—";
     const direction = Number(value) > 0 ? "本机快" : Number(value) < 0 ? "本机慢" : "估计持平";
@@ -98,7 +122,8 @@
       const timingNames = { sourceRegressionUs: "旧更新来源时间回退", sourceToReceiveUs: "来源至接收时间差（含时钟偏差）", sincePreviousAcceptedReceiveUs: "距前次已接受消息", observedRejectRecoveryUs: "拒绝至恢复的观测间隔", observedBookDivergenceUs: "假设旧盘口分歧观测间隔" };
       const timing = Object.entries(r.summary?.timingStatistics || {}).map(([name, value]) => `<tr><td>${esc(timingNames[name] || name)}</td><td>${num(value.count, 0)}</td><td>${ms(value.p50Us == null ? null : value.p50Us / 1000)}</td><td>${ms(value.p95Us == null ? null : value.p95Us / 1000)}</td><td>${ms(value.maxUs == null ? null : value.maxUs / 1000)}</td></tr>`);
       const readErrors = r.summary?.inputReadProblems || r.summary?.readErrors || r.summary?.inputReadErrors || [];
-      const invalid = r.summary?.verificationValid === false ? '<p class="quality-alert" role="alert">输入前缀校验未通过：本报告不能作为已验证执行影响的依据。</p>' : "";
+      const incomplete = r.status === "cancelled" || r.partialReport === true || r.summary?.partialReport === true || r.reportUsable === false;
+      const invalid = incomplete ? '<p class="quality-alert" role="alert">本次校对未完成，保留的部分证据不能作为校对通过或数据准确的依据。可重新选择日期开始完整校对。</p>' : r.summary?.verificationValid === false || r.verificationValid === false ? '<p class="quality-alert" role="alert">输入前缀校验未通过：本报告不能作为已验证执行影响的依据。</p>' : "";
       const start = r.start || (r.summary?.selectedStartUs ? stamp(r.summary.selectedStartUs) : "历史校对");
       const end = r.end || (r.summary?.selectedEndExclusiveUs ? stamp(Number(r.summary.selectedEndExclusiveUs) - 1) : "");
       const truncated = r.detailScanComplete === false ? `<p class="quality-alert" role="alert">报告明细达到读取上限（每份明细最多${num(r.detailLimitPerArtifact, 0)}条）；页面关联证据不完整，完整报告仍独立保留。</p>` : "";
@@ -178,14 +203,75 @@
     if (container?.matches?.("[data-quality-account-id]")) loadAccount(container);
   }
 
+  const activeAudit = (audit) => ["queued", "running", "starting", "cancelling"].includes(audit.status);
+  function auditControlState(audit = {}, local = {}) {
+    const active = activeAudit(audit) || local.startPending || local.requestUnconfirmed;
+    const stopping = audit.status === "cancelling" || local.cancelPending || local.cancelAfterStart;
+    const message = local.cancelAfterStart && local.startPending ? "正在等待启动请求返回，随后停止本次校对。" : audit.message || "";
+    return { active, startDisabled: Boolean(active), cancelDisabled: !active || Boolean(stopping),
+      startText: local.startPending ? "正在提交…" : active ? "校对进行中…" : "开始校对",
+      cancelText: stopping ? "正在停止…" : "停止校对",
+      statusText: `${label(audit.status || "idle")}${message ? `：${message}` : ""}${active ? "。停止仅影响历史校对，实时监控和采集继续运行。" : audit.status === "cancelled" ? "。部分结果不可作为校对通过的依据，可重新开始。" : ""}` };
+  }
+  function createAuditController(dependencies = {}) {
+    const request = dependencies.fetch || ((...args) => root.fetch(...args));
+    const changed = dependencies.onChange || (() => {}), problem = dependencies.onError || (() => {});
+    let audit = { status: "idle" }, startPending = false, cancelPending = false, cancelAfterStart = false, requestUnconfirmed = false;
+    const snapshot = () => ({ audit, startPending, cancelPending, cancelAfterStart, requestUnconfirmed });
+    const emit = () => changed(snapshot());
+    const reconcile = () => dependencies.refresh?.();
+    function receive(next = {}) {
+      if (startPending && !activeAudit(next)) return;
+      if (audit.status === "cancelling" && next.status === "running" && audit.jobId === next.jobId) return;
+      if (["cancelled", "completed", "failed"].includes(audit.status) && audit.jobId && audit.jobId === next.jobId && activeAudit(next)) return;
+      audit = next; requestUnconfirmed = false;
+      if (!activeAudit(audit) && !startPending) cancelAfterStart = false;
+      emit();
+      if (cancelAfterStart && !startPending && !cancelPending && activeAudit(audit)) return cancel();
+    }
+    async function start(dates) {
+      if (activeAudit(audit) || startPending || requestUnconfirmed) return;
+      startPending = true; cancelAfterStart = false; audit = { status: "starting", message: "正在提交只读校对任务" }; emit();
+      try {
+        const response = await request("/api/book-audit", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(dates) });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        startPending = false; await receive(data.audit || data);
+      } catch (error) {
+        startPending = false; requestUnconfirmed = true;
+        audit = { ...audit, message: "提交结果尚未确认，正在向后台查询" }; emit();
+        problem(`校对提交结果尚未确认：${error.message}。页面会查询后台状态，请勿重复提交。`);
+      } finally { await reconcile(); }
+    }
+    async function cancel() {
+      if (cancelPending || audit.status === "cancelling" || (!activeAudit(audit) && !startPending && !requestUnconfirmed)) return;
+      if (startPending || (!audit.jobId && requestUnconfirmed)) { cancelAfterStart = true; emit(); await reconcile(); return; }
+      cancelPending = true; cancelAfterStart = false; emit();
+      try {
+        const response = await request("/api/book-audit/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(audit.jobId ? { jobId: audit.jobId } : {}) });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        receive(data.audit || data);
+      } catch (error) { problem(`停止请求结果尚未确认：${error.message}。尚不能视为已停止，页面会继续查询；可在恢复连接后重试。`); }
+      finally { cancelPending = false; emit(); await reconcile(); }
+    }
+    return { start, cancel, receive, snapshot };
+  }
+
   let busy = false, auditRunning = false;
   const get = (id) => document.getElementById(id);
-  function setAudit(audit = {}) {
-    auditRunning = ["queued", "running", "starting"].includes(audit.status);
-    get("quality-audit-submit").disabled = auditRunning;
-    get("quality-audit-submit").textContent = auditRunning ? "校对进行中…" : "开始校对";
-    get("quality-audit-status").textContent = `${label(audit.status || "idle")}${audit.message ? `：${audit.message}` : ""}`;
+  function setAudit({ audit, ...local }) {
+    const controls = auditControlState(audit, local); auditRunning = controls.active;
+    get("quality-audit-submit").disabled = controls.startDisabled;
+    get("quality-audit-submit").textContent = controls.startText;
+    get("quality-audit-cancel").disabled = controls.cancelDisabled;
+    get("quality-audit-cancel").textContent = controls.cancelText;
+    get("quality-audit-start").disabled = controls.active;
+    get("quality-audit-end").disabled = controls.active;
+    get("quality-audit-form").setAttribute("aria-busy", String(controls.active));
+    get("quality-audit-status").textContent = controls.statusText;
   }
+  const auditController = createAuditController({ onChange: setAudit, onError: (message) => { const error = get("quality-audit-error"); error.hidden = false; error.textContent = message; }, refresh: () => refresh(true) });
   async function refresh(force = false) {
     if (busy || (!force && get("panel-quality").hidden && !auditRunning)) return;
     busy = true;
@@ -204,14 +290,9 @@
       get("quality-error").textContent = errors.map((v) => typeof v === "string" ? v : v.message || v.error || JSON.stringify(v)).join("；");
       get("quality-status").textContent = data.meta?.message || `${label(data.meta?.status)} · 仅反映当前已保存证据`;
       UI.patch(get("quality-summary"), summaryMarkup(data));
-      UI.patch(get("quality-incidents"), incidentsMarkup(data.incidents));
-      get("quality-incidents").querySelectorAll("[data-quality-alerts]").forEach((node) => node.remove());
-      if ((data.alerts || []).length) {
-        const alerts = data.alerts.map((a) => `<p class="quality-alert">${stamp(a.receivedTimeUs)} · ${esc(alertLabels[a.eventType] || a.eventType || "日志异常")} · ${esc(a.message || a.reason || (a.dropped ? `证据丢弃 ${a.dropped}` : a.sourceReceiveOffsetUs != null ? `来源接收时间差 ${ms(a.sourceReceiveOffsetUs / 1000)}（含时钟偏差）` : "存在证据覆盖提示"))}${a.marketId ? ` · ${esc(a.marketId)}` : ""}</p>`).join("");
-        get("quality-incidents").insertAdjacentHTML("beforeend", `<div data-quality-alerts>${alerts}</div>`);
-      }
+      UI.patch(get("quality-incidents"), incidentsMarkup(data.incidents) + alertsMarkup(data.alerts));
       UI.patch(get("quality-reports"), reportsMarkup(data.reports));
-      setAudit(data.audit);
+      auditController.receive(data.audit);
     } catch (error) {
       const node = get("quality-error"); node.hidden = false;
       node.textContent = `校验数据读取失败：${error.message}。保留上次显示，点击“刷新校验”重试。`;
@@ -222,23 +303,14 @@
     const error = get("quality-audit-error"), start = get("quality-audit-start").value, end = get("quality-audit-end").value;
     error.hidden = true;
     if (!start || !end || start > end) { error.textContent = "请填写日期，且开始日期不能晚于结束日期。"; error.hidden = false; return; }
-    setAudit({ status: "starting", message: "正在提交只读校对任务" });
-    try {
-      const response = await fetch("/api/book-audit", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ start, end }) });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-      setAudit(data.audit || data);
-      await refresh(true);
-    } catch (problem) {
-      error.textContent = `未启动校对：${problem.message}。请检查日期后重试。`; error.hidden = false;
-      setAudit({ status: "failed", message: "任务提交失败，原账本不受影响" });
-    }
+    await auditController.start({ start, end });
   }
   if (typeof document !== "undefined" && get("panel-quality")) {
     const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
     get("quality-audit-start").value = today; get("quality-audit-end").value = today;
     get("quality-refresh").addEventListener("click", () => refresh(true));
     get("quality-audit-form").addEventListener("submit", startAudit);
+    get("quality-audit-cancel").addEventListener("click", () => { get("quality-audit-error").hidden = true; void auditController.cancel(); });
     document.addEventListener("toggle", (event) => { if (event.target.matches?.("details[data-quality-account-id][open]")) loadAccount(event.target, true); }, true);
     document.addEventListener("click", (event) => {
       const button = event.target.closest("[data-quality-page]");
@@ -248,7 +320,7 @@
     root.addEventListener("monitor-tab-change", () => { refresh(); refreshAccounts(); });
     setInterval(() => { refresh(); refreshAccounts(); }, 5000);
   }
-  const api = { ms, clockOffset, clockSyncMarkup, label, badge, summaryMarkup, incidentsMarkup, reportsMarkup, reportIncidentsMarkup, accountMount, accountMarkup, executionMarkup, loggingGapText, refreshAccounts };
+  const api = { ms, clockOffset, clockSyncMarkup, label, badge, summaryMarkup, incidentsMarkup, reportsMarkup, reportIncidentsMarkup, accountMount, accountMarkup, executionMarkup, loggingGapText, refreshAccounts, groupAlerts, alertsMarkup, auditControlState, createAuditController };
   root.PaperQuality = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

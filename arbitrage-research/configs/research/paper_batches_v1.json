@@ -2,6 +2,14 @@
   "schemaVersion": 1,
   "batches": [
     {
+      "id": "new-methods-20261206",
+      "label": "新方法首批 · 63条候选",
+      "enabled": true,
+      "definitionVersion": "new-methods-v1",
+      "catalog": "new-methods-v1",
+      "executionDelaysMs": [300, 1000]
+    },
+    {
       "id": "example-new-batch",
       "label": "新增批次示例（默认关闭）",
       "enabled": false,

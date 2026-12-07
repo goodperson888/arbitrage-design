@@ -1,0 +1,251 @@
+"""Low-frequency cached observer. Mutations are limited to its own link config."""
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import json
+import math
+from pathlib import Path
+import threading
+import time
+
+from .matcher import LABELS, compare, number
+from .sources import PaperJournalReader, read_v2, resolve_v2_path
+
+
+BEIJING = timezone(timedelta(hours=8))
+
+
+def _range(value, *, end=False):
+    if not value:
+        return None
+    try:
+        if not isinstance(value, str) or len(value) != 10:
+            raise ValueError()
+        date = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=BEIJING)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("日期须为YYYY-MM-DD，按北京时间筛选") from exc
+    return int((date + (timedelta(days=1) if end else timedelta())).timestamp() * 1_000_000)
+
+
+def _limits(rows, side):
+    values = [row[side].get("decisionUs") for row in rows if row.get(side) and row[side].get("decisionUs") is not None]
+    return dict(firstDecisionUs=min(values) if values else None, lastDecisionUs=max(values) if values else None)
+
+
+def _summary(rows):
+    counts = dict(total=len(rows), matched=0, paperOnly=0, liveOnly=0, ambiguous=0, pending=0,
+                  accountMismatch=0, insufficientEvidence=0, comparable=0, settledComparable=0,
+                  paperPnl=None, livePnl=None, pnlDelta=None,
+                  paperSettledTotal=0, liveSettledTotal=0, paperAllSettledPnl=None, liveAllSettledPnl=None)
+    names = dict(matched="matched", paper_only="paperOnly", live_only="liveOnly", ambiguous="ambiguous",
+                 pending="pending", account_mismatch="accountMismatch", insufficient_evidence="insufficientEvidence")
+    paired_p, paired_l, all_p, all_l = [], [], [], []
+    seen_paper, seen_live = set(), set()
+    seen_pairs = set()
+    for row in rows:
+        counts[names[row["status"]]] += 1
+        counts["comparable"] += int(row["match"]["executionComparable"])
+        if row["match"]["settledComparable"]:
+            pair = (row["paper"].get("recordId"), row["live"].get("recordId"))
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                paired_p.append(number(row["paper"]["pnl"]))
+                paired_l.append(number(row["live"]["pnl"]))
+        for side, values in (("paper", all_p), ("live", all_l)):
+            record = row.get(side)
+            seen = seen_paper if side == "paper" else seen_live
+            if record and record.get("recordId") not in seen and record.get("status") == "settled" and number(record.get("pnl")) is not None:
+                seen.add(record.get("recordId"))
+                values.append(number(record["pnl"]))
+    counts["settledComparable"] = len(paired_p)
+    if paired_p:
+        counts.update(paperPnl=str(sum(paired_p, Decimal(0))), livePnl=str(sum(paired_l, Decimal(0))),
+                      pnlDelta=str(sum(paired_l, Decimal(0)) - sum(paired_p, Decimal(0))))
+    counts.update(paperSettledTotal=len(all_p), liveSettledTotal=len(all_l),
+                  paperAllSettledPnl=str(sum(all_p, Decimal(0))) if all_p else None,
+                  liveAllSettledPnl=str(sum(all_l, Decimal(0))) if all_l else None)
+    return counts
+
+
+class LiveComparisonObserver:
+    def __init__(self, data_dir: Path | None, paper_journals: dict[str, Path] | None = None):
+        self.data_dir = Path(data_dir).resolve() if data_dir is not None else None
+        self.directory = self.data_dir / "comparison" if self.data_dir is not None else None
+        self.paper_journals = {str(key): Path(value) for key, value in (paper_journals or {}).items()}
+        self.lock = threading.RLock()
+        self.refresh_lock = threading.Lock()
+        self.closed = threading.Event()
+        self.thread = None
+        self.path = None
+        self.generation = 0
+        self.readers = {}
+        self.rows = []
+        self.instances = []
+        self.meta = self._empty_meta()
+        if self.directory is not None:
+            config = self.directory / "config.json"
+            try:
+                if config.is_file() and config.stat().st_size <= 8192:
+                    raw = json.loads(config.read_text(encoding="utf-8"))
+                    if raw.get("path") is not None:
+                        self.path = resolve_v2_path(raw.get("path"))
+                        self._validate_separation(self.path)
+                        self.meta["status"] = "waiting"
+            except (OSError, ValueError, TypeError):
+                self.path = None
+                self.meta.update(status="error", error="上次关联的本机实盘数据库不可用，请重新关联")
+
+    @staticmethod
+    def _empty_meta():
+        return dict(status="unlinked", refreshedAtUs=None, refreshing=False, readOnly=True, complete=False,
+                    error=None, warnings=[], coverage={})
+
+    def _validate_separation(self, path):
+        if self.directory is None:
+            return
+        directory, live_dir = self.directory.resolve(), path.parent.resolve()
+        if directory == live_dir or directory in live_dir.parents or live_dir in directory.parents:
+            raise ValueError("纸上比较缓存目录必须与实盘V2数据目录分开")
+        if any(path == journal.resolve() for journal in self.paper_journals.values()):
+            raise ValueError("实盘数据库不能与纸上日志使用同一文件")
+
+    def start(self):
+        with self.lock:
+            if self.thread is not None and self.thread.is_alive():
+                return
+            self.closed.clear()
+            self.thread = threading.Thread(target=self._loop, name="live-comparison", daemon=True)
+            self.thread.start()
+
+    def _loop(self):
+        while not self.closed.is_set():
+            self.refresh()
+            self.closed.wait(10)
+
+    def stop(self):
+        self.closed.set()
+        thread = self.thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5)
+
+    def _save_path(self, path):
+        if self.directory is None:
+            return
+        self.directory.mkdir(parents=True, exist_ok=True)
+        temporary = self.directory / "config.json.tmp"
+        temporary.write_text(json.dumps(dict(schemaVersion=1, path=str(path) if path else None), ensure_ascii=False), encoding="utf-8")
+        temporary.replace(self.directory / "config.json")
+
+    def link(self, path: str):
+        resolved = resolve_v2_path(path)
+        self._validate_separation(resolved)
+        try:
+            snapshot = read_v2(resolved)  # Validate before replacing a previously valid selection.
+        except Exception as exc:
+            raise ValueError(f"无法只读打开实盘V2数据库：{type(exc).__name__}") from exc
+        with self.lock:
+            self._save_path(resolved)
+            self.generation += 1
+            generation = self.generation
+            self.path = resolved
+            self.readers = {key: PaperJournalReader(value) for key, value in self.paper_journals.items()}
+            self.rows, self.instances = [], []
+            self.meta = dict(self._empty_meta(), status="waiting")
+        self.refresh(_snapshot=(resolved, generation, snapshot))
+        return self.query()
+
+    def unlink(self):
+        with self.lock:
+            self._save_path(None)
+            self.generation += 1
+            self.path = None
+            self.rows, self.instances, self.readers = [], [], {}
+            self.meta = self._empty_meta()
+        return self.query()
+
+    def refresh(self, *, _snapshot=None):
+        if not self.refresh_lock.acquire(blocking=False):
+            return
+        try:
+            with self.lock:
+                path, generation = self.path, self.generation
+                if path is None:
+                    return
+                self.meta["refreshing"] = True
+                if not self.readers:
+                    self.readers = {key: PaperJournalReader(value) for key, value in self.paper_journals.items()}
+                readers = dict(self.readers)
+            try:
+                if _snapshot is not None and _snapshot[:2] != (path, generation):
+                    with self.lock:
+                        if generation == self.generation:
+                            self.meta["refreshing"] = False
+                    return
+                snapshot = _snapshot[2] if _snapshot is not None else read_v2(path)
+                sources, paper_coverage = {}, {}
+                for source, reader in readers.items():
+                    sources[source], paper_coverage[source] = reader.read()
+                rows, instances = compare(snapshot, sources)
+                live_coverage = dict(snapshot["coverage"], **_limits(rows, "live"))
+                warnings = list(snapshot["coverage"]["warnings"])
+                for source, coverage in paper_coverage.items():
+                    warnings.extend(f"{source}：{message}" for message in coverage["warnings"])
+                unknown = [inst for inst in instances if not inst["coverageKnown"]]
+                if unknown:
+                    warnings.append("部分实例没有完整的实盘启用区间证据；未将其观察期或更早纸上记录视为漏单")
+                complete = snapshot["coverage"]["complete"] and not unknown and all(item["complete"] for item in paper_coverage.values())
+                if any(inst["source"] not in self.paper_journals for inst in instances):
+                    warnings.append("部分策略来源没有配置纸上日志，无法证明纸上侧覆盖")
+                    complete = False
+                overlap = [row for row in rows if row.get("paper") and row.get("live")]
+                cutoff = int(time.time() * 1_000_000)
+                meta = dict(status="ready" if complete else "incomplete", refreshedAtUs=cutoff,
+                            refreshing=False, readOnly=True, complete=complete, error=None,
+                            warnings=list(dict.fromkeys(warnings)), coverage=dict(paper=paper_coverage,
+                            live=live_coverage, overlap=_limits(overlap, "paper"), cutoffUs=cutoff))
+                with self.lock:
+                    if generation == self.generation:
+                        self.rows, self.instances, self.meta = rows, instances, meta
+            except Exception as exc:
+                with self.lock:
+                    if generation == self.generation:
+                        # Do not expose SQL statements, source paths or arbitrary source text.
+                        self.meta.update(status="error", refreshing=False, complete=False,
+                                         error=f"比较读取失败：{type(exc).__name__}；保留上次快照，稍后自动重试")
+        finally:
+            self.refresh_lock.release()
+
+    def query(self, *, instance_id="", date_from="", date_to="", status="", page=1, page_size=30):
+        if not all(isinstance(value, str) and len(value) <= 256 for value in (instance_id, date_from, date_to, status)):
+            raise ValueError("筛选条件无效")
+        if status and status not in LABELS:
+            raise ValueError("未知的比较状态")
+        if type(page) is not int or page < 1 or type(page_size) is not int or not 1 <= page_size <= 100:
+            raise ValueError("页码须大于零，每页1至100条")
+        lower, upper = _range(date_from), _range(date_to, end=True)
+        if lower is not None and upper is not None and (upper <= lower or upper - lower > 366 * 86400 * 1_000_000):
+            raise ValueError("请选择不超过366天的连续日期范围")
+        with self.lock:
+            rows, instances, meta, path = self.rows, self.instances, deepcopy(self.meta), self.path
+            if instance_id and not any(instance["instanceId"] == instance_id for instance in instances):
+                raise ValueError("所选实盘实例不存在")
+            selected = []
+            for row in rows:
+                if instance_id and instance_id not in row.get("instanceIds", []):
+                    continue
+                if status and row["status"] != status:
+                    continue
+                at = (row.get("paper") or row.get("live") or {}).get("decisionUs") or row.get("startUs")
+                if (lower is not None or upper is not None) and (at is None or (lower is not None and at < lower) or (upper is not None and at >= upper)):
+                    continue
+                selected.append(row)
+            total = len(selected)
+            total_pages = max(1, math.ceil(total / page_size))
+            page = min(page, total_pages)
+            return deepcopy(dict(link=dict(linked=path is not None, path=str(path) if path else "", readOnly=True),
+                meta=meta, instances=instances,
+                filters=dict(instanceId=instance_id, **{"from": date_from, "to": date_to}, status=status),
+                summary=_summary(selected), rows=selected[(page - 1) * page_size:page * page_size],
+                total=total, page=page, pageSize=page_size, totalPages=total_pages))

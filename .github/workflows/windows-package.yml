@@ -53,6 +53,10 @@ jobs:
           arbitrage-research/tests/test_portfolio_participation.py
           arbitrage-research/tests/test_orderbook_depth.py
           arbitrage-research/tests/test_dashboard.py
+          arbitrage-research/tests/test_dashboard_combination_sources.py
+          arbitrage-research/tests/test_dashboard_live_comparison.py
+          arbitrage-research/tests/test_live_comparison_backend.py
+          arbitrage-research/tests/test_live_comparison_integration.py
           arbitrage-research/tests/test_research_kernels.py
           arbitrage-research/tests/test_research_workspace.py
           arbitrage-research/tests/test_book_audit.py
@@ -62,6 +66,9 @@ jobs:
           arbitrage-research/tests/test_paper_analytics.py
           arbitrage-research/tests/test_paper_governance_batches.py
           arbitrage-research/tests/test_paper_quality.py
+          arbitrage-research/tests/test_paper_audit_cancel.py
+          arbitrage-research/tests/test_new_methods_runtime.py
+          arbitrage-research/tests/test_new_methods_engine.py
           arbitrage-research/tests/test_portable_runtime.py
           arbitrage-research/tests/test_quality_events.py
           arbitrage-research/tests/test_strategy_bundle.py

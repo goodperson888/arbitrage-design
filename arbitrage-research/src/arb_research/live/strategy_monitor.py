@@ -471,6 +471,13 @@ class ResearchPaperMonitor:
                     from .candidates.batches import PaperBatchManager
                     self.paper_batches = PaperBatchManager(
                         config.data_dir / "candidates" / "batches", config.paper_batches_path, self.started_us)
+                    def observe_closed_bar(bar, received):
+                        self.inventory_indicators.accept_bar(bar, received)
+                        try:
+                            self.paper_batches.accept_bar(bar, received)
+                        except Exception as exc:
+                            self.paper_batches.errors["new-method-features"] = f"{type(exc).__name__}: {exc}"
+                    self.candidate_feed.closed_bar_observer = observe_closed_bar
                     for saved in self.inventory_engine.open_markets() + self.paper_batches.open_markets():
                         self.known_markets[saved["marketId"]] = LiveMarket(
                             slug=saved["marketId"], condition_id=saved["conditionId"],
@@ -652,7 +659,7 @@ class ResearchPaperMonitor:
                     "startUs": market.start_us, "endUs": market.end_us,
                     "tokenByOutcome": dict(market.token_by_outcome),
                 }
-                books = {}
+                books, full_books = {}, {}
                 if market is not None and self.connection_status == "live":
                     for side, token in market.token_by_outcome.items():
                         if token in self.candidate_books_initialized:
@@ -663,6 +670,8 @@ class ResearchPaperMonitor:
                                                receivedUs=self.book_updated_us.get(token, 0),
                                                clockUncertaintyUs=int((market_clock.snapshot()["uncertaintyMs"] or 0) * 1000),
                                                quality=self._book_quality_metadata(token))
+                            full_books[side] = dict(books[side],
+                                asks=[[str(x.price), str(x.size)] for x in asks])
                 labels = dict(self.inventory_settlements)
                 feed = self.candidate_feed.snapshot()
             try:
@@ -671,7 +680,8 @@ class ResearchPaperMonitor:
                 data = self.inventory_indicators.snapshot()
                 await asyncio.to_thread(self.inventory_engine.tick, definition, books, feed, data, labels, current_us)
                 if self.paper_batches is not None:
-                    await asyncio.to_thread(self.paper_batches.tick, definition, books, feed, data, labels, current_us)
+                    await asyncio.to_thread(self.paper_batches.tick, definition, books, feed, data, labels, current_us,
+                                            full_books=full_books)
                 with self._state_lock:
                     for key, label in labels.items():
                         if self.inventory_settlements.get(key) == label:
@@ -912,6 +922,12 @@ class ResearchPaperMonitor:
                 outcome = token_to_outcome.get(asset_id)
                 if outcome:
                     trade_event = self._record_trade(market, outcome, message, received_us)
+                    if self.paper_batches is not None:
+                        try:
+                            self.paper_batches.accept_trade(trade_event if source_timestamp_us(message) else
+                                                           dict(trade_event, sourceTimeUs="0"))
+                        except Exception as exc:
+                            self.paper_batches.errors["new-method-features"] = f"{type(exc).__name__}: {exc}"
                     if outcome in self.config.outcomes:
                         self._evaluate_signal(market, trade_event, received_us)
             elif event_type == "market_resolved":

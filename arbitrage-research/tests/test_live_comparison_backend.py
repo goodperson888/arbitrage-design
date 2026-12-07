@@ -1,0 +1,331 @@
+"""Synthetic sources only: comparison must never mutate input ledgers."""
+from __future__ import annotations
+
+from copy import deepcopy
+import json
+from pathlib import Path
+import sqlite3
+import zlib
+
+import pytest
+
+from arb_research.live.reconciliation.matcher import compare
+from arb_research.live.reconciliation.service import LiveComparisonObserver, _summary
+from arb_research.live.reconciliation.sources import PaperJournalReader, read_v2, resolve_v2_path
+
+
+AT = 1_796_608_800_000_000
+MARKET = dict(marketId="numeric-17", slug="btc-updown-5m-1796608800", conditionId="condition-17",
+              startUs=AT, endUs=AT + 300_000_000, tokenByOutcome={"UP": "token-up", "DOWN": "token-down"})
+
+
+def snapshot():
+    return dict(bundles={"bundle": dict(strategy=dict(id="rule", name="测试规则"),
+                sizing=dict(mode="fixed"), runtime=dict(sourceHash="source-hash"), definitionHash="definition-hash",
+                provenance=dict(source="inventory", accountId="account", registryFingerprint="registry"))},
+        instances={"instance": dict(id="instance", contentHash="bundle", createdUs=AT - 10,
+                                    config=dict(allocation="2047"))},
+        orders={"order": dict(id="order", instanceId="instance", market=deepcopy(MARKET), side="UP", status="FILLED",
+                  budget="1", comparisonEvidence=dict(decisionUs=AT + 1_000_000, step=0, initialCapital="2047"))},
+        fills={"fill": dict(id="fill", orderId="order", status="CONFIRMED", quantity="2", price="0.49", principal="0.98", fee="0.02")},
+        positions={"position": dict(id="position", orderId="order", status="RESOLVED", quantity="2", cost="1", fee="0.02", pnl="1")},
+        events=[dict(type="LIVE_ENABLED", atUs=AT - 1, details=dict(instanceId="instance"))],
+        coverage=dict(complete=True, warnings=[], counts={}))
+
+
+def paper_events():
+    account = dict(id="account", rule="rule", sizing="fixed", step=0, cash="2047")
+    pending = dict(market={**MARKET, "marketId": MARKET["slug"]}, side="UP", budget="1", decisionUs=AT + 1_000_000)
+    base = dict(accountId="account", fingerprint="registry", _initialCapital="2047")
+    return [dict(base, type="ACCOUNT_STARTED", atUs=AT - 20, account=deepcopy(account)),
+            dict(base, type="ATTEMPT", atUs=AT + 1_000_000, account=dict(account, pending=pending)),
+            dict(base, type="FILLED", atUs=AT + 1_100_000, marketId=MARKET["slug"], side="UP", quantity="2", vwap="0.49", fee="0.02", cost="1",
+                 account=dict(account, position=dict(pending, executionUs=AT + 1_100_000))),
+            dict(base, type="SETTLED", atUs=AT + 360_000_000, marketId=MARKET["slug"], side="UP", pnl="1", won=True, winner="UP", account=dict(account, step=0))]
+
+
+def make_db(directory: Path, data=None):
+    directory.mkdir()
+    path = directory / "live-v2.sqlite3"
+    db = sqlite3.connect(path)
+    db.executescript("CREATE TABLE state(id INTEGER PRIMARY KEY,body TEXT); CREATE TABLE events(seq INTEGER PRIMARY KEY,at_us INTEGER,kind TEXT,body TEXT); CREATE TABLE entities(kind TEXT,id TEXT,body BLOB,at_us INTEGER,PRIMARY KEY(kind,id));")
+    db.execute("INSERT INTO state VALUES(1,'{}')")
+    source = data or snapshot()
+    for kind in ("bundles", "instances", "orders", "fills", "positions"):
+        for key, value in source[kind].items():
+            db.execute("INSERT INTO entities VALUES(?,?,?,?)", (kind, key, b"Z" + zlib.compress(json.dumps(value).encode()), AT))
+    for seq, event in enumerate(source["events"], 1):
+        db.execute("INSERT INTO events VALUES(?,?,?,?)", (seq, event["atUs"], event["type"], json.dumps(event["details"])))
+    db.commit()
+    db.close()
+    return path
+
+
+def test_candidate_pair_is_not_claimed_same_decision_and_actual_time_is_unknown():
+    rows, _ = compare(snapshot(), {"inventory": paper_events()})
+    row, = rows
+    assert row["status"] == "matched"
+    assert row["match"]["confidence"] == "candidate"
+    assert row["match"]["settledComparable"]
+    assert row["delta"]["pnl"] == "0"
+    assert row["live"]["executionUs"] is None
+    assert row["delta"]["executionMs"] is None
+
+
+def test_shared_id_is_required_for_same_decision_claim():
+    live, paper = snapshot(), paper_events()
+    live["orders"]["order"]["decisionId"] = "shared"
+    for event in paper[1:3]:
+        (event["account"].get("pending") or event["account"].get("position"))["decisionId"] = "shared"
+    row = compare(live, {"inventory": paper})[0][0]
+    assert row["match"]["confidence"] == "decision_id"
+
+
+def test_unknown_does_not_inherit_resolved_position_profit_or_become_a_loss():
+    live = snapshot()
+    live["orders"]["order"]["status"] = "UNKNOWN"
+    row = compare(live, {"inventory": paper_events()})[0][0]
+    assert row["status"] == "pending"
+    assert row["live"]["pnl"] is None
+    assert not row["match"]["settledComparable"]
+
+
+def test_budget_mismatch_is_not_an_execution_error_and_suppresses_deltas():
+    live = snapshot()
+    live["orders"]["order"]["budget"] = "2"
+    row = compare(live, {"inventory": paper_events()})[0][0]
+    assert row["status"] == "account_mismatch"
+    assert not row["match"]["executionComparable"]
+    assert all(value is None for value in row["delta"].values())
+
+
+def test_capital_environment_mismatch_retains_same_budget_observational_deltas():
+    live = snapshot()
+    live["orders"]["order"]["comparisonEvidence"]["initialCapital"] = "50"
+    row = compare(live, {"inventory": paper_events()})[0][0]
+    assert row["status"] == "matched"
+    assert not row["match"]["accountComparable"]
+    assert row["match"]["settledComparable"]
+    assert row["delta"]["pnl"] == "0"
+
+
+def test_two_live_instances_cannot_reuse_one_paper_trade():
+    live = snapshot()
+    live["instances"]["second"] = dict(live["instances"]["instance"], id="second")
+    live["orders"]["second-order"] = dict(live["orders"]["order"], id="second-order", instanceId="second")
+    rows, _ = compare(live, {"inventory": paper_events()})
+    assert len(rows) == 3
+    assert all(row["status"] == "ambiguous" for row in rows)
+    assert all(row["delta"]["pnl"] is None for row in rows)
+
+
+@pytest.mark.parametrize("field,value", [("conditionId", "different"), ("slug", "btc-different"), ("endUs", AT + 1)])
+def test_conflicting_market_evidence_is_never_paired(field, value):
+    live = snapshot()
+    live["orders"]["order"]["market"][field] = value
+    rows, _ = compare(live, {"inventory": paper_events()})
+    assert not any(row["paper"] and row["live"] for row in rows)
+
+
+def test_duplicate_identical_paper_rows_are_idempotent_but_conflicting_fills_are_ambiguous():
+    events = paper_events()
+    assert compare(snapshot(), {"inventory": events + [deepcopy(events[2])]})[0][0]["status"] == "matched"
+    duplicate = deepcopy(events[2])
+    duplicate["quantity"] = "4"
+    rows, _ = compare(snapshot(), {"inventory": events + [duplicate]})
+    assert rows[0]["status"] == "ambiguous"
+
+
+def test_observe_activation_is_not_live_coverage_and_restart_closes_live_window():
+    live = snapshot()
+    live["orders"], live["fills"], live["positions"] = {}, {}, {}
+    live["events"] = [dict(type="STRATEGY_ACTIVATED", atUs=AT - 1, details=dict(instanceId="instance"))]
+    assert compare(live, {"inventory": paper_events()})[0] == []
+    live["events"] = [dict(type="LIVE_ENABLED", atUs=AT - 1, details=dict(instanceId="instance")),
+                      dict(type="PROCESS_STARTED", atUs=AT, details={})]
+    assert compare(live, {"inventory": paper_events()})[0] == []
+
+
+def test_service_link_filter_page_and_unlink_do_not_modify_source_files(tmp_path):
+    path = make_db(tmp_path / "live")
+    paper = tmp_path / "paper.ndjson"
+    paper.write_text("".join(json.dumps(row) + "\n" for row in paper_events()))
+    before = path.read_bytes(), paper.read_bytes()
+    observer = LiveComparisonObserver(tmp_path / "paper-data", {"inventory": paper})
+    result = observer.link(str(path.parent))
+    assert result["meta"]["readOnly"] and result["meta"]["complete"]
+    assert result["summary"]["settledComparable"] == 1
+    assert result["summary"]["pnlDelta"] == "0"
+    assert result["rows"][0]["paper"]["initialCapital"] == "2047"
+    assert observer.query(page=999)["page"] == 1
+    assert observer.query(date_from="2020-01-01", date_to="2020-01-02")["total"] == 0
+    assert observer.unlink()["meta"]["status"] == "unlinked"
+    assert LiveComparisonObserver(tmp_path / "paper-data").query()["meta"]["status"] == "unlinked"
+    assert before == (path.read_bytes(), paper.read_bytes())
+
+
+def test_failed_link_preserves_old_configuration_and_missing_path_is_not_created(tmp_path):
+    path = make_db(tmp_path / "live")
+    observer = LiveComparisonObserver(tmp_path / "paper-data")
+    observer.link(str(path))
+    missing = tmp_path / "absent" / "live-v2.sqlite3"
+    with pytest.raises(ValueError):
+        observer.link(str(missing))
+    assert observer.query()["link"]["path"] == str(path)
+    assert not missing.exists()
+
+
+def test_none_data_dir_is_side_effect_free_and_network_paths_are_rejected(tmp_path):
+    observer = LiveComparisonObserver(None)
+    assert observer.query()["meta"]["status"] == "unlinked"
+    assert observer.query()["rows"] == []
+    for path in ("https://a/b", "//host/share", "\\\\host\\share", "relative"):
+        with pytest.raises(ValueError):
+            resolve_v2_path(path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_partial_bad_and_truncated_paper_journal_never_claim_complete(tmp_path):
+    journal = tmp_path / "paper.ndjson"
+    line = json.dumps(paper_events()[1]).encode()
+    journal.write_bytes(b"not-json\n" + line[:30])
+    reader = PaperJournalReader(journal)
+    rows, coverage = reader.read()
+    assert not rows and not coverage["complete"]
+    with journal.open("ab") as stream:
+        stream.write(line[30:] + b"\n")
+    rows, coverage = reader.read()
+    assert len(rows) == 1 and not coverage["complete"]
+    journal.write_bytes(b"")
+    assert not reader.read()[1]["complete"]
+
+
+def test_reader_compacts_secrets_and_honors_total_decode_budget(tmp_path):
+    source = snapshot()
+    source["orders"]["order"]["prepared"] = dict(signature="SECRET-MUST-NOT-LEAK")
+    source["events"].append(dict(type="ATTEMPT", atUs=AT, details=dict(mode="live", instanceId="instance", account=dict(signature="SECRET-MUST-NOT-LEAK"))))
+    path = make_db(tmp_path / "live", source)
+    data = read_v2(path)
+    assert "SECRET-MUST-NOT-LEAK" not in json.dumps(data)
+    limited = read_v2(path, max_decoded_bytes=1)
+    assert not limited["coverage"]["complete"]
+    assert "SECRET-MUST-NOT-LEAK" not in json.dumps(LiveComparisonObserver(None).link(str(path)))
+
+
+def test_invalid_dates_and_filters_are_explicit_errors():
+    observer = LiveComparisonObserver(None)
+    for values in (dict(date_from="2026-99-01"), dict(date_from="2020-01-01", date_to="2026-01-01"),
+                   dict(status="made_up"), dict(page=0), dict(page_size=101)):
+        with pytest.raises(ValueError):
+            observer.query(**values)
+
+
+def test_pagination_covers_all_bounded_rows_without_repeated_or_missing_records():
+    source, paper = snapshot(), []
+    source["orders"], source["fills"], source["positions"] = {}, {}, {}
+    for index in range(65):
+        event_set, live = paper_events(), snapshot()
+        suffix = f"btc-updown-5m-{1796608800 + index * 300}"
+        for event in event_set:
+            if event.get("marketId"):
+                event["marketId"] = suffix
+            holding = event["account"].get("pending") or event["account"].get("position")
+            if holding:
+                holding["market"].update(marketId=suffix, slug=suffix, conditionId=f"condition-{index}")
+                holding["decisionUs"] += index * 300_000_000
+        paper.extend(event_set)
+        order = live["orders"]["order"]
+        order["market"].update(slug=suffix, conditionId=f"condition-{index}")
+        order["comparisonEvidence"]["decisionUs"] += index * 300_000_000
+        source["orders"][f"order-{index}"] = order
+        source["fills"][f"fill-{index}"] = dict(live["fills"]["fill"], orderId=f"order-{index}")
+        source["positions"][f"position-{index}"] = dict(live["positions"]["position"], orderId=f"order-{index}")
+    observer = LiveComparisonObserver(None)
+    observer.rows, observer.instances = compare(source, {"inventory": paper})
+    pages = [observer.query(page=page, page_size=30) for page in (1, 2, 3)]
+    assert all(page["total"] == 65 and page["totalPages"] == 3 for page in pages)
+    assert len({row["id"] for page in pages for row in page["rows"]}) == 65
+    assert pages[0]["summary"]["settledComparable"] == 65
+
+
+def test_partially_filled_cancellation_waits_for_official_position_settlement():
+    source = snapshot()
+    source["orders"]["order"]["status"] = "CANCELED"
+    source["positions"]["position"]["status"] = "OPEN"
+    row = compare(source, {"inventory": paper_events()})[0][0]
+    assert row["status"] == "pending"
+    assert row["live"]["status"] == "partial_filled"
+    assert row["live"]["pnl"] is None
+    assert not row["match"]["settledComparable"]
+
+
+def test_summary_deduplicates_both_paired_and_independent_totals():
+    row = compare(snapshot(), {"inventory": paper_events()})[0][0]
+    summary = _summary([row, deepcopy(row)])
+    assert summary["settledComparable"] == summary["paperSettledTotal"] == summary["liveSettledTotal"] == 1
+    assert summary["paperPnl"] == summary["paperAllSettledPnl"] == "1"
+
+
+def test_symlink_file_in_selected_directory_is_rejected(tmp_path):
+    path = make_db(tmp_path / "actual")
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / "live-v2.sqlite3").symlink_to(path)
+    with pytest.raises(ValueError, match="符号链接"):
+        resolve_v2_path(str(linked))
+
+
+def test_bounded_paper_cache_marks_incomplete_without_changing_original(tmp_path):
+    path = tmp_path / "paper.ndjson"
+    path.write_text("".join(json.dumps(row) + "\n" for row in paper_events()))
+    before = path.read_bytes()
+    reader = PaperJournalReader(path, max_retained_bytes=100)
+    events, coverage = reader.read()
+    assert not events and not coverage["complete"]
+    assert reader.retained_bytes <= 100
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("mode,decision_id,duplicate,expected", [
+    ("live", "exact", False, True), ("observe", "exact", False, False),
+    ("live", "unrelated", False, False), ("live", "exact", True, False),
+])
+def test_rejection_notes_require_unique_live_attempt_and_explicit_shared_decision_id(mode, decision_id, duplicate, expected):
+    data = snapshot()
+    data["orders"], data["fills"], data["positions"] = {}, {}, {}
+    attempt = dict(type="ATTEMPT", atUs=AT + 1_000_000, details=dict(mode=mode, instanceId="instance", decisionId="exact",
+                   account=dict(pending=dict(market=MARKET, side="UP", decisionUs=AT + 1_000_000, decisionId="exact"))))
+    data["events"].extend([attempt, dict(type="RISK_REJECTED", atUs=AT + 1_100_000,
+        details=dict(instanceId="instance", decisionId=decision_id, reasons=["盘口超过2秒"]))])
+    if duplicate:
+        data["events"].append(deepcopy(attempt))
+    row, = compare(data, {"inventory": paper_events()})[0]
+    assert row["status"] == "paper_only" and row["live"] is None
+    assert any("盘口超过2秒" in note for note in row["notes"]) == expected
+    assert row["delta"]["pnl"] is None
+
+
+def test_rejection_diagnostics_survive_read_only_source_compaction(tmp_path):
+    data = snapshot()
+    data["orders"], data["fills"], data["positions"] = {}, {}, {}
+    data["events"].extend([
+        dict(type="ATTEMPT", atUs=AT, details=dict(instanceId="instance", decisionId="id", mode="live",
+             account=dict(pending=dict(market=MARKET, side="UP", decisionUs=AT)))),
+        dict(type="RISK_REJECTED", atUs=AT + 1, details=dict(instanceId="instance", decisionId="id", reasons=["深度不足"], prepared=dict(secret="NO-LEAK")))])
+    db = make_db(tmp_path / "live", data)
+    loaded = read_v2(db)
+    assert "NO-LEAK" not in json.dumps(loaded)
+    row, = compare(loaded, {"inventory": paper_events()})[0]
+    assert any("深度不足" in note for note in row["notes"])
+
+
+def test_identical_remote_fill_id_is_not_double_counted_and_conflict_is_ambiguous():
+    data = snapshot()
+    data["fills"]["duplicate-storage-key"] = deepcopy(data["fills"]["fill"])
+    row, = compare(data, {"inventory": paper_events()})[0]
+    assert row["live"]["quantity"] == "2"
+    assert row["match"]["settledComparable"]
+    data["fills"]["duplicate-storage-key"]["quantity"] = "4"
+    row, = compare(data, {"inventory": paper_events()})[0]
+    assert row["status"] == "ambiguous"
+    assert row["live"]["quantity"] is None and row["delta"]["pnl"] is None

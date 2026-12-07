@@ -11,6 +11,7 @@ import json
 import math
 from pathlib import Path
 import re
+import threading
 
 from .governance import EXECUTION_MODEL
 from .inventory import InventoryEngine, REGISTRY
@@ -41,7 +42,7 @@ def load_definitions(path: Path | None) -> list[dict]:
     templates = {spec["id"]: spec for spec in REGISTRY["strategies"]}
     result, seen = [], set()
     for batch in payload["batches"]:
-        if not isinstance(batch, dict) or set(batch) - {"id", "label", "enabled", "definitionVersion", "strategies"}:
+        if not isinstance(batch, dict) or set(batch) - {"id", "label", "enabled", "definitionVersion", "strategies", "catalog", "executionDelaysMs"}:
             raise ValueError("纸上批次含未知字段")
         key = identifier(batch.get("id"), "批次ID")
         if key in seen or key in {"existing-inventory", "existing-legacy", "inventory", "legacy"}:
@@ -55,6 +56,29 @@ def load_definitions(path: Path | None) -> list[dict]:
         label = batch.get("label", key)
         if not isinstance(label, str) or not 1 <= len(label) <= 120:
             raise ValueError("批次名称需要1至120个字符")
+        if batch.get("catalog") is not None:
+            from .new_methods_registry import REGISTRY as NEW_REGISTRY
+            from .new_methods_engine import execution_model_version
+            if batch["catalog"] != NEW_REGISTRY["version"] or "strategies" in batch:
+                raise ValueError("未知新方法目录或混用了模板定义")
+            delays = batch.get("executionDelaysMs", [300, 1000])
+            if not isinstance(delays, list) or not delays or any(type(d) is not int or d not in (300, 1000) for d in delays) or len(set(delays)) != len(delays):
+                raise ValueError("执行观察仅支持不重复的300毫秒和1秒")
+            for delay in delays:
+                variant = identifier(f"{key}-d{delay}", "执行观察批次ID")
+                if variant in seen:
+                    raise ValueError("执行观察批次ID重复")
+                seen.add(variant)
+                specs = deepcopy(NEW_REGISTRY["strategies"])
+                for spec in specs:
+                    spec["executionDelayMs"] = delay
+                result.append(dict(batchId=variant, executionGroupId=key, label=label,
+                                   definitionVersion=version, executionDelayMs=delay,
+                                   catalog=NEW_REGISTRY["version"],
+                                   executionModelVersion=execution_model_version(delay), strategies=specs))
+            continue
+        if "executionDelaysMs" in batch:
+            raise ValueError("原模板批次不可静默改变执行延迟")
         rows = batch.get("strategies")
         if not isinstance(rows, list) or not 1 <= len(rows) <= 250:
             raise ValueError("每批需要1至250条策略")
@@ -124,6 +148,8 @@ class PaperBatchManager:
     def __init__(self, directory: Path, config_path: Path | None, started_us: int):
         self.engines, self.errors, self.definitions = {}, {}, []
         self.directory, self.config_path = directory, config_path
+        self.feature_lock = threading.RLock()
+        self.features, self.feature_snapshot, self.feature_grid = None, {}, None
         try:
             self.definitions = load_definitions(config_path)
         except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -136,11 +162,20 @@ class PaperBatchManager:
                     raise ValueError("批次目录不能是符号链接")
                 path.mkdir(parents=True, exist_ok=True)
                 self._manifest(path, definition, started_us)
-                self.engines[key] = InventoryEngine(
+                engine_class, extra = InventoryEngine, {}
+                if definition.get("catalog") == "new-methods-v1":
+                    from .new_methods_engine import NewMethodEngine
+                    from .new_methods import NewMethodFeatures
+                    engine_class = NewMethodEngine
+                    if self.features is None:
+                        self.features = NewMethodFeatures()
+                    extra = dict(execution_delay_ms=definition["executionDelayMs"],
+                                 execution_group_id=definition["executionGroupId"])
+                self.engines[key] = engine_class(
                     path, started_us, definition["strategies"], stop_after_failure=True,
                     batch_id=key, batch_label=definition["label"],
                     definition_version=definition["definitionVersion"],
-                    account_namespace=f"paper-batch-v1:{key}", record_observations=False)
+                    account_namespace=f"paper-batch-v1:{key}", record_observations=False, **extra)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
                 self.errors[key] = f"{type(exc).__name__}: {exc}"
 
@@ -162,11 +197,60 @@ class PaperBatchManager:
                                sharedObservations="../../inventory-v1/observations"), target,
                           ensure_ascii=False, indent=2, allow_nan=False)
 
-    def tick(self, market, books, feed, data, labels, now):
+    def accept_bar(self, bar, received_us):
+        if self.features is not None:
+            with self.feature_lock:
+                self.features.accept_bar(bar, received_us)
+
+    def accept_trade(self, event):
+        if self.features is not None:
+            with self.feature_lock:
+                self.features.accept_trade(event)
+
+    def tick(self, market, books, feed, data, labels, now, full_books=None):
+        if self.features is not None:
+            try:
+                with self.feature_lock:
+                    spot = feed.get("spot")
+                    if spot:
+                        self.features.accept_spot(spot["price"], spot.get("sourceUs", 0), spot.get("receivedUs", 0))
+                    if market:
+                        self.features.accept_books(market, full_books if full_books is not None else books, now)
+                    grid = now // 1_000_000
+                    if grid != self.feature_grid:
+                        self.feature_snapshot = self.features.snapshot(now)
+                        self.feature_grid = grid
+            except Exception as exc:
+                # Feature errors affect the new family only. Original workers
+                # and template cohorts keep their own data and accounting.
+                self.errors["new-method-features"] = f"{type(exc).__name__}: {exc}"
         for key, engine in self.engines.items():
             if key not in self.errors:
                 try:
-                    engine.tick(market, books, feed, data, labels, now)
+                    if getattr(engine, "execution_group_id", None):
+                        if "new-method-features" in self.errors:
+                            message = self.errors["new-method-features"]
+                            with engine.lock:
+                                for account in engine.accounts.values():
+                                    if account['pending']:
+                                        engine._no_fill(account, now, '特征模块异常，取消待执行模拟订单')
+                            engine.tick(market, full_books if full_books is not None else books,
+                                        feed, dict(featureError=message), labels, now)
+                            engine.public_state["runtimeError"] = message
+                            continue
+                        engine.tick(market, full_books if full_books is not None else books,
+                                    feed, self.feature_snapshot, labels, now)
+                        snapshot = self.feature_snapshot
+                        coverage = dict(minuteBars=len(snapshot.get("minutes", [])),
+                                        fiveMinuteBars=len(snapshot.get("five", [])),
+                                        sigmaReady=any(r.get("sigma60") for r in snapshot.get("sigma", [])),
+                                        spotSamples=len(snapshot.get("spots", [])),
+                                        tradeSamples=len(snapshot.get("trades", [])),
+                                        snapshotUs=snapshot.get("atUs"))
+                        engine.public_state["featureCoverage"] = coverage
+                        engine.public_state["indicators"] = dict(status="live" if coverage["sigmaReady"] else "warming")
+                    else:
+                        engine.tick(market, books, feed, data, labels, now)
                 except Exception as exc:
                     self.errors[key] = f"{type(exc).__name__}: {exc}"
 
@@ -175,6 +259,12 @@ class PaperBatchManager:
 
     def journal_sources(self):
         return {key: engine.journal for key, engine in self.engines.items()}
+
+    def combination_sources(self):
+        return [dict(source=key, journal=engine.journal, definitions=list(engine.specs.values()),
+                     fingerprint=engine.fingerprint, label=engine.batch_label,
+                     executionDelayMs=getattr(engine, "execution_delay_ms", 300))
+                for key, engine in self.engines.items()]
 
     def state(self):
         return dict(batches=[deepcopy(engine.public_state) for engine in self.engines.values()],

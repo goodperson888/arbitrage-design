@@ -1,0 +1,242 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const require = createRequire(import.meta.url);
+const LC = require('../../src/arb_research/live/static/live-comparison.js');
+const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
+const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
+
+test('all seven classifications stay separate and unknown states remain unresolved', () => {
+  for (const status of ['matched', 'account_mismatch', 'insufficient_evidence', 'paper_only', 'live_only', 'pending', 'ambiguous']) {
+    assert.equal(LC.classification({ status }), status);
+    assert.match(LC.rowsMarkup([{ id: status, status }]), new RegExp(`data-status="${status}"`));
+  }
+  assert.equal(LC.classification({ status: 'new-server-state' }), 'pending');
+  assert.equal(LC.classification(), 'pending');
+});
+
+test('missing numbers are not zero and differences need the appropriate evidence', () => {
+  for (const value of [null, undefined, '', '  ', false, true, NaN, Infinity, 'bad']) {
+    assert.equal(LC.number(value), '—');
+    assert.equal(LC.amount(value), '—');
+    assert.equal(LC.signed(value), '—');
+  }
+  assert.equal(LC.number(0), '0');
+  assert.equal(LC.amount('0'), '0U');
+  assert.equal(LC.signed(0), '0');
+  const row = { delta: { vwap: 0.01, pnl: -1 }, match: {} };
+  assert.equal(LC.delta(row, 'vwap'), '—');
+  assert.equal(LC.delta(row, 'pnl'), '—');
+  row.match.executionComparable = true;
+  assert.equal(LC.delta(row, 'vwap'), '+0.01');
+  assert.equal(LC.delta(row, 'pnl'), '—');
+  row.match.settledComparable = true;
+  assert.equal(LC.delta(row, 'pnl', 'U'), '-1U');
+  assert.equal(LC.delta(row, 'fee'), '—');
+});
+
+test('table and local details escape identifiers, strategy names, notes and unknown statuses', () => {
+  const unsafe = '"><script>alert(1)</script>';
+  const row = { id: unsafe, strategyName: unsafe, instanceId: unsafe, slug: unsafe, side: unsafe, status: 'matched',
+    paper: { status: unsafe }, live: { orderId: unsafe, remoteId: unsafe },
+    match: { confidence: 'candidate', missing: [unsafe], reasons: [unsafe] }, notes: [unsafe] };
+  const markup = LC.rowsMarkup([row], new Set([unsafe]));
+  assert.doesNotMatch(markup, /<script>|" onclick=|id="lc-row-"><script>/);
+  assert.match(markup, /&lt;script&gt;/);
+  assert.match(markup, /候选关联，非同源影子/);
+  assert.match(markup, /不能当作同一决策生成的纸实影子对照/);
+  assert.match(markup, /其他状态：&quot;&gt;&lt;script&gt;/);
+  assert.match(markup, /aria-expanded="true"/);
+  assert.match(markup, /未决、缺失或不可比字段保留“—”/);
+  assert.doesNotMatch(LC.rowsMarkup([{ id: 'pending', status: 'pending' }]), /-1U|亏损|判输/);
+});
+
+test('local submit, acknowledgement and confirmation evidence never substitutes for exchange execution', () => {
+  const row = { paper: {}, live: { submittedUs: 1796601600000000, acknowledgedUs: 1796601600100000, confirmedUs: 1796601600200000 },
+    match: { missing: ['quantity', 'fee', 'paperFill'], reasons: ['budget不同', 'step不同', 'definitionHash不同', 'sourceHash不同'] } };
+  const markup = LC.detailMarkup(row);
+  for (const label of ['本机发送边界', '本机收到回执', '本机确认观察']) assert.match(markup, new RegExp(`<th>${label}</th><td>—</td><td>2026/12/7`));
+  assert.match(markup, /实际成交时间（有来源才显示）<\/th><td>—<\/td><td>—<\/td>/);
+  assert.match(markup, /不能替代交易所撮合时间/);
+  assert.match(markup, /缺少证据：成交份额；费用；纸上成交证据/);
+  assert.match(markup, /本笔预算不同/);
+  assert.match(markup, /下注档位不同/);
+  assert.match(markup, /规则指纹不同/);
+  assert.match(markup, /核心指纹不同/);
+  assert.match(markup, /执行时间差 —/);
+});
+
+test('summary labels explain settled-only totals and preserve missing profits', () => {
+  const markup = LC.summaryMarkup({ summary: { total: 0, matched: 0, paperPnl: null, livePnl: null, pnlDelta: null } });
+  assert.match(markup, /筛选范围记录<\/dt><dd>0<\/dd>/);
+  assert.match(markup, /可比已结算实盘净收益<\/dt><dd>—<\/dd>/);
+  assert.match(markup, /单边、未决、歧义及预算或档位不同的记录不混入/);
+  assert.match(markup, /本金环境差异单独标注/);
+  assert.match(markup, /不能直接称为执行误差/);
+  assert.doesNotMatch(markup, /可比已结算实盘净收益<\/dt><dd>0U/);
+  assert.match(LC.summaryMarkup({ summary: { settledComparable: 0, livePnl: 0, paperPnl: 0, pnlDelta: 0 } }), /可比已结算实盘净收益<\/dt><dd>—<\/dd>/);
+});
+
+test('scope distinguishes snapshot cutoff, record coverage and known activation windows', () => {
+  assert.match(LC.scopeMarkup({}), /尚未关联实盘数据/);
+  assert.doesNotMatch(LC.scopeMarkup({}), /0U/);
+  const data = { link: { linked: true }, filters: { instanceId: 'chosen', from: '2026-12-01', to: '2026-12-07' },
+    instances: [{ instanceId: 'chosen', coverageKnown: false }], meta: { coverage: { cutoffUs: 1796601600000000,
+      paper: { inventory: { firstDecisionUs: 1796601600000000, lastDecisionUs: 1796601610000000 } },
+      live: { firstDecisionUs: null, lastDecisionUs: null }, overlap: {} } } };
+  const markup = LC.scopeMarkup(data);
+  assert.match(markup, /本次对照快照截止/);
+  assert.match(markup, /实盘决策 尚无可确认/);
+  assert.match(markup, /不能把纸上单直接判为实盘漏单/);
+  data.instances[0] = { instanceId: 'chosen', coverageKnown: true, activeIntervals: [{ fromUs: 1796601600000000, toUs: null }] };
+  assert.match(LC.scopeMarkup(data), /实盘启用范围：.*仍在启用/);
+});
+
+test('filters validate real inclusive dates and permit simultaneous criteria', async () => {
+  assert.match(LC.validateFilters({ from: '2026-02-30' }), /有效日期/);
+  assert.match(LC.validateFilters({ from: '2026-12-07', to: '2026-12-06' }), /晚于/);
+  assert.equal(LC.validateFilters({ from: '2025-12-07', to: '2026-12-07' }), '');
+  assert.match(LC.validateFilters({ from: '2025-12-06', to: '2026-12-07' }), /366天/);
+  const calls = [];
+  const controller = LC.createController({ fetch: async (...args) => { calls.push(args); return response({ rows: [] }); } });
+  const filters = { instanceId: '测试:固定', from: '2026-12-01', to: '2026-12-07', status: 'insufficient_evidence', page: 2, pageSize: 50 };
+  assert.equal((await controller.refresh(filters)).ok, true);
+  assert.deepEqual(Object.fromEntries(new URL(calls[0][0], 'http://localhost').searchParams), { ...filters, page: '2', pageSize: '50' });
+  assert.equal(calls[0][1].cache, 'no-store');
+});
+
+test('HTTP and malformed responses preserve the last good data and restore loading state', async () => {
+  const good = { total: 1, rows: [{ id: 'saved' }] }, seen = [], errors = [];
+  const responses = [response(good), response({ error: '<local path unavailable>' }, 400), { ok: true, status: 200, json: async () => { throw new Error('bad json'); } }];
+  const controller = LC.createController({ fetch: async () => responses.shift(), onData: (value) => seen.push(value), onError: (message) => errors.push(message) });
+  await controller.refresh();
+  assert.equal((await controller.refresh()).ok, false);
+  assert.equal((await controller.refresh()).ok, false);
+  assert.deepEqual(seen, [good]);
+  assert.equal(controller.snapshot().lastData, good);
+  assert.equal(controller.snapshot().loading, false);
+  assert.match(errors[0], /local path unavailable/);
+  assert.match(errors[1], /有效JSON/);
+});
+
+test('out-of-order responses never replace newer results and invalidation suppresses hidden-page reads', async () => {
+  const old = deferred(), current = deferred(), hidden = deferred(), seen = [];
+  const requests = [old, current, hidden];
+  const controller = LC.createController({ fetch: () => requests.shift().promise, onData: (value) => seen.push(value) });
+  const first = controller.refresh({ page: 1 });
+  const second = controller.refresh({ page: 2 });
+  current.resolve(response({ page: 2 })); await second;
+  old.resolve(response({ page: 1 })); assert.equal((await first).stale, true);
+  const third = controller.refresh(); controller.invalidate(); hidden.resolve(response({ page: 3 }));
+  assert.equal((await third).stale, true);
+  assert.deepEqual(seen, [{ page: 2 }]);
+  assert.equal(controller.snapshot().loading, false);
+});
+
+test('link and unlink send only local association fields and serialize duplicate mutations', async () => {
+  const held = deferred(), calls = [], linked = [];
+  const controller = LC.createController({ fetch: async (url, options) => {
+    calls.push([url, options]);
+    if (calls.length === 1) return held.promise;
+    return response({ link: { linked: !url.endsWith('unlink') }, rows: [] });
+  }, onLinked: (_data, action) => linked.push(action), getParameters: () => ({ page: 1, instanceId: 'selected' }) });
+  const action = controller.link(' /tmp/local/live-v2.sqlite3 ');
+  assert.equal(controller.snapshot().mutating, true);
+  assert.equal((await controller.link('/tmp/other')).skipped, true);
+  assert.equal((await controller.refresh()).skipped, true);
+  held.resolve(response({ linked: true })); await action;
+  assert.deepEqual(JSON.parse(calls[0][1].body), { path: '/tmp/local/live-v2.sqlite3' });
+  assert.equal(calls[0][1].method, 'POST');
+  await controller.unlink();
+  assert.deepEqual(JSON.parse(calls[2][1].body), {});
+  assert.deepEqual(linked, ['link', 'unlink']);
+  assert.equal(controller.snapshot().mutating, false);
+});
+
+test('failed association reports validation clearly and always restores controls', async () => {
+  const errors = [];
+  const controller = LC.createController({ fetch: async () => response({ error: '只支持本机绝对路径' }, 400), onError: (message) => errors.push(message) });
+  assert.equal((await controller.link('')).ok, false);
+  assert.equal((await controller.link('relative')).ok, false);
+  assert.equal(controller.snapshot().mutating, false);
+  assert.match(errors[1], /数据连接失败：只支持本机绝对路径/);
+  assert.doesNotMatch(errors[1], /结果未确认/);
+});
+
+function navigationView(hash) {
+  const nodes = new Map(), events = new Map(), microtasks = [];
+  const controls = {
+    'tab-original': 'panel-original', 'tab-strategies': 'panel-strategies', 'tab-combinations': 'panel-combinations',
+    'tab-quality': 'panel-quality', 'tab-live-comparison': 'panel-live-comparison', 'tab-inventory': 'panel-inventory', 'tab-candidates': 'panel-candidates',
+  };
+  const node = (id) => {
+    if (!nodes.has(id)) nodes.set(id, { hidden: true, listeners: {}, attrs: { 'aria-controls': controls[id] },
+      addEventListener(type, handler) { this.listeners[type] = handler; }, setAttribute(key, value) { this.attrs[key] = value; },
+      getAttribute(key) { return this.attrs[key]; }, removeAttribute(key) { delete this.attrs[key]; },
+      focus() { this.focused = true; }, querySelectorAll: () => [], contains: () => false });
+    return nodes.get(id);
+  };
+  const location = { hash }, window = { PaperUI: { bindFilters() {}, pagerMarkup: () => '', bindPager: () => () => {} },
+    addEventListener(type, handler) { events.set(type, handler); }, dispatchEvent() {} };
+  const document = { getElementById: node, querySelectorAll: () => [], addEventListener() {} };
+  const history = { replaceState(_state, _title, value) { location.hash = value; } };
+  vm.runInNewContext(readFileSync(new URL('../../src/arb_research/live/static/candidates.js', import.meta.url), 'utf8'), {
+    window, document, location, history, queueMicrotask: (callback) => microtasks.push(callback),
+    CustomEvent: class { constructor(type) { this.type = type; } }, clearTimeout() {}, setTimeout() {},
+  });
+  microtasks.forEach((callback) => callback());
+  return { node, location, events };
+}
+
+test('the fifth tab preserves all prior hashes and keyboard navigation', () => {
+  for (const [hash, main, source] of [
+    ['#original', 'original'], ['#inventory', 'strategies', 'inventory'], ['#candidates', 'strategies', 'candidates'],
+    ['#strategies', 'strategies', 'inventory'], ['#combinations', 'combinations'], ['#quality', 'quality'], ['#live-comparison', 'live-comparison'],
+  ]) {
+    const view = navigationView(hash);
+    assert.equal(view.node(`panel-${main}`).hidden, false, hash);
+    assert.equal(view.node(`tab-${main}`).attrs['aria-selected'], 'true', hash);
+    if (source) assert.equal(view.node(`panel-${source}`).hidden, false, hash);
+  }
+  const view = navigationView('#original');
+  view.node('tab-original').listeners.keydown({ key: 'End', preventDefault() {} });
+  assert.equal(view.location.hash, '#live-comparison');
+  assert.equal(view.node('tab-live-comparison').focused, true);
+  view.node('tab-live-comparison').listeners.keydown({ key: 'ArrowRight', preventDefault() {} });
+  assert.equal(view.location.hash, '#original');
+  view.node('tab-quality').listeners.click();
+  assert.equal(view.location.hash, '#quality');
+});
+
+test('actual comparison view loads a visible deep link, preserves expansion on refresh and stops hidden polling', async () => {
+  const nodes = new Map(), events = new Map(), intervals = [], calls = [];
+  const node = (id) => {
+    if (!nodes.has(id)) nodes.set(id, { hidden: false, value: '', dataset: {}, listeners: {}, attrs: {},
+      addEventListener(type, handler) { this.listeners[type] = handler; }, setAttribute(key, value) { this.attrs[key] = value; } });
+    return nodes.get(id);
+  };
+  const data = { link: { linked: true, path: '/tmp/local/live-v2.sqlite3' }, meta: { status: 'ready' },
+    summary: { total: 1 }, instances: [], filters: {}, page: 1, total: 1, totalPages: 1,
+    rows: [{ id: 'preserved', status: 'pending', slug: 'fixture-only', paper: { status: 'pending' } }] };
+  const document = { getElementById: node, hidden: false, activeElement: null, addEventListener() {} };
+  const window = { PaperUI: { ...require('../../src/arb_research/live/static/paper-ui.js'),
+    patch: (target, markup) => { target.innerHTML = markup; }, pagerMarkup: () => '', bindPager: () => () => {} },
+    fetch: async (...args) => { calls.push(args); return response(data); },
+    addEventListener(type, handler) { events.set(type, handler); } };
+  vm.runInNewContext(readFileSync(new URL('../../src/arb_research/live/static/live-comparison.js', import.meta.url), 'utf8'), {
+    window, document, URLSearchParams, setInterval: (callback) => intervals.push(callback), Date,
+  });
+  await new Promise(setImmediate);
+  assert.equal(calls.length, 1);
+  assert.equal(node('lc-unlink').disabled, false);
+  node('lc-rows').listeners.click({ target: { closest: () => ({ dataset: { lcRow: 'preserved' } }) } });
+  assert.match(node('lc-rows').innerHTML, /aria-expanded="true"/);
+  node('lc-refresh').listeners.click(); await new Promise(setImmediate);
+  assert.match(node('lc-rows').innerHTML, /aria-expanded="true"/);
+  node('panel-live-comparison').hidden = true;
+  events.get('monitor-tab-change')(); intervals[0](); await new Promise(setImmediate);
+  assert.equal(calls.length, 2);
+});
