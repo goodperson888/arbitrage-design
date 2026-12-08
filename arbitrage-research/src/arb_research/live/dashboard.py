@@ -16,6 +16,8 @@ from .paper_quality import PaperQualityObserver
 from .candidates.rulebook import build_rulebook
 from .strategy_export import export_strategy
 from .reconciliation.service import LiveComparisonObserver
+from .data_hub.service import DataHub
+from .data_hub import http as data_hub_http
 
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -91,6 +93,7 @@ class DashboardServer:
         data_dir: Path | None = None,
         audit_reports_dir: Path | None = None,
         combination_sources: list[dict[str, Any]] | None = None,
+        data_root: Path | None = None,
     ) -> None:
         self.state_provider = state_provider
         self.host = host
@@ -125,6 +128,16 @@ class DashboardServer:
         self.paper_analytics = {source: PaperAnalyticsObserver(path, source) for source, path in sources.items()}
         self.paper_quality = PaperQualityObserver(data_dir, audit_reports_dir)
         self.live_comparison = LiveComparisonObserver(data_dir, sources)
+        from .candidates import inventory as inventory_definitions, engine as legacy_definitions
+        self.data_hub = DataHub(data_dir, data_root, contexts=[dict(
+            kind="strategy-definitions", scope="current-at-export; match historical fingerprints before reuse",
+            inventory=json.loads(self._inventory_rules), inventoryDefinitions=dict(
+                fingerprint=inventory_definitions.FINGERPRINT, model=inventory_definitions.MODEL,
+                registry=inventory_definitions.REGISTRY), legacyDefinitions=[
+                    dict(fingerprint=legacy_definitions.FINGERPRINT, model=legacy_definitions.MODEL),
+                    dict(fingerprint=legacy_definitions.LEGACY_FINGERPRINT, model=legacy_definitions.LEGACY_MODEL)], batches=[
+                {key: config[key] for key in ("source", "label", "definitions", "fingerprint") if key in config}
+                for config in combination_sources or []])])
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -137,11 +150,14 @@ class DashboardServer:
         analytics = self.paper_analytics
         quality = self.paper_quality
         comparison = self.live_comparison
+        data_hub = self.data_hub
         allowed_host = self.host
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler contract.
                 url = urlsplit(self.path)
+                if data_hub_http.get(self, data_hub, url):
+                    return
                 if url.path == "/api/live-comparison":
                     if not self._local_request():
                         return
@@ -302,7 +318,7 @@ class DashboardServer:
                     self._send(json.dumps(payload, ensure_ascii=False).encode(), "application/json")
                     return
                 name = "index.html" if self.path in {"/", "/index.html"} else self.path.lstrip("/")
-                if name not in {"index.html", "monitor.css", "monitor.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js", "paper-ui.js", "data-quality.js", "live-comparison.js", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
+                if name not in {"index.html", "monitor.css", "monitor.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js", "paper-ui.js", "data-quality.js", "live-comparison.js", "data-hub.js", "data-hub.css", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
                     self.send_error(404)
                     return
                 path = STATIC_DIR / name
@@ -315,6 +331,8 @@ class DashboardServer:
                 self._send(path.read_bytes(), content_type)
 
             def do_POST(self) -> None:  # noqa: N802
+                if data_hub_http.post(self, data_hub):
+                    return
                 if self.path not in {"/api/book-audit", "/api/book-audit/cancel", "/api/live-comparison/link", "/api/live-comparison/unlink"}:
                     self.send_error(404)
                     return
@@ -406,6 +424,7 @@ class DashboardServer:
         comparison.start()
 
     def stop(self) -> None:
+        self.data_hub.stop()
         self.live_comparison.stop()
         self.paper_quality.stop()
         for observer in self.combination_observers.values():

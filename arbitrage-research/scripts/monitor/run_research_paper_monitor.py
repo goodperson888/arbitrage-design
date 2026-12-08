@@ -89,6 +89,7 @@ async def run(args: argparse.Namespace) -> None:
         paper_journals=monitor.paper_batches.journal_sources() if monitor.paper_batches is not None else None,
         combination_sources=monitor.paper_batches.combination_sources() if monitor.paper_batches is not None else None,
         data_dir=data_dir,
+        data_root=data_root or ROOT / "data",
         audit_reports_dir=args.audit_reports_dir,
     )
     dashboard.start()

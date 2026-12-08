@@ -7,6 +7,7 @@
     <title>BTC 5m 研究监控</title>
     <link rel="stylesheet" href="/monitor.css">
     <link rel="stylesheet" href="/research.css">
+    <link rel="stylesheet" href="/data-hub.css">
     <script src="/vendor/echarts-5.6.0.min.js" defer></script>
     <script src="/paper-ui.js" defer></script>
     <script src="/data-quality.js" defer></script>
@@ -16,6 +17,7 @@
     <script src="/inventory.js" defer></script>
     <script src="/combinations.js" defer></script>
     <script src="/live-comparison.js" defer></script>
+    <script src="/data-hub.js" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main">跳到主要内容</a>
@@ -48,6 +50,7 @@
         <button id="tab-combinations" role="tab" aria-selected="false" aria-controls="panel-combinations" tabindex="-1" type="button">组合研究</button>
         <button id="tab-quality" role="tab" aria-selected="false" aria-controls="panel-quality" tabindex="-1" type="button">数据校验</button>
         <button id="tab-live-comparison" role="tab" aria-selected="false" aria-controls="panel-live-comparison" tabindex="-1" type="button">实盘对照</button>
+        <button id="tab-data-hub" role="tab" aria-selected="false" aria-controls="panel-data-hub" tabindex="-1" type="button">数据归集</button>
       </nav>
       <div id="panel-original" class="monitor-pane" role="tabpanel" aria-labelledby="tab-original">
       <section class="hero-grid" aria-labelledby="market-heading">
@@ -455,6 +458,56 @@
           <p class="candidate-note">差值统一为“实盘 − 纸上”。只有相应证据可比时才显示；展开当前行查看关联依据、账户状态与原始订单标识。</p>
           <div class="table-scroll" tabindex="0" aria-label="纸上与实盘订单对照表，可横向滚动"><table class="candidate-table lc-table"><thead><tr><th>市场 / 方向</th><th>策略实例</th><th>配对状态</th><th>纸上成交</th><th>实盘成交</th><th>VWAP差</th><th>份额差</th><th>费用差</th><th>执行时间差</th><th>可比已结算收益差</th></tr></thead><tbody id="lc-rows"><tr><td colspan="10">请先连接本机V2数据。</td></tr></tbody></table></div>
           <div id="lc-pagination"></div>
+        </article>
+      </section>
+      <section id="panel-data-hub" class="monitor-pane" role="tabpanel" aria-labelledby="tab-data-hub" hidden>
+        <article class="panel">
+          <div class="panel-heading"><div><p class="section-label">多台电脑 · 各自留痕</p><h2>把数据带回来，保留每台电脑的账本</h2></div><span class="mode-badge">独立归集</span></div>
+          <p>在采集电脑导出数据包，带到研究电脑导入。先查重、核对冲突，再按来源查看统计或生成回测目录。</p>
+          <form id="dh-source-form" class="dh-inline"><label for="dh-label">这台电脑的名称<input id="dh-label" maxlength="64" required autocomplete="off" placeholder="例如 Windows采集机A"></label><button type="submit" data-dh-mutation>保存名称</button></form>
+          <p id="dh-directory" class="candidate-note">打开本页后读取归集目录。</p>
+          <p id="dh-error" role="alert" class="paper-detail-error" hidden></p>
+        </article>
+        <div class="dh-transfer-grid">
+          <article class="panel">
+            <h2>1. 导出这台电脑的数据</h2>
+            <form id="dh-export-form" class="dh-form">
+              <label for="dh-kind">数据包类型<select id="dh-kind"><option value="statistics">统计包：纸上账本、策略与结算</option><option value="market">行情包：另含回测所需行情和盘口</option></select></label>
+              <div class="dh-dates"><label for="dh-from">开始日期（北京时间）<input id="dh-from" type="date"></label><label for="dh-to">结束日期（含当天）<input id="dh-to" type="date"></label></div>
+              <fieldset><legend>市场周期</legend><label class="dh-check"><input id="dh-period-5" type="checkbox" checked>5分钟</label><label class="dh-check"><input id="dh-period-15" type="checkbox" checked>15分钟</label></fieldset>
+              <label class="dh-check"><input id="dh-incremental" type="checkbox" checked>只导出上次同范围导出后的新增记录</label>
+              <p class="candidate-note">日期留空表示全部已存记录。首次传输到另一台研究机、丢失上次包或变更接收端时，请取消增量勾选，导出完整包；重复导入会查重。</p>
+              <button type="submit" class="dh-primary" data-dh-mutation>生成数据包</button>
+            </form>
+            <p class="candidate-note">读取现有采集记录，不补采历史缺失项。行情包默认包含5分钟和15分钟独立采集；不包含私钥配置、缓存或整个ArbData。</p>
+            <details class="dh-help"><summary>支持哪些目录？</summary><p>固定读取配置的纸上数据目录，以及数据根目录中的 <code>cross_market_validation</code>、<code>cross_market_validation_15m</code>。不包含Gate旧库、单独下载的历史K线库、实盘V2目录和研究报告。</p></details>
+            <div id="dh-exports" class="dh-downloads"></div>
+          </article>
+          <article class="panel">
+            <h2>2. 导入其他电脑的数据</h2>
+            <form id="dh-import-form" class="dh-form">
+              <label for="dh-file">选择导出的 .arbdata.zip 文件<input id="dh-file" type="file" accept=".zip,.arbdata.zip" required></label>
+              <button type="submit" data-dh-mutation>上传并预览</button>
+            </form>
+            <p class="candidate-note">上传后还不会归集。预览数量包含策略上下文。相同来源、相同记录自动跳过；历史内容冲突时停止导入，避免覆盖。</p>
+            <div id="dh-preview" aria-live="polite"><p class="candidate-note">选择文件后，在这里核对来源、周期与新增记录。</p></div>
+            <div class="dh-actions"><button id="dh-confirm" type="button" class="dh-primary" disabled>确认归集</button><button id="dh-discard" type="button" disabled>放弃预览</button></div>
+          </article>
+        </div>
+        <article class="panel dh-job-panel">
+          <div class="panel-heading"><h2>当前任务</h2><button id="dh-cancel" type="button" disabled>取消任务</button></div>
+          <p id="dh-job" role="status" aria-live="polite">尚无任务。导出、校验和生成目录会在后台执行。</p>
+          <div id="dh-result"></div>
+        </article>
+        <article class="panel">
+          <div class="panel-heading"><h2>3. 查看归集结果</h2><button id="dh-refresh" type="button">刷新统计</button></div>
+          <p class="dh-scope">下表是每台电脑、每个策略版本的累计账本快照，可能包含所选日期以前的收益；不是导出日期内的单独收益。不同电脑的倍投进度分别保留，不相加成一个账户。</p>
+          <p id="dh-summary" class="candidate-note">尚未加载归集统计。</p>
+          <form id="dh-filter-form" class="dh-inline"><label for="dh-source-filter">数据来源<select id="dh-source-filter"><option value="">全部来源</option></select></label><label for="dh-search">策略编号或账户<input id="dh-search" type="search" maxlength="160" placeholder="例如 A5"></label><label for="dh-sizing">金额方式<select id="dh-sizing"><option value="">全部方式</option><option value="fixed">固定金额</option><option value="martin11">11档倍投</option></select></label><button type="submit">应用筛选</button></form>
+          <div class="table-scroll" tabindex="0" aria-label="归集策略累计快照，可横向滚动"><table class="candidate-table dh-table"><thead><tr><th>来源 / 策略</th><th>金额方式</th><th>账本累计收益</th><th>已归1U轮收益</th><th>当前轮已结算收益</th><th>胜 / 负</th><th>最大连亏</th><th>当前档位（原值）</th><th>最大回撤</th><th>快照时间（北京）</th></tr></thead><tbody id="dh-accounts"><tr><td colspan="10">导入数据后显示；当前电脑运行账户请到“策略观察”查看。</td></tr></tbody></table></div>
+          <div id="dh-pagination"></div>
+          <details class="dh-help"><summary>各来源覆盖与回测目录</summary><p class="candidate-note">同一市场被多台电脑采集不等于多份独立样本。生成的目录只用于研究，保留全部原始字段与来源，不接入运行中的纸上账户。</p><div id="dh-sources"></div></details>
+          <details class="dh-help"><summary>导入记录与撤销</summary><p class="candidate-note">撤销只让本次导入退出归集统计。其他导入仍引用的数据继续保留；原始采集文件不会删除。成功归集后自动清理本次上传副本。</p><div id="dh-history"></div></details>
         </article>
       </section>
       <div id="error-banner" class="error-banner" role="alert" hidden></div>

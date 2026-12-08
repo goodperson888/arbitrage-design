@@ -87,6 +87,9 @@ def test_application_copy_from_actual_repository_preserves_sources(tmp_path):
         str(app / "arbitrage-research/src")], cwd=app, text=True)
     assert packaged_hash.strip() == runtime_descriptor()["sourceHash"]
     assert (app / "arbitrage-research/src/arb_research/live/static/inventory.js").is_file()
+    for name in ("data_hub/service.py", "data_hub/registry.py", "data_hub/http.py",
+                 "static/data-hub.js", "static/data-hub.css"):
+        assert (app / "arbitrage-research/src/arb_research/live" / name).is_file()
     # Every Python package and static resource is available at the same path.
     for source, target in distribution.select_files(names):
         assert (app / target).read_bytes() == (ROOT / source).read_bytes()

@@ -55,6 +55,8 @@ jobs:
           arbitrage-research/tests/test_dashboard.py
           arbitrage-research/tests/test_dashboard_combination_sources.py
           arbitrage-research/tests/test_dashboard_live_comparison.py
+          arbitrage-research/tests/test_data_hub.py
+          arbitrage-research/tests/test_dashboard_data_hub.py
           arbitrage-research/tests/test_live_comparison_backend.py
           arbitrage-research/tests/test_live_comparison_integration.py
           arbitrage-research/tests/test_research_kernels.py

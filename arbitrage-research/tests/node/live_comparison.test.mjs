@@ -170,7 +170,7 @@ function navigationView(hash) {
   const nodes = new Map(), events = new Map(), microtasks = [];
   const controls = {
     'tab-original': 'panel-original', 'tab-strategies': 'panel-strategies', 'tab-combinations': 'panel-combinations',
-    'tab-quality': 'panel-quality', 'tab-live-comparison': 'panel-live-comparison', 'tab-inventory': 'panel-inventory', 'tab-candidates': 'panel-candidates',
+    'tab-quality': 'panel-quality', 'tab-live-comparison': 'panel-live-comparison', 'tab-data-hub': 'panel-data-hub', 'tab-inventory': 'panel-inventory', 'tab-candidates': 'panel-candidates',
   };
   const node = (id) => {
     if (!nodes.has(id)) nodes.set(id, { hidden: true, listeners: {}, attrs: { 'aria-controls': controls[id] },
@@ -191,10 +191,10 @@ function navigationView(hash) {
   return { node, location, events };
 }
 
-test('the fifth tab preserves all prior hashes and keyboard navigation', () => {
+test('data hub extends navigation while preserving all prior hashes and keyboard navigation', () => {
   for (const [hash, main, source] of [
     ['#original', 'original'], ['#inventory', 'strategies', 'inventory'], ['#candidates', 'strategies', 'candidates'],
-    ['#strategies', 'strategies', 'inventory'], ['#combinations', 'combinations'], ['#quality', 'quality'], ['#live-comparison', 'live-comparison'],
+    ['#strategies', 'strategies', 'inventory'], ['#combinations', 'combinations'], ['#quality', 'quality'], ['#live-comparison', 'live-comparison'], ['#data-hub', 'data-hub'],
   ]) {
     const view = navigationView(hash);
     assert.equal(view.node(`panel-${main}`).hidden, false, hash);
@@ -203,9 +203,9 @@ test('the fifth tab preserves all prior hashes and keyboard navigation', () => {
   }
   const view = navigationView('#original');
   view.node('tab-original').listeners.keydown({ key: 'End', preventDefault() {} });
-  assert.equal(view.location.hash, '#live-comparison');
-  assert.equal(view.node('tab-live-comparison').focused, true);
-  view.node('tab-live-comparison').listeners.keydown({ key: 'ArrowRight', preventDefault() {} });
+  assert.equal(view.location.hash, '#data-hub');
+  assert.equal(view.node('tab-data-hub').focused, true);
+  view.node('tab-data-hub').listeners.keydown({ key: 'ArrowRight', preventDefault() {} });
   assert.equal(view.location.hash, '#original');
   view.node('tab-quality').listeners.click();
   assert.equal(view.location.hash, '#quality');
