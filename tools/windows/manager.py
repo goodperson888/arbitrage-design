@@ -26,6 +26,7 @@ from arb_research.platform_io import exclusive_lock
 COLLECTORS = ("paper", "cross", "cross15", "gate")
 SERVICES = COLLECTORS + ("realtime", "live")
 PORTS = {"paper": 8765, "live": 8766, "realtime": 8787}
+STARTUP_TIMEOUTS = {"paper": 300, "live": 90, "realtime": 90}
 
 
 def settings_path() -> Path:
@@ -147,17 +148,67 @@ def is_running(directory: Path, name: str) -> bool:
     return False
 
 
+def service_state(directory: Path, name: str) -> dict:
+    try:
+        state = json.loads((control_dir(directory) / f"{name}.json").read_text(encoding="utf-8"))
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def service_port(directory: Path, name: str, state: dict | None = None) -> int | None:
+    state = service_state(directory, name) if state is None else state
+    boot = state.get("boot")
+    if isinstance(boot, str) and len(boot) == 32 and all(c in "0123456789abcdef" for c in boot):
+        ready = control_dir(directory) / f"{name}-{boot}.port"
+        try:
+            port = int(ready.read_text(encoding="ascii"))
+            if 1 <= port <= 65535:
+                return port
+        except (OSError, ValueError):
+            pass
+    port = state.get("port")
+    if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
+        return port
+    return None
+
+
 def service_url(directory: Path, name: str) -> str:
     if name not in PORTS:
         raise ValueError("该服务没有网页，请选择 paper、live 或 realtime")
-    try:
-        state = json.loads((control_dir(directory) / f"{name}.json").read_text(encoding="utf-8"))
-        port = int(state.get("port", PORTS[name]))
-        if not 1 <= port <= 65535:
-            raise ValueError("网页端口无效")
-    except (OSError, ValueError, TypeError):
-        port = PORTS[name]
+    port = service_port(directory, name)
+    if port is None:
+        raise ValueError(f"{name} 尚未报告实际网页端口，请查看启动进度或日志")
     return f"http://127.0.0.1:{port}/"
+
+
+def web_ready(url: str) -> bool:
+    import urllib.request
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=2) as response:
+            return response.status == 200
+    except (OSError, ValueError):
+        return False
+
+
+def request_service_stop(directory: Path, name: str, reason: str) -> None:
+    path = control_dir(directory) / f"{name}.stop"
+    if not path.exists():
+        write_json(path, dict(reason=reason, requestedAt=datetime.now(timezone.utc).isoformat(),
+                              boot=service_state(directory, name).get("boot")))
+
+
+def stop_reason(directory: Path, name: str, boot: str) -> str | None:
+    path = control_dir(directory) / f"{name}.stop"
+    if not path.exists():
+        return None
+    try:
+        request = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(request, dict) and request.get("boot") in (None, boot):
+            return str(request.get("reason") or "收到停止请求")[:1000]
+    except (OSError, ValueError):
+        pass
+    return "收到停止请求（旧版未记录原因）"
 
 
 @contextmanager
@@ -259,6 +310,10 @@ def manager_lock(directory: Path):
 def start_one(config: dict, name: str) -> None:
     directory = Path(config["data_root"])
     if is_running(directory, name):
+        if ((control_dir(directory) / f"{name}.stop").exists()
+                or (name in PORTS and (service_port(directory, name) is None
+                                       or not web_ready(service_url(directory, name))))):
+            raise RuntimeError(f"{name} 后台进程尚未就绪或正在停止；未重复启动。请查看 status 和最新日志")
         print(f"{name} 已运行，不重复启动")
         return
     # Check prerequisites before starting a detached worker.
@@ -271,6 +326,7 @@ def start_one(config: dict, name: str) -> None:
     logs.mkdir(parents=True, exist_ok=True)
     log = logs / f"{name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{boot[:8]}.log"
     env = dict(os.environ, PYTHONUTF8="1", PYTHONUNBUFFERED="1")
+    env["ARB_WORKER_LOG"] = str(log)
     if name in PORTS:
         env["ARB_WEB_READY_FILE"] = str(ready)
     flags = (subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
@@ -279,36 +335,55 @@ def start_one(config: dict, name: str) -> None:
                                     "worker", name, "--boot", boot], cwd=str(ROOT), env=env,
                                    stdout=target, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                    creationflags=flags, start_new_session=os.name != "nt")
-    deadline = time.monotonic() + 25
+    timeout = STARTUP_TIMEOUTS.get(name, 25)
+    started = time.monotonic()
+    deadline = started + timeout
+    next_progress = started
+    print(f"{name} 正在启动，最多等待{timeout}秒；恢复历史账本可能需要较长时间。日志：{log}", flush=True)
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"{name} 启动失败，查看日志：{log}")
+        if stop.exists():
+            raise RuntimeError(f"{name} 启动期间收到停止请求，正在等待后台收尾；日志：{log}")
         if is_running(directory, name):
             if name not in PORTS:
                 time.sleep(0.5)
                 if process.poll() is not None:
                     raise RuntimeError(f"{name} 初始化失败，查看日志：{log}")
+                state_path = control_dir(directory) / f"{name}.json"
+                state = service_state(directory, name)
+                if state.get("boot") != boot or stop.exists():
+                    raise RuntimeError(f"{name} 启动标识变化或收到停止请求；日志：{log}")
+                write_json(state_path, dict(state, status="running",
+                                           readyAt=datetime.now(timezone.utc).isoformat()))
                 break
-            import urllib.request
             try:
                 port = int(ready.read_text(encoding="ascii"))
                 if not 1 <= port <= 65535:
                     raise ValueError("服务返回的端口无效")
-                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
-                        f"http://127.0.0.1:{port}/", timeout=0.5) as response:
-                    if response.status == 200:
-                        state_path = control_dir(directory) / f"{name}.json"
-                        state = json.loads(state_path.read_text(encoding="utf-8"))
-                        if state.get("boot") != boot:
-                            raise RuntimeError("服务启动标识发生变化")
-                        write_json(state_path, dict(state, port=port))
-                        break
+                if web_ready(f"http://127.0.0.1:{port}/"):
+                    state_path = control_dir(directory) / f"{name}.json"
+                    state = service_state(directory, name)
+                    if state.get("boot") != boot:
+                        raise RuntimeError("服务启动标识发生变化")
+                    if process.poll() is not None or stop.exists():
+                        raise RuntimeError(f"{name} 已退出或收到停止请求，未标记启动成功；日志：{log}")
+                    write_json(state_path, dict(state, status="running", port=port,
+                                               readyAt=datetime.now(timezone.utc).isoformat()))
+                    break
             except (OSError, ValueError):
                 pass
+        current = time.monotonic()
+        if current >= next_progress:
+            print(f"{name} 已等待{int(current - started)}秒，正在恢复账户或等待网页响应；尚未判定启动完成。", flush=True)
+            next_progress = current + 5
         time.sleep(0.1)
     else:
-        stop.touch()
-        raise RuntimeError(f"{name} 启动未通过检查，已请求正常停止；日志：{log}")
+        reason = f"启动等候超过{timeout}秒，网页或进程未通过就绪检查"
+        request_service_stop(directory, name, reason)
+        with log.open("a", encoding="utf-8") as target:
+            target.write(f"\n[启动器] {reason}；已请求正常停止，未修改账本。\n")
+        raise RuntimeError(f"{name} {reason}，已请求正常停止；日志：{log}")
     print(f"{name} 已启动；日志：{log}")
     if name in PORTS:
         print(f"页面：{service_url(directory, name)}（默认端口被占用时自动换用空闲端口）")
@@ -319,7 +394,7 @@ def stop_one(directory: Path, name: str, timeout: float = 60) -> bool:
         if not is_running(directory, name) and exited():
             print(f"{name} 已停止")
             return True
-        (control_dir(directory) / f"{name}.stop").touch()
+        request_service_stop(directory, name, "用户请求正常停止")
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if not is_running(directory, name) and exited():
@@ -339,16 +414,20 @@ def worker(config: dict, name: str, boot: str) -> int:
     command, cwd = command_for(name, directory, config.get("proxy", ""), control / f"{name}.stop")
     with exclusive_lock(control / f"{name}.lock"):
         state = {"service": name, "pid": os.getpid(), "boot": boot,
-                 "startedAt": datetime.now(timezone.utc).isoformat(), "status": "running"}
+                 "startedAt": datetime.now(timezone.utc).isoformat(), "status": "starting",
+                 "logFile": os.environ.get("ARB_WORKER_LOG", "")}
         with windows_process_witness(os.getpid()) as (birth, _):
             if birth is not None:
                 state["processCreatedTicks"] = birth
         write_json(control / f"{name}.json", state)
         previous = Path.cwd()
+        exit_code, exit_reason = 0, "程序正常返回"
         try:
             os.chdir(cwd)
             if name == "gate":
-                return subprocess.call(command)
+                exit_code = subprocess.call(command)
+                exit_reason = f"采集子进程返回 {exit_code}"
+                return exit_code
             sys.argv = command
             if command[0] == "-m":
                 sys.argv = [command[1], *command[2:]]
@@ -356,6 +435,14 @@ def worker(config: dict, name: str, boot: str) -> int:
             else:
                 runpy.run_path(command[0], run_name="__main__")
             return 0
+        except SystemExit as exc:
+            exit_code = exc.code if isinstance(exc.code, int) else 0 if exc.code is None else 1
+            exit_reason = f"程序返回 {exit_code}"
+            raise
+        except BaseException as exc:
+            exit_code = 130 if isinstance(exc, KeyboardInterrupt) else 1
+            exit_reason = f"{type(exc).__name__}: {exc}"[:1000]
+            raise
         finally:
             os.chdir(previous)
             if name in PORTS:
@@ -363,7 +450,10 @@ def worker(config: dict, name: str, boot: str) -> int:
                     state["port"] = int(ready.read_text(encoding="ascii"))
                 except (OSError, ValueError):
                     pass
-            state.update(status="stopped", stoppedAt=datetime.now(timezone.utc).isoformat())
+            requested = stop_reason(directory, name, boot)
+            state.update(status="stopped", stoppedAt=datetime.now(timezone.utc).isoformat(),
+                         exitCode=exit_code, stopReason=exit_reason if exit_code else requested or exit_reason)
+            print(f"[启动器] {name} 已停止；退出码={exit_code}；原因：{state['stopReason']}", flush=True)
             write_json(control / f"{name}.json", state)
             if name in PORTS:
                 ready.unlink(missing_ok=True)
@@ -374,15 +464,28 @@ def status(config: dict) -> None:
     print(f"数据目录：{directory}\n代理：{config.get('proxy') or '直连'}")
     for name in SERVICES:
         running = is_running(directory, name)
-        url = f" {service_url(directory, name)}" if name in PORTS else ""
-        print(f"{name:8} {'运行中' if running else '已停止'}{url if running else ''}")
+        state = service_state(directory, name)
+        label, url = "已停止", ""
+        if running:
+            if (control_dir(directory) / f"{name}.stop").exists():
+                label = "正在停止（等待后台收尾）"
+            elif name not in PORTS:
+                label = "后台运行中（联网状态另查行情快照）"
+            elif service_port(directory, name, state) is None:
+                label = "启动中（尚未报告实际端口）"
+            else:
+                url = " " + service_url(directory, name)
+                label = "网页可访问" if web_ready(url.strip()) else "后台存在，但网页未响应"
+        print(f"{name:8} {label}{url}")
+        if not running and state.get("stopReason"):
+            print(f"  最近停止原因：{state['stopReason']}")
     for name, folder in (("paper", "live_monitor"), ("cross", "cross_market_validation"), ("cross15", "cross_market_validation_15m")):
         path = directory / folder / "state/latest.json"
         if path.exists():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 service = data.get("service", {})
-                print(f"  {name} 行情状态={service.get('status', '?')} 更新距今={max(0, time.time()-path.stat().st_mtime):.1f}秒")
+                print(f"  {name} 上次行情快照={service.get('status', '?')} 保存距今={max(0, time.time()-path.stat().st_mtime):.1f}秒")
             except (OSError, ValueError):
                 print(f"  {name} 状态文件更新中，稍后重试")
 
@@ -442,24 +545,41 @@ def main() -> int:
         elif args.action == "doctor":
             doctor(config)
         elif args.action == "open":
-            webbrowser.open(service_url(Path(config["data_root"]), "paper" if args.service == "all" else args.service))
+            directory = Path(config["data_root"])
+            name = "paper" if args.service == "all" else args.service
+            if not is_running(directory, name) or (control_dir(directory) / f"{name}.stop").exists():
+                raise ValueError(f"{name} 已停止或正在停止，请先正常启动")
+            url = service_url(directory, name)
+            if not web_ready(url):
+                raise ValueError(f"{name} 网页尚未响应，请查看启动进度和日志：{url}")
+            webbrowser.open(url)
         else:
             directory = Path(config["data_root"])
             names = (COLLECTORS if args.action == "start" else SERVICES) if args.service == "all" else (args.service,)
-            with manager_lock(directory):
-                if args.action == "start":
+            if args.action == "start":
+                with manager_lock(directory):
+                    cancelled = control_dir(directory) / "startup.cancel"
+                    cancelled.unlink(missing_ok=True)
                     for name in names:
+                        if cancelled.exists():
+                            raise RuntimeError("启动已收到停止请求，未继续启动后续服务")
                         start_one(config, name)
-                else:
-                    # Request every stop first so shutdown runs concurrently.
-                    for name in names:
-                        (control_dir(directory) / f"{name}.stop").touch()
-                    results = [stop_one(directory, name) for name in names]
-                    if not all(results):
-                        return 1
+                        if cancelled.exists():
+                            raise RuntimeError("启动已收到停止请求，未继续启动后续服务")
+                        if launching and name == "paper":
+                            webbrowser.open(service_url(directory, "paper"))
+            else:
+                # Stops must remain available while startup holds its lock.
+                # Request every stop first so shutdown runs concurrently.
+                write_json(control_dir(directory) / "startup.cancel",
+                           dict(requestedAt=datetime.now(timezone.utc).isoformat()))
+                for name in names:
+                    request_service_stop(directory, name, "用户请求正常停止服务")
+                results = [stop_one(directory, name) for name in names]
+                if not all(results):
+                    return 1
             if launching:
                 status(config)
-                webbrowser.open(service_url(directory, "paper"))
         return 0
     except (OSError, ValueError, RuntimeError, EOFError, KeyError) as exc:
         print(f"操作失败：{exc}", file=sys.stderr)

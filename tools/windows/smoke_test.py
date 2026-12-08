@@ -101,6 +101,9 @@ def smoke(root: Path) -> None:
                 server.shutdown()
                 server.server_close()
         # Closed gzip partitions must have trailers and be decompressible.
+        for service in services:
+            final_state = json.loads((data / f"persistent/.control/{service}.json").read_text(encoding="utf-8"))
+            assert final_state["status"] == "stopped" and final_state.get("stopReason"), service
         for path in (data / "persistent").rglob("*.gz"):
             gzip.decompress(path.read_bytes())
         accounts = data / "persistent/live_monitor/candidates/v1/accounts.ndjson"

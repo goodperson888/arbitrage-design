@@ -78,7 +78,9 @@ async def run(args: argparse.Namespace) -> None:
         paper_batches_path=(getattr(args, "paper_batches", None) or
                             ROOT / "configs/research/paper_batches_v1.json"),
     )
+    print("[启动进度] 正在恢复纸上账户和历史账本，保持原账户与累计统计。", flush=True)
     monitor = ResearchPaperMonitor(config)
+    print("[启动进度] 账户恢复完成，正在初始化网页及只读统计。", flush=True)
     dashboard = DashboardServer(
         monitor.get_state,
         args.host,
@@ -105,6 +107,7 @@ async def run(args: argparse.Namespace) -> None:
         async with shutdown_control(monitor.request_stop, getattr(args, "stop_file", None)):
             await monitor.run(duration)
     finally:
+        print("[关闭进度] 正在关闭网页及只读统计。", flush=True)
         dashboard.stop()
 
 

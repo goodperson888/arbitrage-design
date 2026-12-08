@@ -87,10 +87,11 @@ def test_browser_and_status_use_recorded_actual_port(tmp_path, monkeypatch, caps
     manager.write_json(manager.control_dir(data) / "paper.json", {"port": 49321})
     opened = []
     monkeypatch.setattr(manager.webbrowser, "open", opened.append)
+    monkeypatch.setattr(manager, "is_running", lambda _, name: name == "paper")
+    monkeypatch.setattr(manager, "web_ready", lambda _: True)
     monkeypatch.setattr(sys, "argv", ["manager", "open", "paper"])
     assert manager.main() == 0
     assert opened == ["http://127.0.0.1:49321/"]
-    monkeypatch.setattr(manager, "is_running", lambda _, name: name == "paper")
     manager.status(manager.load_settings())
     assert "http://127.0.0.1:49321/" in capsys.readouterr().out
 
