@@ -21,7 +21,15 @@ def test_fast_environment_check_skips_imports_until_file_changes(tmp_path, monke
     module_file.write_text('code')
     monkeypatch.setitem(sys.modules, 'fixture_runtime_module', SimpleNamespace(__file__=str(module_file)))
     imports, commands = [], []
-    monkeypatch.setattr(runtime_setup.importlib, 'import_module', imports.append)
+    original_import = runtime_setup.importlib.import_module
+    def import_dependency(name, package=None):
+        if name in runtime_setup.DEPENDENCIES:
+            imports.append(name)
+            return None
+        # Windows loads timezone resources through importlib too. Mock only
+        # the explicit dependency probes, not the timezone package loader.
+        return original_import(name, package)
+    monkeypatch.setattr(runtime_setup.importlib, 'import_module', import_dependency)
     monkeypatch.setattr(runtime_setup.subprocess, 'run', lambda *args, **kwargs: commands.append(args))
     runtime_setup.check(runtime)
     assert imports == list(runtime_setup.DEPENDENCIES)
