@@ -10,7 +10,7 @@
   const pnl = (v) => `<span class="${v < 0 ? "research-negative" : "research-positive"}">${money(v)}</span>`;
   const storageKey = "arb.combinations.v1.favorites";
   let favorites = {}, source = "inventory", latestState, mode = "reverse", page = 1, pageSize = 30, selected = null, scope = "all", lossPage = 1;
-  let request = 0, busy = false, renderedRows = "", optionsKey = "", lastFetch = 0, debounce;
+  let request = 0, busy = false, queued = false, renderedRows = "", optionsKey = "", lastFetch = 0, debounce;
   const detailVersions = new WeakMap();
   UI.bindFilters("combination", changeFilter);
   $("combination-pagination").innerHTML = UI.pagerMarkup("combination");
@@ -153,9 +153,16 @@
   }
 
   async function refresh(force = false) {
-    if ($("panel-combinations").hidden || (busy && !force)) return;
+    if ($("panel-combinations").hidden) return;
+    if (busy) {
+      // Finish the one active request, then read the latest controls once.
+      // Invalidating its token also prevents an obsolete list starting detail work.
+      if (force) { queued = true; ++request; }
+      return;
+    }
     const token = ++request;
     busy = true;
+    queued = false;
     lastFetch = Date.now();
     try {
       const response = await fetch(`/api/combinations?${params()}`, { cache: "no-store" });
@@ -166,7 +173,10 @@
       await loadDetail(token);
     } catch (error) {
       if (token === request) showError(`组合读取失败：${error.message}。保留上次结果，稍后自动重试。`);
-    } finally { if (token === request) busy = false; }
+    } finally {
+      busy = false;
+      if (queued) { queued = false; refresh(true); }
+    }
   }
 
   function changeFilter() { page = 1; selected = null; scope = "all"; lossPage = 1; refresh(true); }
@@ -177,7 +187,7 @@
     changeFilter();
   }));
   ["sizing", "sort", "rule", "peer", "favorites"].forEach((id) => $("combination-" + id).addEventListener("change", changeFilter));
-  $("combination-search").addEventListener("input", () => { clearTimeout(debounce); debounce = setTimeout(changeFilter, 200); });
+  $("combination-search").addEventListener("input", () => { clearTimeout(debounce); debounce = setTimeout(changeFilter, 300); });
   $("combination-rows").addEventListener("click", (event) => {
     const button = event.target.closest("button");
     if (!button) return;

@@ -7,12 +7,12 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const helpers = require('../../src/arb_research/live/static/inventory.js');
 
-function combinationView() {
+function combinationView({ fetchResponse, timers = {} } = {}) {
   const nodes = new Map(), calls = [], storage = new Map();
   const node = (id) => {
     if (!nodes.has(id)) nodes.set(id, { dataset: {}, listeners: {}, hidden: id === 'panel-combinations', checked: false,
       value: id === 'combination-sizing' ? 'martin11' : id === 'combination-sort' ? 'offsetRate' : '', innerHTML: '', textContent: '',
-      addEventListener(type, handler) { this.listeners[type] = handler; }, querySelectorAll: () => [], contains: () => false });
+      addEventListener(type, handler) { this.listeners[type] = handler; }, querySelectorAll: () => [], querySelector: () => null, contains: () => false });
     return nodes.get(id);
   };
   const contexts = [];
@@ -22,9 +22,14 @@ function combinationView() {
     patch: (target, markup) => { target.innerHTML = markup; },
   } };
   const document = { getElementById: node, querySelectorAll: () => [], activeElement: null };
-  const fetch = async (url) => { calls.push(new URL(url, 'http://localhost')); return { ok: true, json: async () => ({ meta: { status: 'ready' }, rows: [], total: 0 }) }; };
+  const fetch = async (url, options) => {
+    calls.push(new URL(url, 'http://localhost'));
+    if (fetchResponse) return fetchResponse(url, options);
+    return { ok: true, json: async () => ({ meta: { status: 'ready' }, rows: [], total: 0 }) };
+  };
   vm.runInNewContext(readFileSync(new URL('../../src/arb_research/live/static/combinations.js', import.meta.url), 'utf8'), {
-    window, document, fetch, URLSearchParams, console, setInterval() {}, setTimeout, clearTimeout,
+    window, document, fetch, URLSearchParams, console, setInterval() {},
+    setTimeout: timers.setTimeout || setTimeout, clearTimeout: timers.clearTimeout || clearTimeout,
     localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
   });
   return { window, node, calls, storage, contexts };
@@ -63,5 +68,92 @@ test('favorite records retain the original inventory key and are isolated across
   assert.ok(JSON.parse(view.storage.get('arb.combinations.v1.favorites.new-methods-20261206-d300'))['A~B']);
   view.node('combination-source').value = 'new-methods-20261206-d1000'; view.node('combination-source').listeners.change(); favorite();
   assert.ok(JSON.parse(view.storage.get('arb.combinations.v1.favorites.new-methods-20261206-d1000'))['A~B']);
+  await settled();
+});
+
+const response = (total = 0) => ({ ok: true, json: async () => ({ meta: { status: 'ready' }, rows: [], total }) });
+
+test('rapid filter changes keep one active request and only fetch the latest controls next', async () => {
+  const pending = [];
+  const view = combinationView({ fetchResponse: () => new Promise((resolve) => pending.push(resolve)) });
+  view.window.renderCombinations(state);
+  view.node('panel-combinations').hidden = false;
+  view.node('combination-sort').listeners.change();
+  for (const search of ['A', 'AT', 'ATR', 'ATR10']) {
+    view.node('combination-search').value = search;
+    view.node('combination-sort').listeners.change();
+  }
+  view.node('combination-sizing').value = 'fixed';
+  view.node('combination-sizing').listeners.change();
+  assert.equal(view.calls.length, 1);
+  pending.shift()(response(999));
+  await settled();
+  assert.equal(view.calls.length, 2);
+  assert.equal(view.calls[1].searchParams.get('search'), 'ATR10');
+  assert.equal(view.calls[1].searchParams.get('sizing'), 'fixed');
+  assert.doesNotMatch(view.node('combination-count').textContent, /999/);
+  pending.shift()(response(12));
+  await settled();
+  assert.match(view.node('combination-count').textContent, /12组/);
+  assert.equal(view.calls.length, 2);
+});
+
+test('debounced search never piles up requests while the server is busy', async () => {
+  const pending = [], timers = new Map();
+  let nextTimer = 0;
+  const view = combinationView({
+    fetchResponse: () => new Promise((resolve) => pending.push(resolve)),
+    timers: { setTimeout(fn) { timers.set(++nextTimer, fn); return nextTimer; }, clearTimeout(id) { timers.delete(id); } },
+  });
+  view.node('panel-combinations').hidden = false;
+  for (const search of ['A', 'AT', 'ATR', 'ATR10']) {
+    view.node('combination-search').value = search;
+    view.node('combination-search').listeners.input();
+    for (const [id, fn] of timers) { timers.delete(id); fn(); }
+  }
+  assert.equal(view.calls.length, 1);
+  pending.shift()(response());
+  await settled();
+  assert.equal(view.calls.length, 2);
+  assert.equal(view.calls[1].searchParams.get('search'), 'ATR10');
+  pending.shift()(response());
+  await settled();
+});
+
+test('switching batches while busy skips stale results and fetches the latest source', async () => {
+  const pending = [];
+  const view = combinationView({ fetchResponse: () => new Promise((resolve) => pending.push(resolve)) });
+  view.window.renderCombinations(state);
+  view.node('panel-combinations').hidden = false;
+  view.node('combination-sort').listeners.change();
+  for (const delay of [300, 1000]) {
+    view.node('combination-source').value = `new-methods-20261206-d${delay}`;
+    view.node('combination-source').listeners.change();
+  }
+  assert.equal(view.calls.length, 1);
+  pending.shift()({ ok: false, status: 500, json: async () => ({ error: '旧批次错误' }) });
+  await settled();
+  assert.equal(view.calls.length, 2);
+  assert.equal(view.calls[1].searchParams.get('source'), 'new-methods-20261206-d1000');
+  assert.doesNotMatch(view.node('combination-error').textContent, /旧批次错误/);
+  pending.shift()(response(5));
+  await settled();
+  assert.match(view.node('combination-coverage').textContent, /1秒/);
+});
+
+test('leaving the combination panel prevents queued work and a later change resumes normally', async () => {
+  const pending = [];
+  const view = combinationView({ fetchResponse: () => new Promise((resolve) => pending.push(resolve)) });
+  view.node('panel-combinations').hidden = false;
+  view.node('combination-sort').listeners.change();
+  view.node('combination-sort').listeners.change();
+  view.node('panel-combinations').hidden = true;
+  pending.shift()(response());
+  await settled();
+  assert.equal(view.calls.length, 1);
+  view.node('panel-combinations').hidden = false;
+  view.node('combination-sort').listeners.change();
+  assert.equal(view.calls.length, 2);
+  pending.shift()(response());
   await settled();
 });

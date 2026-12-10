@@ -5,7 +5,9 @@ monetary event updates only pairs containing its strategy, within one sizing.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
+from concurrent.futures import Future
+from copy import copy
 from decimal import Decimal as D
 from itertools import combinations
 import json
@@ -215,13 +217,23 @@ class CombinationIndex:
                     return
                 raise ValueError("同场重复结算内容不一致")
             self.settlements += 1
+        unpaired = {}
         for other in self.rules:
             if other == rule:
                 continue
             left, right = sorted((rule, other))
             peer = self.trades[sizing, other].get(market)
-            before = contribution(old, peer) if rule == left else contribution(peer, old)
-            after = contribution(trade, peer) if rule == left else contribution(peer, trade)
+            is_left = rule == left
+            if peer is None:
+                # Most rules abstain in a market. The same one-leg amounts can
+                # be reused for every absent peer on this side of the pair.
+                if is_left not in unpaired:
+                    unpaired[is_left] = ((contribution(old, None), contribution(trade, None)) if is_left
+                        else (contribution(None, old), contribution(None, trade)))
+                before, after = unpaired[is_left]
+            else:
+                before = contribution(old, peer) if is_left else contribution(peer, old)
+                after = contribution(trade, peer) if is_left else contribution(peer, trade)
             key = sizing, left, right
             self.pairs[key].change(before, after)
             self.dirty.add(key)
@@ -278,6 +290,21 @@ class CombinationIndex:
             self.row_cache[sizing, left, right] = r
         self.changed_rows.clear()
         return [self.row_cache[key] for key in self.pairs]
+
+    def detail_view(self, sizing, left, right):
+        """Freeze only two legs while the writer is locked, then calculate outside it.
+
+        Trades are replaced on settlement, never edited in place. Failure-event
+        dictionaries can be updated later and therefore need their own copies.
+        """
+        view = copy(self)
+        keys = [(sizing, rule) for rule in (left, right)]
+        view.trades = {key: dict(self.trades.get(key, {})) for key in keys}
+        view.accounts = {key: dict(self.accounts.get(key, {})) for key in keys}
+        view.account_first = {key: self.account_first[key] for key in keys if key in self.account_first}
+        view.gaps = {key: set(self.gaps.get(key, ())) for key in keys}
+        view.failure_events = {key: [dict(event) for event in self.failure_events.get(key, ())] for key in keys}
+        return view
 
     def detail(self, sizing, left, right, since=0, *, loss_page=1, loss_page_size=50,
                market_page=1, market_page_size=50, curve_limit=400):
@@ -383,6 +410,10 @@ class CombinationIndex:
 
 class CombinationObserver:
     """A separate reader thread; journal replay never runs on the order path."""
+    # Amortize rebuilding thousands of pair rows while bounding detail-copy waits.
+    replay_slice_seconds = .5
+    detail_cache_limit = 16
+
     def __init__(self, journal: Path, definitions, expected_fingerprint=None):
         self.journal = journal
         self.index = CombinationIndex(definitions, expected_fingerprint)
@@ -392,15 +423,49 @@ class CombinationObserver:
         self.status = "waiting"
         self.last_ms = 0
         self.lock = threading.RLock()
+        self.snapshot_lock = threading.Lock()
+        self.detail_lock = threading.Lock()
+        self.detail_cache = OrderedDict()
+        self.revision = 0
         self.reader_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.thread = None
         self.snapshot = self.index.rows()
+        self._publish()
+
+    def _publish(self):
+        """Replace a complete read model; list queries never acquire the writer lock."""
+        published = {}
+        last = self.index.last_us
+        for sizing in ("fixed", "martin11"):
+            rows = tuple(dict(r, observationEndUs=last, lastObservedAtUs=last,
+                observationDays=max(0, (last or 0) - r["observationStartUs"]) / DAY_US,
+                observationSpanDays=max(0, (last or 0) - r["observationStartUs"]) / DAY_US)
+                for r in self.snapshot if r["sizing"] == sizing)
+            meta = dict(version=VERSION, revision=self.revision, status=self.status, error=self.error,
+                fingerprint=self.index.fingerprint, firstUs=self.index.first_us, lastUs=last,
+                sourceBytes=self.offset, events=self.index.events, fills=self.index.fills,
+                settlements=self.index.settlements, updateMs=round(self.last_ms, 2),
+                definitions=len(self.index.rules), totalPairs=len(rows),
+                reversePairs=sum(r["oppositeMarkets"] > 0 for r in rows),
+                exclusivePairs=sum(r["exclusiveMarkets"] > 0 for r in rows),
+                failedPairs=sum((r["failures"] or 0) > 0 for r in rows),
+                failureAccounts=sum(int(a.get("capLossCycles", 0)) > 0
+                    for (s, _), a in self.index.accounts.items() if s == sizing),
+                scope="existing-inventory", batchIds=sorted({batch for r in rows for batch in r["batchIds"]}))
+            published[sizing] = dict(revision=self.revision, rows=rows,
+                pairs={r["id"]: r for r in rows}, meta=meta)
+        with self.snapshot_lock:
+            self.published = published
+
+    def _read(self, sizing):
+        with self.snapshot_lock:
+            return self.published[sizing]
 
     def refresh(self):
-        started = perf_counter()
-        changed = False
         with self.reader_lock:
+            started = perf_counter()
+            changed = False
             try:
                 if not self.journal.exists():
                     return
@@ -412,7 +477,8 @@ class CombinationObserver:
                 with self.lock, self.journal.open("rb") as stream:
                     stream.seek(self.offset)
                     limit = self.offset + 8 * 1024 * 1024
-                    while stream.tell() < limit:
+                    deadline = perf_counter() + self.replay_slice_seconds
+                    while stream.tell() < limit and not self.stop_event.is_set():
                         line = stream.readline(2 * 1024 * 1024)
                         if len(line) == 2 * 1024 * 1024 and not line.endswith(b"\n"):
                             raise ValueError("账本单行超过2MiB，组合观察暂停以避免占用过多内存")
@@ -421,21 +487,34 @@ class CombinationObserver:
                         self.index.consume(json.loads(line))
                         self.offset = stream.tell()
                         changed = True
+                        if perf_counter() >= deadline:
+                            break
                     if changed:
                         self.snapshot = self.index.rows()
+                        self.revision += 1
                     self.error = None
                     self.status = "replaying" if self.offset < stat.st_size else "ready"
+                    if changed:
+                        self.last_ms = (perf_counter() - started) * 1000
+                    previous = self._read("fixed")["meta"]
+                    if changed or previous["status"] != self.status or previous["error"] != self.error:
+                        self._publish()
             except Exception as exc:
-                self.error = f"{type(exc).__name__}: {exc}"
-                self.status = "error"
-            if changed:
-                self.last_ms = (perf_counter() - started) * 1000
+                with self.lock:
+                    self.error = f"{type(exc).__name__}: {exc}"
+                    self.status = "error"
+                    # Preserve the last complete publication if replay fails.
+                    with self.snapshot_lock:
+                        self.published = {s: dict(p, meta=dict(p["meta"],
+                            status=self.status, error=self.error)) for s, p in self.published.items()}
 
     def start(self):
         def run():
             while not self.stop_event.is_set():
+                previous_offset = self.offset
                 self.refresh()
-                self.stop_event.wait(.5 if self.status == "replaying" else 2)
+                delay = .01 if self.offset > previous_offset else .5
+                self.stop_event.wait(delay if self.status == "replaying" else 2)
         self.thread = threading.Thread(target=run, daemon=True, name="combination-observer")
         self.thread.start()
 
@@ -444,36 +523,67 @@ class CombinationObserver:
         if self.thread:
             self.thread.join(timeout=3)
 
+    def _detail(self, sizing, left, right, published, since, **options):
+        def cache_key(state):
+            return (state["revision"], sizing, left, right, since, tuple(sorted(options.items())))
+
+        key = cache_key(published)
+        with self.detail_lock:
+            future = self.detail_cache.get(key)
+            if future is not None:
+                self.detail_cache.move_to_end(key)
+        if future is not None:
+            return published, future.result()
+        # A miss captures a consistent pair and ledger version. Only copying
+        # the two legs holds the writer lock; curves and streaks run outside it.
+        with self.lock:
+            published = self._read(sizing)
+            if self.index.events != published["meta"]["events"]:
+                raise ValueError(self.error or "组合账本尚未完成校验，请等待后台汇总")
+            key = cache_key(published)
+            with self.detail_lock:
+                future = self.detail_cache.get(key)
+                owner = future is None
+                if owner:
+                    future = Future()
+                    self.detail_cache[key] = future
+                    while len(self.detail_cache) > self.detail_cache_limit:
+                        self.detail_cache.popitem(last=False)
+                else:
+                    self.detail_cache.move_to_end(key)
+            if owner:
+                try:
+                    view = self.index.detail_view(sizing, left, right)
+                except Exception as exc:
+                    future.set_exception(exc)
+                    raise
+        if owner:
+            try:
+                future.set_result(view.detail(sizing, left, right, since, **options))
+            except Exception as exc:
+                future.set_exception(exc)
+        return published, future.result()
+
     def query(self, *, sizing="martin11", mode="reverse", sort="offsetRate", search="", rule="", peer="",
               offset=0, limit=30, favorites=None, pair=None, since=0, filters=None, page=None, page_size=None,
               loss_page=1, loss_page_size=50, market_page=1, market_page_size=50, curve_limit=400):
         if sizing not in ("fixed", "martin11") or mode not in ("reverse", "exclusive", "all"):
             raise ValueError("不支持的账本或榜单")
-        with self.lock:
-            rows = [dict(r, observationEndUs=self.index.last_us, lastObservedAtUs=self.index.last_us,
-                observationDays=max(0, (self.index.last_us or 0) - r["observationStartUs"]) / DAY_US,
-                observationSpanDays=max(0, (self.index.last_us or 0) - r["observationStartUs"]) / DAY_US)
-                for r in self.snapshot if r["sizing"] == sizing]
-            meta = dict(version=VERSION, status=self.status, error=self.error, fingerprint=self.index.fingerprint,
-                        firstUs=self.index.first_us, lastUs=self.index.last_us, sourceBytes=self.offset,
-                        events=self.index.events, fills=self.index.fills, settlements=self.index.settlements,
-                        updateMs=round(self.last_ms, 2), definitions=len(self.index.rules), totalPairs=len(rows),
-                        reversePairs=sum(r["oppositeMarkets"] > 0 for r in rows),
-                        exclusivePairs=sum(r["exclusiveMarkets"] > 0 for r in rows),
-                        failedPairs=sum((r["failures"] or 0) > 0 for r in rows),
-                        failureAccounts=sum(int(a.get("capLossCycles", 0)) > 0 for (s, _), a in self.index.accounts.items() if s == sizing),
-                        scope="existing-inventory", batchIds=sorted({batch for r in rows for batch in r["batchIds"]}))
-            if pair:
-                parts = pair.split("~")
-                if len(parts) != 2:
-                    raise ValueError("组合格式不正确")
-                left, right = sorted(parts)
-                result = next((r for r in rows if r["ruleA"] == left and r["ruleB"] == right), None)
-                if result is None:
-                    raise ValueError("未知组合")
-                return dict(meta=meta, pair=result, detail=self.index.detail(sizing, left, right, since,
-                    loss_page=loss_page, loss_page_size=loss_page_size, market_page=market_page,
-                    market_page_size=market_page_size, curve_limit=curve_limit))
+        published = self._read(sizing)
+        if pair:
+            parts = pair.split("~")
+            if len(parts) != 2:
+                raise ValueError("组合格式不正确")
+            left, right = sorted(parts)
+            pair = f"{left}~{right}"
+            if pair not in published["pairs"]:
+                raise ValueError("未知组合")
+            published, detail = self._detail(sizing, left, right, published, since,
+                loss_page=loss_page, loss_page_size=loss_page_size, market_page=market_page,
+                market_page_size=market_page_size, curve_limit=curve_limit)
+            return dict(meta=dict(published["meta"]), pair=dict(published["pairs"][pair]), detail=detail)
+        rows = list(published["rows"])
+        meta = dict(published["meta"])
         if mode == "reverse":
             rows = [r for r in rows if r["oppositeMarkets"]]
         elif mode == "exclusive":
@@ -498,7 +608,8 @@ class CombinationObserver:
         limit = min(100, max(1, int(page_size if page_size is not None else limit)))
         if page is not None:
             selected, paging = paginate(rows, page, limit)
-            return dict(meta=meta, rows=selected, **paging)
+            return dict(meta=meta, rows=[dict(r) for r in selected], **paging)
         offset = max(0, offset)
         return dict(meta=meta, total=len(rows), offset=offset, limit=limit, page=offset // limit + 1,
-                    pageSize=limit, totalPages=max(1, (len(rows) + limit - 1) // limit), rows=rows[offset:offset + limit])
+                    pageSize=limit, totalPages=max(1, (len(rows) + limit - 1) // limit),
+                    rows=[dict(r) for r in rows[offset:offset + limit]])

@@ -1,7 +1,9 @@
 """Loss compensation, sparse participation, exact settlement timing and replay."""
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal as D
 import json
+import threading
 
 import pytest
 
@@ -322,6 +324,7 @@ def test_numeric_and_filters_apply_to_entire_population_before_jump_pagination(t
     observer = CombinationObserver(tmp_path / "absent.ndjson", DEFINITIONS)
     for i, row in enumerate(row for row in observer.snapshot if row["sizing"] == "martin11"):
         row.update(pnl=i + 1, maxDrawdown=i, roiPct=i / 10)
+    observer._publish()
     filters = [dict(field="pnl", op="gte", value=2), dict(field="maxDrawdown", op="lte", value=2)]
     first = observer.query(mode="all", filters=filters, page=1, page_size=1, sort="pnl")
     second = observer.query(mode="all", filters=filters, page=2, page_size=1, sort="pnl")
@@ -364,3 +367,178 @@ def test_zero_net_settlement_remains_the_peak_time_for_later_drawdown():
         index.consume(row)
     detail = index.detail("martin11", "A", "B")
     assert detail["maxDrawdownEvent"] == dict(startTs=30, endTs=60, lossU=1)
+
+
+def test_search_can_read_last_complete_snapshot_while_replay_holds_writer(tmp_path, monkeypatch):
+    journal = tmp_path / "accounts.ndjson"
+    journal.write_text(json.dumps(fill("A", "m")) + "\n")
+    observer = CombinationObserver(journal, DEFINITIONS)
+    entered, release = threading.Event(), threading.Event()
+    consume = observer.index.consume
+
+    def paused(row):
+        entered.set()
+        assert release.wait(3)
+        consume(row)
+
+    monkeypatch.setattr(observer.index, "consume", paused)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replay = pool.submit(observer.refresh)
+        try:
+            assert entered.wait(1)
+            result = pool.submit(observer.query, mode="all", search="策略A").result(timeout=1)
+            assert result["total"] == 2 and result["meta"]["events"] == 0
+            assert all(row["markets"] == 0 for row in result["rows"])
+        finally:
+            release.set()
+            replay.result(timeout=2)
+    assert observer.query(mode="all")["meta"]["events"] == 1
+
+
+def test_detail_is_frozen_cached_and_does_not_block_replay_or_search(tmp_path, monkeypatch):
+    journal = tmp_path / "accounts.ndjson"
+    order = fill("A", "m")
+    journal.write_text(json.dumps(order) + "\n")
+    observer = CombinationObserver(journal, DEFINITIONS)
+    observer.refresh()
+    entered, release = threading.Event(), threading.Event()
+    calculate, calls = CombinationIndex.detail, []
+
+    def paused(view, *args, **kwargs):
+        calls.append(view.last_us)
+        entered.set()
+        assert release.wait(3)
+        return calculate(view, *args, **kwargs)
+
+    monkeypatch.setattr(CombinationIndex, "detail", paused)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(observer.query, pair="A~B")
+        try:
+            assert entered.wait(1)
+            duplicate = pool.submit(observer.query, pair="B~A")
+            with journal.open("a") as stream:
+                stream.write(json.dumps(settle(order)) + "\n")
+            pool.submit(observer.refresh).result(timeout=1)
+            current = pool.submit(observer.query, mode="all").result(timeout=1)
+            assert current["meta"]["events"] == 2
+            assert next(row for row in current["rows"] if row["id"] == "A~B")["pnl"] == 1
+        finally:
+            release.set()
+        old = first.result(timeout=1)
+        other = duplicate.result(timeout=1)
+    assert old["meta"]["events"] == 1 and old["pair"]["pendingMarkets"] == 1
+    assert old["detail"]["pnl"] == 0 and old["detail"]["observationEndUs"] == 10
+    # Depending on scheduling the duplicate can capture either complete revision.
+    assert other["meta"]["lastUs"] == other["detail"]["observationEndUs"]
+    updated = observer.query(pair="A~B")
+    assert updated["meta"]["events"] == 2 and updated["detail"]["pnl"] == 1
+    count = len(calls)
+    assert observer.query(pair="B~A") == updated
+    assert len(calls) == count
+    observer.query(pair="A~B", market_page_size=1)
+    assert len(calls) == count + 1
+
+
+def test_concurrent_detail_requests_share_one_calculation(tmp_path, monkeypatch):
+    observer = CombinationObserver(tmp_path / "absent.ndjson", DEFINITIONS)
+    entered, release = threading.Event(), threading.Event()
+    calculate, calls = CombinationIndex.detail, []
+
+    def paused(view, *args, **kwargs):
+        calls.append(1)
+        entered.set()
+        assert release.wait(3)
+        return calculate(view, *args, **kwargs)
+
+    monkeypatch.setattr(CombinationIndex, "detail", paused)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(observer.query, pair="A~B")
+        try:
+            assert entered.wait(1)
+            second = pool.submit(observer.query, pair="B~A")
+            assert pool.submit(observer.query, mode="all").result(timeout=1)["total"] == 3
+        finally:
+            release.set()
+        assert first.result(timeout=1) == second.result(timeout=1)
+    assert len(calls) == 1
+
+
+def test_small_replay_slices_preserve_same_timestamp_settlements_and_source(tmp_path):
+    journal = tmp_path / "accounts.ndjson"
+    events = []
+    expected = CombinationIndex(DEFINITIONS)
+    for i in range(10):
+        a = fill("A", f"m{i}", cost="8", quantity="16", at=10 + i * 40)
+        b = fill("B", f"m{i}", side="DOWN", cost="8", quantity="16", at=11 + i * 40)
+        events.extend((a, b, settle(a, at=30 + i * 40), settle(b, at=30 + i * 40)))
+    original = "".join(json.dumps(row) + "\n" for row in events).encode()
+    journal.write_bytes(original)
+    observer = CombinationObserver(journal, DEFINITIONS)
+    observer.replay_slice_seconds = 0  # Deterministically split every record.
+    for i, event in enumerate(events):
+        observer.refresh()
+        expected.consume(event)
+        expected_rows = {row["id"]: row for row in expected.rows() if row["sizing"] == "martin11"}
+        result = observer.query(mode="all")
+        assert result["meta"]["events"] == i + 1
+        assert result["meta"]["status"] == ("ready" if i == len(events) - 1 else "replaying")
+        for row in result["rows"]:
+            for field in ("pnl", "maxDrawdown", "currentDrawdown", "maxMarketLoss", "markets", "pendingMarkets"):
+                assert row[field] == expected_rows[row["id"]][field]
+    result = observer.query(pair="A~B")
+    assert result["detail"] == expected.detail("martin11", "A", "B")
+    observer.refresh()
+    assert observer.query(pair="A~B") == result
+    assert observer.offset == len(original) and journal.read_bytes() == original
+
+
+def test_detail_snapshot_copies_mutable_failure_events():
+    index = CombinationIndex(DEFINITIONS)
+    order = fill("A", "m")
+    closed = settle(order, winner="DOWN")
+    closed["account"].update(capLossCycles=1)
+    index.consume(order)
+    index.consume(closed)
+    view = index.detail_view("martin11", "A", "B")
+    before = view.detail("martin11", "A", "B")
+    stopped = dict(closed["account"], failureStopped=True, failureStoppedAtUs=40)
+    index.consume(dict(type="STOPPED", atUs=40, fingerprint="fixture", account=stopped))
+    assert view.detail("martin11", "A", "B") == before
+    assert not before["perLeg"][0]["failureEvents"][0]["stopped"]
+    assert index.detail("martin11", "A", "B")["perLeg"][0]["failureEvents"][0]["stopped"]
+
+
+def test_detail_cache_is_bounded_and_invalidated_by_new_ledger_records(tmp_path):
+    journal = tmp_path / "accounts.ndjson"
+    observer = CombinationObserver(journal, DEFINITIONS)
+    observer.detail_cache_limit = 2
+    for since in range(5):
+        observer.query(pair="A~B", since=since)
+    assert len(observer.detail_cache) == 2
+    original = observer.query(pair="A~B")
+    order = fill("A", "m")
+    journal.write_text("".join(json.dumps(row) + "\n" for row in (order, settle(order))))
+    observer.refresh()
+    result = observer.query(pair="A~B")
+    assert result["meta"]["revision"] > original["meta"]["revision"]
+    assert result["detail"]["pnl"] == 1 and original["detail"]["pnl"] == 0
+
+
+def test_replay_error_keeps_a_consistent_old_publication_and_cached_details(tmp_path):
+    journal = tmp_path / "accounts.ndjson"
+    order = fill("A", "m")
+    journal.write_text(json.dumps(order) + "\n")
+    observer = CombinationObserver(journal, DEFINITIONS)
+    observer.refresh()
+    cached = observer.query(pair="A~B")
+    invalid = fill("C", "other", at=40, quantity="-1")
+    with journal.open("a") as stream:
+        for row in (settle(order), invalid):
+            stream.write(json.dumps(row) + "\n")
+    observer.refresh()
+    result = observer.query(mode="all")
+    assert result["meta"]["status"] == "error" and result["meta"]["events"] == 1
+    assert all(row["pnl"] == 0 for row in result["rows"])
+    assert observer.query(pair="A~B")["detail"] == cached["detail"]
+    with pytest.raises(ValueError, match="无效"):
+        observer.query(pair="A~C")
