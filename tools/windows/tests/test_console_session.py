@@ -59,6 +59,8 @@ def test_registration_and_normal_finish_use_the_same_owned_boot(tmp_path, monkey
     assert stops == [(tmp_path, 'paper')]
     assert json.loads(window.path.read_text())['finished']
     assert spawned[0][0][-2:] == ['--session', str(window.path)]
+    assert Path(spawned[0][1]['cwd']) == Path(session.tempfile.gettempdir())
+    assert Path(spawned[0][1]['cwd']) != tmp_path
 
 
 def test_guardian_waits_for_a_slow_worker_to_publish_state(tmp_path, monkeypatch):

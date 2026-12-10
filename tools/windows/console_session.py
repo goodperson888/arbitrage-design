@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 from uuid import uuid4
 
@@ -41,7 +42,7 @@ class ConsoleSession:
         session_write(self.path, dict(ownerPid=os.getpid(), ownerBirth=owner_birth,
                                     workers={}, finished=False))
         options = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       cwd=str(directory), env=dict(os.environ))
+                       cwd=tempfile.gettempdir(), env=dict(os.environ))
         if os.name == 'nt':
             options['creationflags'] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         else:
