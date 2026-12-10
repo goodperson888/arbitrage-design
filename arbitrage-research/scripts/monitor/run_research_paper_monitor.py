@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from arb_research.live.dashboard import DashboardServer
 from arb_research.live.strategy_monitor import LiveMonitorConfig, ResearchPaperMonitor
 from arb_research.runtime_control import shutdown_control
+from arb_research.live.startup import StartupDashboard
 
 
 def parse_args() -> argparse.Namespace:
@@ -79,36 +80,45 @@ async def run(args: argparse.Namespace) -> None:
                             ROOT / "configs/research/paper_batches_v1.json"),
     )
     print("[启动进度] 正在恢复纸上账户和历史账本，保持原账户与累计统计。", flush=True)
-    monitor = ResearchPaperMonitor(config)
-    print("[启动进度] 账户恢复完成，正在初始化网页及只读统计。", flush=True)
-    dashboard = DashboardServer(
-        monitor.get_state,
-        args.host,
-        args.port,
-        gate_state_path=(data_root or ROOT / "data") / "gate_monitor/state/latest.json",
-        inventory_journal=data_dir / "candidates" / "inventory-v1" / "accounts.ndjson",
-        legacy_journal=data_dir / "candidates" / "v1" / "accounts.ndjson",
-        paper_journals=monitor.paper_batches.journal_sources() if monitor.paper_batches is not None else None,
-        combination_sources=monitor.paper_batches.combination_sources() if monitor.paper_batches is not None else None,
-        data_dir=data_dir,
-        data_root=data_root or ROOT / "data",
-        audit_reports_dir=args.audit_reports_dir,
-    )
-    dashboard.start()
-    monitor.dashboard_url = f"http://{args.host}:{dashboard.port}/"
-    print("Research paper monitor started")
-    print(f"Dashboard: {monitor.dashboard_url}")
-    print(f"Config: {args.config.resolve()}")
-    print(f"Data: {data_dir.resolve()}")
-    print("Paper only: no wallet, private key, or real order endpoint is used")
-
+    startup = StartupDashboard(args.host, args.port)
+    monitor = dashboard = None
+    run_started = False
     try:
+        with startup.reporting():
+            monitor = ResearchPaperMonitor(config)
+        startup.update('账户已恢复，正在初始化页面统计', {})
+        print("[启动进度] 账户恢复完成，正在初始化网页及只读统计。", flush=True)
+        dashboard = DashboardServer(
+            monitor.get_state,
+            args.host,
+            args.port,
+            gate_state_path=(data_root or ROOT / "data") / "gate_monitor/state/latest.json",
+            inventory_journal=data_dir / "candidates" / "inventory-v1" / "accounts.ndjson",
+            legacy_journal=data_dir / "candidates" / "v1" / "accounts.ndjson",
+            paper_journals=monitor.paper_batches.journal_sources() if monitor.paper_batches is not None else None,
+            combination_sources=monitor.paper_batches.combination_sources() if monitor.paper_batches is not None else None,
+            data_dir=data_dir,
+            data_root=data_root or ROOT / "data",
+            audit_reports_dir=args.audit_reports_dir,
+        )
+        dashboard.start(startup=startup)
+        monitor.dashboard_url = f"http://{args.host}:{dashboard.port}/"
+        print("Research paper monitor started")
+        print(f"Dashboard: {monitor.dashboard_url}")
+        print(f"Config: {args.config.resolve()}")
+        print(f"Data: {data_dir.resolve()}")
+        print("Paper only: no wallet, private key, or real order endpoint is used")
         duration = args.duration_hours * 3600 if args.duration_hours else None
         async with shutdown_control(monitor.request_stop, getattr(args, "stop_file", None)):
+            run_started = True
             await monitor.run(duration)
     finally:
         print("[关闭进度] 正在关闭网页及只读统计。", flush=True)
-        dashboard.stop()
+        if dashboard is not None:
+            dashboard.stop()
+        startup.stop()
+        if monitor is not None and not run_started:
+            monitor.close()
 
 
 def main() -> int:

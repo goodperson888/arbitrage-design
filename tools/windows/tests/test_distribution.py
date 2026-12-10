@@ -25,8 +25,14 @@ def test_customer_boundary_excludes_current_and_future_research_documents():
         "arbitrage-research/src/arb_research/new-design.md",
         "arbitrage-research/src/arb_research/docs/design.py",
         "arbitrage-research/src/arb_research/tests/test_new.py",
+        "arbitrage-research/src/arb_research/research/unneeded_research.py",
+        "arbitrage-research/src/arb_research/experiments/new_experiment.py",
         "arbitrage-research/src/arb_research/live/dashboard.py",
         "arbitrage-research/src/arb_research/live/static/monitor.js",
+        "arbitrage-live/src/live_trader/cli.py",
+        "arbitrage-live/config/venue.json",
+        "arbitrage-realtime/web/index.html",
+        "arbitrage-realtime/src/realtime_probability/web.py",
     ]
     selected = dict(distribution.select_files(names))
     assert set(selected) == set(distribution.FILES) | {
@@ -65,9 +71,9 @@ def test_application_copy_from_actual_repository_preserves_sources(tmp_path):
     assert {name for name in actual if name.endswith(".md")} == {"使用说明.md"}
     assert (app / "使用说明.md").read_bytes() == (ROOT / "tools/windows/customer-guide.md").read_bytes()
     assert (ROOT / "00-总设计文档.md").read_bytes() == original
-    for page in ("arbitrage-realtime/web/index.html",
-                 "arbitrage-live/src/live_trader/static/index.html",
-                 "arbitrage-research/src/arb_research/live/static/index.html"):
+    assert not (app / 'arbitrage-live').exists()
+    assert not (app / 'arbitrage-realtime').exists()
+    for page in ("arbitrage-research/src/arb_research/live/static/index.html",):
         assert b"<html" in (app / page).read_bytes().lower()
     # The packaged live inventory is independent of local research outputs.
     import os
@@ -86,6 +92,16 @@ def test_application_copy_from_actual_repository_preserves_sources(tmp_path):
         "import sys; sys.path.insert(0,sys.argv[1]); from arb_research.portable_strategy.bundle import runtime_descriptor; print(runtime_descriptor()['sourceHash'])",
         str(app / "arbitrage-research/src")], cwd=app, text=True)
     assert packaged_hash.strip() == runtime_descriptor()["sourceHash"]
+    # Disable editable-import hooks and the developer checkout entirely: a
+    # missing transitive runtime module must fail here, before packaging.
+    import sysconfig
+    subprocess.run([sys.executable, '-I', '-S', '-c',
+        'import sys; sys.path[:0]=sys.argv[1:]; '
+        'from arb_research.live import dashboard, strategy_monitor, cross_market_validation, book_audit; '
+        'from arb_research.live.candidates import batches; '
+        'from arb_research.live.startup import StartupDashboard',
+        str(app / 'arbitrage-research/src'), sysconfig.get_paths()['purelib']],
+        cwd=app, check=True)
     assert (app / "arbitrage-research/src/arb_research/live/static/inventory.js").is_file()
     for name in ("data_hub/service.py", "data_hub/registry.py", "data_hub/http.py",
                  "static/data-hub.js", "static/data-hub.css"):
@@ -102,7 +118,7 @@ def test_link_source_aborts_before_copying(tmp_path):
         path = source / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("example", encoding="utf-8")
-    link = source / "arbitrage-research/src/arb_research/linked.py"
+    link = source / "arbitrage-research/src/arb_research/live/linked.py"
     link.parent.mkdir(parents=True, exist_ok=True)
     try:
         link.symlink_to(source / "开启.cmd")

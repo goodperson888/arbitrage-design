@@ -141,7 +141,7 @@ class DashboardServer:
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
-    def start(self) -> None:
+    def start(self, startup=None) -> None:
         provider = self.state_provider
         gate_state_path = self.gate_state_path
         combination_observers = self.combination_observers
@@ -155,6 +155,9 @@ class DashboardServer:
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler contract.
+                if self.path == '/api/startup':
+                    self._send(b'{"ready":true}', 'application/json')
+                    return
                 url = urlsplit(self.path)
                 if data_hub_http.get(self, data_hub, url):
                     return
@@ -405,17 +408,24 @@ class DashboardServer:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
-        try:
-            self._server = LocalHTTPServer((self.host, self.port), Handler)
-        except OSError as exc:
-            if exc.errno != errno.EADDRINUSE and getattr(exc, "winerror", None) not in {10048, 10013}:
-                raise
-            self._server = LocalHTTPServer((self.host, 0), Handler)
+        if startup is not None:
+            self._server = startup.server
+            self._server.RequestHandlerClass = Handler
+            self._thread = startup.thread
+            startup.transferred = True
+        else:
+            try:
+                self._server = LocalHTTPServer((self.host, self.port), Handler)
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE and getattr(exc, "winerror", None) not in {10048, 10013}:
+                    raise
+                self._server = LocalHTTPServer((self.host, 0), Handler)
         self.port = self._server.server_address[1]
         if os.environ.get("ARB_WEB_READY_FILE"):
             Path(os.environ["ARB_WEB_READY_FILE"]).write_text(str(self.port), encoding="ascii")
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
+        if startup is None:
+            self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+            self._thread.start()
         for observer in combination_observers.values():
             observer.start()
         for reader in analytics.values():

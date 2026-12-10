@@ -24,10 +24,13 @@ def test_external_data_survives_configuration_and_commands(tmp_path, monkeypatch
     assert str(root / "live_monitor") in paper
     assert "--data-root" in paper
     assert paper[paper.index("--data-root") + 1] == str(root)
-    for service in ("cross", "cross15", "live", "realtime"):
+    for service in ("cross", "cross15"):
         command, _ = manager.command_for(service, root, loaded["proxy"], root / f"{service}.stop")
         assert "--stop-file" in command
         assert not any(str(ROOT / "data") in arg for arg in command)
+    for service in ('live', 'realtime'):
+        with pytest.raises(ValueError, match='未知服务'):
+            manager.command_for(service, root, '', root / 'stop')
     assert ledger.read_bytes() == b"existing account"
 
 

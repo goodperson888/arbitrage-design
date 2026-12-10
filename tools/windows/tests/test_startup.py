@@ -107,6 +107,34 @@ def test_current_boot_port_is_available_before_parent_updates_state(tmp_path):
     assert manager.service_url(tmp_path, "paper") == "http://127.0.0.1:63442/"
 
 
+def test_window_stop_is_scoped_to_generation_and_is_visible_in_status(tmp_path, monkeypatch):
+    control = manager.control_dir(tmp_path)
+    manager.write_json(control / 'paper.json', dict(boot=BOOT, status='running'))
+    manager.request_service_stop(tmp_path, 'paper', 'window closed', expected_boot=BOOT)
+    assert (control / f'paper-{BOOT}.stop').exists()
+    assert not (control / 'paper.stop').exists()
+    assert manager.service_stopping(tmp_path, 'paper')
+    assert manager.stop_reason(tmp_path, 'paper', BOOT) == 'window closed'
+    manager.write_json(control / 'paper.json', dict(boot='later', status='running'))
+    assert not manager.service_stopping(tmp_path, 'paper')
+    manager.request_service_stop(tmp_path, 'paper', 'late guardian', expected_boot=BOOT)
+    assert not (control / 'paper-later.stop').exists()
+
+
+def test_launch_opens_progress_only_once_before_full_readiness(tmp_path, monkeypatch):
+    directory, _, clock = fake_startup(tmp_path, monkeypatch, ready_after=45)
+    original_spawn = manager.subprocess.Popen
+    def spawn(*args, **kwargs):
+        process = original_spawn(*args, **kwargs)
+        clock.ready.with_suffix('.starting').write_text('63442')
+        return process
+    opened = []
+    monkeypatch.setattr(manager.subprocess, 'Popen', spawn)
+    monkeypatch.setattr(manager.webbrowser, 'open', opened.append)
+    assert manager.start_one(dict(data_root=str(directory), _open_startup=True), 'paper')
+    assert opened == ['http://127.0.0.1:63442/']
+
+
 @pytest.mark.parametrize("state", [{}, {"port": 0}, {"port": True}, {"port": "8765"},
                                       {"boot": "../other", "port": 99999}])
 def test_missing_or_invalid_port_never_falls_back_to_preferred_port(tmp_path, state):

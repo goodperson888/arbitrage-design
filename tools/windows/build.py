@@ -79,8 +79,7 @@ def build(destination: Path) -> Path:
             [sys.executable, "-m", "pip", "list", "--path", str(packages), "--format=json"]))
         layout = copy_runtime_packages(packages, runtime / "Lib/site-packages")
     (runtime / "python312._pth").write_text(
-        "python312.zip\n.\nLib/site-packages\n../arbitrage-research/src\n"
-        "../arbitrage-live/src\n../arbitrage-realtime/src\nimport site\n", encoding="utf-8")
+        "python312.zip\n.\nLib/site-packages\n../arbitrage-research/src\nimport site\n", encoding="utf-8")
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     (app / "dependency-lock.json").write_text(json.dumps(lock, indent=2), encoding="utf-8")
     (runtime / "dependency-layout.json").write_text(json.dumps(layout, indent=2), encoding="utf-8")

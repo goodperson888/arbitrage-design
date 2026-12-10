@@ -18,15 +18,16 @@ import webbrowser
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
-for project in ("arbitrage-research", "arbitrage-live", "arbitrage-realtime"):
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+for project in ("arbitrage-research",):
     sys.path.insert(0, str(ROOT / project / "src"))
 
 from arb_research.platform_io import exclusive_lock
 
 COLLECTORS = ("paper", "cross", "cross15", "gate")
-SERVICES = COLLECTORS + ("realtime", "live")
-PORTS = {"paper": 8765, "live": 8766, "realtime": 8787}
-STARTUP_TIMEOUTS = {"paper": 300, "live": 90, "realtime": 90}
+SERVICES = COLLECTORS
+PORTS = {"paper": 8765}
+STARTUP_TIMEOUTS = {"paper": 300}
 
 
 def settings_path() -> Path:
@@ -175,7 +176,7 @@ def service_port(directory: Path, name: str, state: dict | None = None) -> int |
 
 def service_url(directory: Path, name: str) -> str:
     if name not in PORTS:
-        raise ValueError("该服务没有网页，请选择 paper、live 或 realtime")
+        raise ValueError("该服务没有网页，请选择 paper")
     port = service_port(directory, name)
     if port is None:
         raise ValueError(f"{name} 尚未报告实际网页端口，请查看启动进度或日志")
@@ -191,15 +192,23 @@ def web_ready(url: str) -> bool:
         return False
 
 
-def request_service_stop(directory: Path, name: str, reason: str) -> None:
-    path = control_dir(directory) / f"{name}.stop"
-    if not path.exists():
-        write_json(path, dict(reason=reason, requestedAt=datetime.now(timezone.utc).isoformat(),
-                              boot=service_state(directory, name).get("boot")))
+def request_service_stop(directory: Path, name: str, reason: str, *, expected_boot: str | None = None) -> None:
+    state = service_state(directory, name)
+    if expected_boot is not None and state.get('boot') != expected_boot:
+        return
+    boot = expected_boot or state.get('boot')
+    paths = [] if expected_boot is not None else [control_dir(directory) / f'{name}.stop']
+    if boot:
+        paths.append(control_dir(directory) / f'{name}-{boot}.stop')
+    for path in paths:
+        if not path.exists():
+            write_json(path, dict(reason=reason, requestedAt=datetime.now(timezone.utc).isoformat(), boot=boot))
 
 
 def stop_reason(directory: Path, name: str, boot: str) -> str | None:
-    path = control_dir(directory) / f"{name}.stop"
+    path = control_dir(directory) / f"{name}-{boot}.stop"
+    if not path.exists():
+        path = control_dir(directory) / f"{name}.stop"
     if not path.exists():
         return None
     try:
@@ -209,6 +218,12 @@ def stop_reason(directory: Path, name: str, boot: str) -> str | None:
     except (OSError, ValueError):
         pass
     return "收到停止请求（旧版未记录原因）"
+
+
+def service_stopping(directory: Path, name: str) -> bool:
+    boot = service_state(directory, name).get('boot')
+    return ((control_dir(directory) / f'{name}.stop').exists()
+            or bool(boot and (control_dir(directory) / f'{name}-{boot}.stop').exists()))
 
 
 @contextmanager
@@ -285,15 +300,6 @@ def command_for(name: str, directory: Path, proxy: str, stop: Path) -> tuple[lis
         if os.environ.get("ARB_GATE_WS_URL"):
             command += ["--websocket-url", os.environ["ARB_GATE_WS_URL"]]
         return command, research
-    if name == "realtime":
-        command = ["-m", "realtime_probability.web", "--port", str(PORTS[name]), "--history-path", str(directory / "realtime/facts.ndjson"), *common]
-        if proxy:
-            command += ["--proxy", proxy]
-        return command, ROOT / "arbitrage-realtime"
-    if name == "live":
-        # Starts the management UI only. Trading still requires the existing
-        # explicit UI action, credentials and complete preflight.
-        return ["-m", "live_trader.cli", "dashboard", "--port", str(PORTS[name]), "--data-dir", str(directory / "live_trading"), *common], ROOT / "arbitrage-live"
     raise ValueError(f"未知服务：{name}")
 
 
@@ -307,21 +313,26 @@ def manager_lock(directory: Path):
         yield
 
 
-def start_one(config: dict, name: str) -> None:
+def start_one(config: dict, name: str) -> bool:
     directory = Path(config["data_root"])
     if is_running(directory, name):
-        if ((control_dir(directory) / f"{name}.stop").exists()
+        if (service_stopping(directory, name)
                 or (name in PORTS and (service_port(directory, name) is None
                                        or not web_ready(service_url(directory, name))))):
             raise RuntimeError(f"{name} 后台进程尚未就绪或正在停止；未重复启动。请查看 status 和最新日志")
         print(f"{name} 已运行，不重复启动")
-        return
+        return False
     # Check prerequisites before starting a detached worker.
     command_for(name, directory, config.get("proxy", ""), control_dir(directory) / f"{name}.stop")
     stop = control_dir(directory) / f"{name}.stop"
     stop.unlink(missing_ok=True)
     boot = uuid4().hex
+    boot_stop = control_dir(directory) / f'{name}-{boot}.stop'
     ready = control_dir(directory) / f"{name}-{boot}.port"
+    starting = control_dir(directory) / f"{name}-{boot}.starting"
+    if config.get('_window_session'):
+        from console_session import register_worker
+        register_worker(Path(config['_window_session']), name, boot)
     logs = directory / "launcher_logs"
     logs.mkdir(parents=True, exist_ok=True)
     log = logs / f"{name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{boot[:8]}.log"
@@ -329,6 +340,7 @@ def start_one(config: dict, name: str) -> None:
     env["ARB_WORKER_LOG"] = str(log)
     if name in PORTS:
         env["ARB_WEB_READY_FILE"] = str(ready)
+        env["ARB_WEB_STARTING_FILE"] = str(starting)
     flags = (subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
     with log.open("ab") as target:
         process = subprocess.Popen([sys.executable, "-X", "utf8", "-u", str(Path(__file__).resolve()),
@@ -339,11 +351,12 @@ def start_one(config: dict, name: str) -> None:
     started = time.monotonic()
     deadline = started + timeout
     next_progress = started
+    progress_opened = False
     print(f"{name} 正在启动，最多等待{timeout}秒；恢复历史账本可能需要较长时间。日志：{log}", flush=True)
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"{name} 启动失败，查看日志：{log}")
-        if stop.exists():
+        if stop.exists() or boot_stop.exists():
             raise RuntimeError(f"{name} 启动期间收到停止请求，正在等待后台收尾；日志：{log}")
         if is_running(directory, name):
             if name not in PORTS:
@@ -352,12 +365,17 @@ def start_one(config: dict, name: str) -> None:
                     raise RuntimeError(f"{name} 初始化失败，查看日志：{log}")
                 state_path = control_dir(directory) / f"{name}.json"
                 state = service_state(directory, name)
-                if state.get("boot") != boot or stop.exists():
+                if state.get("boot") != boot or stop.exists() or boot_stop.exists():
                     raise RuntimeError(f"{name} 启动标识变化或收到停止请求；日志：{log}")
                 write_json(state_path, dict(state, status="running",
                                            readyAt=datetime.now(timezone.utc).isoformat()))
                 break
             try:
+                if not progress_opened and config.get('_open_startup') and starting.exists():
+                    progress_port = int(starting.read_text(encoding='ascii'))
+                    if 1 <= progress_port <= 65535:
+                        webbrowser.open(f'http://127.0.0.1:{progress_port}/')
+                        progress_opened = True
                 port = int(ready.read_text(encoding="ascii"))
                 if not 1 <= port <= 65535:
                     raise ValueError("服务返回的端口无效")
@@ -366,7 +384,7 @@ def start_one(config: dict, name: str) -> None:
                     state = service_state(directory, name)
                     if state.get("boot") != boot:
                         raise RuntimeError("服务启动标识发生变化")
-                    if process.poll() is not None or stop.exists():
+                    if process.poll() is not None or stop.exists() or boot_stop.exists():
                         raise RuntimeError(f"{name} 已退出或收到停止请求，未标记启动成功；日志：{log}")
                     write_json(state_path, dict(state, status="running", port=port,
                                                readyAt=datetime.now(timezone.utc).isoformat()))
@@ -387,16 +405,19 @@ def start_one(config: dict, name: str) -> None:
     print(f"{name} 已启动；日志：{log}")
     if name in PORTS:
         print(f"页面：{service_url(directory, name)}（默认端口被占用时自动换用空闲端口）")
+    return progress_opened
 
 
-def stop_one(directory: Path, name: str, timeout: float = 60) -> bool:
+def stop_one(directory: Path, name: str, timeout: float = 60, *, expected_boot: str | None = None) -> bool:
     with worker_exit_witness(directory, name) as exited:
         if not is_running(directory, name) and exited():
             print(f"{name} 已停止")
             return True
-        request_service_stop(directory, name, "用户请求正常停止")
+        request_service_stop(directory, name, "用户请求正常停止", expected_boot=expected_boot)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            if expected_boot is not None and service_state(directory, name).get('boot') != expected_boot:
+                return True
             if not is_running(directory, name) and exited():
                 print(f"{name} 已正常停止，数据保留")
                 return True
@@ -411,7 +432,7 @@ def worker(config: dict, name: str, boot: str) -> int:
     ready = control / f"{name}-{boot}.port"
     if name in PORTS:
         os.environ["ARB_WEB_READY_FILE"] = str(ready)
-    command, cwd = command_for(name, directory, config.get("proxy", ""), control / f"{name}.stop")
+    command, cwd = command_for(name, directory, config.get("proxy", ""), control / f"{name}-{boot}.stop")
     with exclusive_lock(control / f"{name}.lock"):
         state = {"service": name, "pid": os.getpid(), "boot": boot,
                  "startedAt": datetime.now(timezone.utc).isoformat(), "status": "starting",
@@ -457,6 +478,7 @@ def worker(config: dict, name: str, boot: str) -> int:
             write_json(control / f"{name}.json", state)
             if name in PORTS:
                 ready.unlink(missing_ok=True)
+                (control / f'{name}-{boot}.starting').unlink(missing_ok=True)
 
 
 def status(config: dict) -> None:
@@ -467,7 +489,7 @@ def status(config: dict) -> None:
         state = service_state(directory, name)
         label, url = "已停止", ""
         if running:
-            if (control_dir(directory) / f"{name}.stop").exists():
+            if service_stopping(directory, name):
                 label = "正在停止（等待后台收尾）"
             elif name not in PORTS:
                 label = "后台运行中（联网状态另查行情快照）"
@@ -492,7 +514,7 @@ def status(config: dict) -> None:
 
 def doctor(config: dict) -> None:
     import importlib
-    for name in ("httpx", "requests", "websockets", "python_socks", "pyarrow", "tzdata", "py_clob_client_v2", "eth_account"):
+    for name in ("httpx", "requests", "websockets", "python_socks", "pyarrow", "tzdata"):
         importlib.import_module(name)
         print(f"依赖正常：{name}")
     from zoneinfo import ZoneInfo
@@ -504,13 +526,16 @@ def doctor(config: dict) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Arbitrage Design Windows 便携版管理器")
-    parser.add_argument("action", choices=("launch", "configure", "start", "stop", "status", "doctor", "open", "worker", "audit-data"))
+    parser.add_argument("action", choices=("launch", "configure", "start", "stop", "status", "doctor", "open", "worker", "audit-data", "watch-window"))
     parser.add_argument("service", nargs="?", choices=SERVICES + ("all",), default="all")
     parser.add_argument("--boot", default="")
+    parser.add_argument("--session", type=Path)
+    parser.add_argument('--window', action='store_true', help='Keep this console as owner of newly started workers')
     parser.add_argument("--output-dir", type=Path, help="New directory for an offline paper audit report")
     parser.add_argument("--start", help="First audit date (Asia/Shanghai, YYYY-MM-DD)")
     parser.add_argument("--end", help="Last audit date (Asia/Shanghai, YYYY-MM-DD)")
     args = parser.parse_args()
+    window = None
     try:
         if args.action == "configure":
             configure()
@@ -521,6 +546,11 @@ def main() -> int:
         if args.action == "launch" and not settings_path().exists():
             configure()
         config = load_settings(create_data=False) if args.action == "audit-data" else load_settings()
+        if args.action == 'watch-window':
+            from console_session import watch_window
+            watch_window(args.session, Path(config['data_root']), process_witness=windows_process_witness,
+                         service_state=service_state, request_stop=request_service_stop, is_running=is_running)
+            return 0
         if args.action == "audit-data":
             from arb_research.live.book_audit import main as audit_main
             data_root = Path(config["data_root"])
@@ -536,7 +566,14 @@ def main() -> int:
         launching = args.action == "launch"
         if launching:
             config = check_local_proxy(config)
-            doctor(config)
+            # PowerShell already validated the runtime. Avoid loading all
+            # native libraries twice before any worker starts.
+            config['_open_startup'] = True
+            if os.name == 'nt' and args.window and os.environ.get('ARB_NO_PAUSE') != '1':
+                from console_session import ConsoleSession
+                with windows_process_witness(os.getpid()) as (birth, _):
+                    window = ConsoleSession(Path(config['data_root']), Path(__file__).resolve(), owner_birth=birth)
+                config['_window_session'] = str(window.path)
             args.action = "start"
         if args.action == "worker":
             return worker(config, args.service, args.boot)
@@ -547,7 +584,7 @@ def main() -> int:
         elif args.action == "open":
             directory = Path(config["data_root"])
             name = "paper" if args.service == "all" else args.service
-            if not is_running(directory, name) or (control_dir(directory) / f"{name}.stop").exists():
+            if not is_running(directory, name) or service_stopping(directory, name):
                 raise ValueError(f"{name} 已停止或正在停止，请先正常启动")
             url = service_url(directory, name)
             if not web_ready(url):
@@ -563,10 +600,10 @@ def main() -> int:
                     for name in names:
                         if cancelled.exists():
                             raise RuntimeError("启动已收到停止请求，未继续启动后续服务")
-                        start_one(config, name)
+                        progress_opened = start_one(config, name)
                         if cancelled.exists():
                             raise RuntimeError("启动已收到停止请求，未继续启动后续服务")
-                        if launching and name == "paper":
+                        if launching and name == "paper" and not progress_opened:
                             webbrowser.open(service_url(directory, "paper"))
             else:
                 # Stops must remain available while startup holds its lock.
@@ -580,10 +617,15 @@ def main() -> int:
                     return 1
             if launching:
                 status(config)
+                if window is not None:
+                    input('服务运行中：保留此窗口。按回车停止，或关闭此窗口自动停止。\n')
         return 0
-    except (OSError, ValueError, RuntimeError, EOFError, KeyError) as exc:
+    except (OSError, ValueError, RuntimeError, EOFError, KeyError, KeyboardInterrupt) as exc:
         print(f"操作失败：{exc}", file=sys.stderr)
         return 1
+    finally:
+        if window is not None:
+            window.finish(Path(config['data_root']), service_state, request_service_stop, stop_one)
 
 
 if __name__ == "__main__":

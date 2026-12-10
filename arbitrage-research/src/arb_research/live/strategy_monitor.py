@@ -21,6 +21,7 @@ from .log_storage import COMPRESSED_PAPER_STREAMS, disk_space_state, partition_l
 from .price_history import PriceHistory
 from .book_update_policy import decide_book_update, source_timestamp_us
 from .quality_events import BookQualityRecorder
+from .startup import report_startup
 
 
 GAMMA_URL = "https://gamma-api.polymarket.com"
@@ -170,7 +171,9 @@ class PaperLedger:
         self.positions: dict[str, dict[str, Any]] = {}
         self.closed: list[dict[str, Any]] = []
         self.recent_events: list[dict[str, Any]] = []
+        report_startup('恢复原策略成交记录')
         self._load()
+        report_startup('原策略成交记录恢复完成', closedTrades=len(self.closed))
 
     def _load(self) -> None:
         paper_dir = self.data_dir / "paper"

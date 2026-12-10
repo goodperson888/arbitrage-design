@@ -11,6 +11,7 @@ FILES = {
         "开启.cmd", "停止.cmd", "校对纸上数据.cmd",
         "tools/windows/Arbitrage.cmd", "tools/windows/launch.ps1",
         "tools/windows/manager.py", "tools/windows/runtime_setup.py",
+        "tools/windows/console_session.py",
         "tools/windows/package_layout.py", "tools/windows/requirements.txt",
         "tools/windows/runtime-spec.json", "tools/windows/verify_runtime.py",
         "arbitrage-research/scripts/monitor/run_research_paper_monitor.py",
@@ -27,20 +28,24 @@ FILES = {
         "arbitrage-research/src/arb_research/live/static/vendor/echarts-LICENSE.txt",
         "arbitrage-research/configs/research/cross_market_5m_validation_v1.json",
         "arbitrage-research/configs/research/cross_market_15m_validation_v1.json",
-        "arbitrage-live/config/live.env.example",
-        "arbitrage-live/config/recording_policy.json",
-        "arbitrage-live/config/risk_limits.json",
-        "arbitrage-live/config/strategy_down_spot5m_v1.json",
-        "arbitrage-live/config/venue.json",
-        "arbitrage-realtime/config/realtime.json",
-        "arbitrage-realtime/web/index.html",
     )
 }
 FILES["tools/windows/customer-guide.md"] = "使用说明.md"
+# Shared transitive imports of the monitor, depth simulator and collectors.
+# No broad package-root rule: new offline research stays out automatically.
+for module in (
+    '__init__', 'backtest', 'clock_diagnostics', 'fees', 'io', 'market_clock',
+    'models', 'orderbook', 'platform_io', 'runtime_control', 'strategy',
+    'cross_market/__init__', 'cross_market/collectors', 'cross_market/state',
+    'experiments/__init__', 'experiments/candidate_stress',
+    'experiments/experiment_config', 'experiments/experiment_manager',
+    'experiments/experiment_result', 'experiments/orderbook_depth', 'experiments/parameter_sweep',
+):
+    name = f'arbitrage-research/src/arb_research/{module}.py'
+    FILES[name] = name
 SOURCE_ROOTS = tuple(PurePosixPath(name) for name in (
-    "arbitrage-research/src/arb_research",
-    "arbitrage-live/src/live_trader",
-    "arbitrage-realtime/src/realtime_probability",
+    "arbitrage-research/src/arb_research/live",
+    "arbitrage-research/src/arb_research/portable_strategy",
 ))
 SOURCE_SUFFIXES = {".py", ".html", ".css", ".js"}
 FORBIDDEN_PARTS = {

@@ -6,5 +6,3 @@ websockets==17.4
 python-socks[asyncio]==3.2.2
 pyarrow==26.0.1
 tzdata==2026.6
-py-clob-client-v2==1.2.2
-eth-account==0.14.0

@@ -27,7 +27,7 @@ function Read-DownloadProxy {
 function Test-Runtime {
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $python
-    $info.Arguments = '-X utf8 "' + $checker + '" check "' + $runtime + '"'
+    $info.Arguments = '-X utf8 "' + $checker + '" check-fast "' + $runtime + '"'
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
@@ -116,7 +116,7 @@ try {
             foreach ($name in @('node.exe', 'LICENSE')) {
                 Move-Item -LiteralPath (Join-Path (Join-Path $stage 'node') ($spec.node.prefix + $name)) -Destination (Join-Path $nodeTarget $name)
             }
-            $pth = "python312.zip`n.`nLib/site-packages`n../arbitrage-research/src`n../arbitrage-live/src`n../arbitrage-realtime/src`nimport site`n"
+            $pth = "python312.zip`n.`nLib/site-packages`n../arbitrage-research/src`nimport site`n"
             [IO.File]::WriteAllText((Join-Path $stagedRuntime 'python312._pth'), $pth, (New-Object Text.UTF8Encoding($false)))
             $stagedPython = Join-Path $stagedRuntime 'python.exe'
             & $stagedPython -X utf8 -u $checker install $stagedRuntime $stage
@@ -133,6 +133,9 @@ try {
         }
     }
     if (-not (Test-Path -LiteralPath $python)) { throw '运行环境缺失，请使用完整包自带的运行环境或先完成安装；只读校对和停止操作不会安装软件。' }
+    # The window owner remains alive while collecting. Setup is complete;
+    # the manager's own lock serializes service startup from here onward.
+    if ($setupLock) { $setupLock.Dispose(); $setupLock = $null }
     & $python -X utf8 -u (Join-Path $PSScriptRoot 'manager.py') @ManagerArgs
     $result = $LASTEXITCODE
 } catch {

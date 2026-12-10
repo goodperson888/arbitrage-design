@@ -22,6 +22,7 @@ from uuid import uuid4
 from ..log_storage import partition_lock
 from .governance import failure_stop, metadata, public_account
 from ..execution_quality import execution_evidence
+from ..journal_resume import JournalResume
 from ...portable_strategy.liquidity import buy_budget, fresh
 
 SECOND = 1_000_000
@@ -114,29 +115,28 @@ class CandidateEngine:
                         side: {"wins": 0, "losses": 0, "pnl": "0"} for side in ("UP", "DOWN")},
                     "maxBudget": "0", "rejections": {}}
         restored = set()
+        self._resume = JournalResume(self.journal, f'legacy-v1:{FINGERPRINT}:{LEGACY_FINGERPRINT}')
         try:
             if self.journal.exists():
-                with self.journal.open() as source:
-                    for line in source:
-                        # A truncated/corrupt journal fails closed; never silently reset money.
-                        row = json.loads(line)
-                        if row["fingerprint"] not in (FINGERPRINT, LEGACY_FINGERPRINT):
-                            raise ValueError("候选账本版本不匹配；请使用新版本目录，不能混入旧统计")
-                        self.first_us = min(self.first_us, row["atUs"])
-                        if "account" in row:
-                            a = row["account"]
-                            if a["id"] not in self.accounts or (
-                                row["fingerprint"] == LEGACY_FINGERPRINT
-                                and a["rule"] not in {r[0] for r in LEGACY_RULES}
-                            ):
-                                raise ValueError("候选账户不属于已知冻结规则")
-                            self.accounts[a["id"]] = a
-                            restored.add(a["id"])
-                        if "coverage" in row:
-                            self.coverage = row["coverage"]
-                        if row["type"] != "OBSERVATION":
-                            self.recent.append({k: v for k, v in row.items() if k != "account"})
-                            self.recent = self.recent[-80:]
+                for row in self._resume.rows():
+                    # A truncated/corrupt journal fails closed; never silently reset money.
+                    if row["fingerprint"] not in (FINGERPRINT, LEGACY_FINGERPRINT):
+                        raise ValueError("候选账本版本不匹配；请使用新版本目录，不能混入旧统计")
+                    self.first_us = min(self.first_us, row["atUs"])
+                    if "account" in row:
+                        a = row["account"]
+                        if a["id"] not in self.accounts or (
+                            row["fingerprint"] == LEGACY_FINGERPRINT
+                            and a["rule"] not in {r[0] for r in LEGACY_RULES}
+                        ):
+                            raise ValueError("候选账户不属于已知冻结规则")
+                        self.accounts[a["id"]] = a
+                        restored.add(a["id"])
+                    if "coverage" in row:
+                        self.coverage = row["coverage"]
+                    if row["type"] != "OBSERVATION":
+                        self.recent.append({k: v for k, v in row.items() if k != "account"})
+                        self.recent = self.recent[-80:]
             for a in self.accounts.values():
                 if a["id"] not in restored or "startedUs" not in a:
                     a["startedUs"] = self.first_us if a["rule"] in {r[0] for r in LEGACY_RULES} else started_us
@@ -147,6 +147,8 @@ class CandidateEngine:
             raise
         self.public_state = self.state()
         self._ready = True
+        self._resume.validated = True
+        self._resume.save(force=True)
 
     def _append(self, kind: str, now: int, account=None, **details):
         row = {"type": kind, "atUs": now, "fingerprint": FINGERPRINT, **details}
@@ -176,11 +178,15 @@ class CandidateEngine:
             row["accountId"] = account["id"]
             row["account"] = account
         # Called by the sole worker, off the market-data event loop.
-        with self.journal.open("a", encoding="utf-8") as target:
-            target.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+        with self.journal.open("ab") as target:
+            encoded = (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode('utf-8')
+            offset = target.tell()
+            target.write(encoded)
             target.flush()
             if account is not None:
                 os.fsync(target.fileno())
+        self._resume.note(row, offset, encoded)
+        self._resume.save()
         if account is not None:
             self.accounts[account["id"]] = account
         if kind != "OBSERVATION":
@@ -210,6 +216,7 @@ class CandidateEngine:
             try:
                 if self._ready and not self._writer_lock.closed:
                     self._append("COVERAGE", self._last_tick_us, coverage=dict(self.coverage))
+                    self._resume.save(force=True)
             finally:
                 try:
                     self._close_observations()

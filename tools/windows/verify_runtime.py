@@ -11,8 +11,8 @@ def verify() -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
     from arb_research.live import strategy_monitor, cross_market_validation
-    from live_trader import dashboard
-    from realtime_probability import web
+    for module in ("py_clob_client_v2", "eth_account", "live_trader", "realtime_probability"):
+        assert importlib.util.find_spec(module) is None, f"Unneeded trading module bundled: {module}"
     # Real Arrow buffers, native compression and Parquet read/write, without
     # NumPy or Arrow's test fixtures/compilation headers.
     with tempfile.TemporaryDirectory() as temporary:

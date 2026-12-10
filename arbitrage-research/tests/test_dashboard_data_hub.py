@@ -49,7 +49,7 @@ def test_monitor_entrypoint_passes_data_root_to_dashboard_only(tmp_path, monkeyp
         def __init__(self, *args, **kwargs):
             captured["dashboard"] = kwargs
 
-        def start(self):
+        def start(self, startup=None):
             pass
 
         def stop(self):

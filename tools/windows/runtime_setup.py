@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,15 +16,54 @@ from package_layout import copy_runtime_packages
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPENDENCIES = ("httpx", "requests", "websockets", "python_socks", "pyarrow",
-                "tzdata", "py_clob_client_v2", "eth_account")
+                "tzdata")
 
 
-def check(runtime: Path) -> None:
+def _signature(path):
+    info = path.stat()
+    return [info.st_size, info.st_mtime_ns]
+
+
+def check(runtime: Path, *, fast=False) -> None:
+    marker = runtime / 'startup-check-v1.json'
+    requirements = ROOT / 'tools/windows/requirements.txt'
+    model = hashlib.sha256(requirements.read_bytes()).hexdigest()
+    if fast:
+        try:
+            state = json.loads(marker.read_text(encoding='utf-8'))
+            if (state['version'] == 1 and state['requirements'] == model
+                    and state['python'] == _signature(runtime / 'python.exe')
+                    and state['node'] == _signature(runtime / 'node/node.exe')
+                    and state['files'] and all(_signature(runtime / name) == sig
+                                              for name, sig in state['files'].items())):
+                print('运行环境已验证，复用检查结果')
+                return
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
     for name in DEPENDENCIES:
         importlib.import_module(name)
     from zoneinfo import ZoneInfo
     ZoneInfo("Asia/Shanghai")
     subprocess.run([str(runtime / "node/node.exe"), "--version"], check=True, stdout=subprocess.DEVNULL)
+    files = {}
+    for module in list(sys.modules.values()):
+        file = getattr(module, '__file__', None)
+        if file:
+            path = Path(file)
+            try:
+                relative = path.relative_to(runtime)
+            except ValueError:
+                continue
+            if path.is_file():
+                files[relative.as_posix()] = _signature(path)
+    try:
+        temporary = marker.with_suffix('.json.tmp')
+        temporary.write_text(json.dumps(dict(version=1, requirements=model,
+            python=_signature(runtime / 'python.exe'), node=_signature(runtime / 'node/node.exe'), files=files)),
+            encoding='utf-8')
+        temporary.replace(marker)
+    except OSError:
+        pass  # A read-only installation can still run after the full check.
 
 
 def ensure_idle() -> None:
@@ -58,13 +98,13 @@ def install(runtime: Path, downloads: Path) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("check", "install", "idle"))
+    parser.add_argument("action", choices=("check", "check-fast", "install", "idle"))
     parser.add_argument("runtime", type=Path)
     parser.add_argument("downloads", type=Path, nargs="?")
     args = parser.parse_args()
     try:
-        if args.action == "check":
-            check(args.runtime)
+        if args.action in {"check", "check-fast"}:
+            check(args.runtime, fast=args.action == 'check-fast')
         elif args.action == "idle":
             ensure_idle()
         else:

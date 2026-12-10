@@ -20,6 +20,7 @@ from ...portable_strategy.liquidity import book_allowed, price_cap
 from ...portable_strategy.runtime import probe as portable_probe, decide as portable_decide
 from .governance import failure_stop, metadata, public_account
 from ..execution_quality import execution_evidence
+from ..journal_resume import JournalResume
 
 REGISTRY = json.loads(Path(__file__).with_name('inventory_registry.json').read_text(encoding='utf-8'))
 MODEL = dict(version=REGISTRY['version'], orderDelayMs=300, maxAgeMs=2000,
@@ -60,31 +61,30 @@ class InventoryEngine:
         self.observation_lock = None
         self.observation_feature_key = None
         self.closed = False
+        self._resume = JournalResume(self.journal, f'inventory-v1:{self.account_namespace}:{self.fingerprint}')
         try:
             for spec in self.specs.values():
                 for sizing in ('fixed', 'martin11'):
                     a = self._new_account(spec, sizing, started_us)
                     self.accounts[a['id']] = a
             if self.journal.exists():
-                with self.journal.open(encoding='utf-8') as stream:
-                    for line in stream:
-                        row = json.loads(line)
-                        if row['fingerprint'] != self.fingerprint:
-                            raise ValueError('新增候选规则指纹不匹配，保留原账本并暂停')
-                        if 'account' in row:
-                            a = row['account']
-                            if a['id'] not in self.accounts:
-                                raise ValueError('未知新增候选账户')
-                            self.accounts[a['id']] = a
-                        if row['type'] == 'CHECKPOINT':
-                            self.last_market = row['market']
-                            self.last_tick = row['atUs']
-                            self.probes = row['probes']
-                            self.labels = row['labels']
-                            self.coverage = row['coverage']
-                        self.first_us = min(self.first_us, row['atUs'])
-                        if row['type'] != 'CHECKPOINT':
-                            self.recent.append({k: v for k, v in row.items() if k != 'account'})
+                for row in self._resume.rows():
+                    if row['fingerprint'] != self.fingerprint:
+                        raise ValueError('新增候选规则指纹不匹配，保留原账本并暂停')
+                    if 'account' in row:
+                        a = row['account']
+                        if a['id'] not in self.accounts:
+                            raise ValueError('未知新增候选账户')
+                        self.accounts[a['id']] = a
+                    if row['type'] == 'CHECKPOINT':
+                        self.last_market = row['market']
+                        self.last_tick = row['atUs']
+                        self.probes = row['probes']
+                        self.labels = row['labels']
+                        self.coverage = row['coverage']
+                    self.first_us = min(self.first_us, row['atUs'])
+                    if row['type'] != 'CHECKPOINT':
+                        self.recent.append({k: v for k, v in row.items() if k != 'account'})
             for a in self.accounts.values():
                 if not a['registered']:
                     a['registered'] = True
@@ -92,6 +92,8 @@ class InventoryEngine:
                 self._apply_failure_stop(a, started_us)
             self._flush()
             self.public_state = self.state()
+            self._resume.validated = True
+            self._resume.save(force=True)
         except BaseException:
             self.writer_lock.close()
             raise
@@ -128,12 +130,16 @@ class InventoryEngine:
     def _flush(self):
         if not self.buffer:
             return
-        with self.journal.open('a', encoding='utf-8') as stream:
+        with self.journal.open('ab') as stream:
             for row in self.buffer:
-                stream.write(json.dumps(row, ensure_ascii=False, separators=(',', ':'), allow_nan=False) + '\n')
+                encoded = (json.dumps(row, ensure_ascii=False, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
+                offset = stream.tell()
+                stream.write(encoded)
+                self._resume.note(row, offset, encoded)
             stream.flush()
             os.fsync(stream.fileno())
         self.buffer.clear()
+        self._resume.save()
 
     def _checkpoint(self, now):
         self._event('CHECKPOINT', now, market=self.last_market, probes=self.probes,
@@ -384,6 +390,7 @@ class InventoryEngine:
             try:
                 self._checkpoint(self.last_tick)
                 self._flush()
+                self._resume.save(force=True)
             finally:
                 try:
                     self._close_observation()
