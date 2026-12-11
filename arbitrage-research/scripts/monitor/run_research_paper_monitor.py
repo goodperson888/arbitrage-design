@@ -15,6 +15,7 @@ from arb_research.live.dashboard import DashboardServer
 from arb_research.live.strategy_monitor import LiveMonitorConfig, ResearchPaperMonitor
 from arb_research.runtime_control import shutdown_control
 from arb_research.live.startup import StartupDashboard
+from arb_research.live.runtime_health import RuntimeHealth
 
 
 def parse_args() -> argparse.Namespace:
@@ -80,12 +81,15 @@ async def run(args: argparse.Namespace) -> None:
                             ROOT / "configs/research/paper_batches_v1.json"),
     )
     print("[启动进度] 正在恢复纸上账户和历史账本，保持原账户与累计统计。", flush=True)
-    startup = StartupDashboard(args.host, args.port)
+    runtime = RuntimeHealth(data_dir)
+    runtime.start()
+    startup = None
     monitor = dashboard = None
     run_started = False
     try:
+        startup = StartupDashboard(args.host, args.port, data_dir=data_dir, runtime=runtime)
         with startup.reporting():
-            monitor = ResearchPaperMonitor(config)
+            monitor = ResearchPaperMonitor(config, runtime=runtime)
         startup.update('账户已恢复，正在初始化页面统计', {})
         print("[启动进度] 账户恢复完成，正在初始化网页及只读统计。", flush=True)
         dashboard = DashboardServer(
@@ -100,6 +104,8 @@ async def run(args: argparse.Namespace) -> None:
             data_dir=data_dir,
             data_root=data_root or ROOT / "data",
             audit_reports_dir=args.audit_reports_dir,
+            view_provider=monitor.get_state,
+            health_provider=monitor.get_health,
         )
         dashboard.start(startup=startup)
         monitor.dashboard_url = f"http://{args.host}:{dashboard.port}/"
@@ -112,11 +118,16 @@ async def run(args: argparse.Namespace) -> None:
         async with shutdown_control(monitor.request_stop, getattr(args, "stop_file", None)):
             run_started = True
             await monitor.run(duration)
+    except Exception:
+        runtime.update(phase="restore_failed" if monitor is None else "failed", stage="启动或运行失败，请查看终端日志")
+        raise
     finally:
         print("[关闭进度] 正在关闭网页及只读统计。", flush=True)
         if dashboard is not None:
             dashboard.stop()
-        startup.stop()
+        if startup is not None:
+            startup.stop()
+        runtime.stop()
         if monitor is not None and not run_started:
             monitor.close()
 

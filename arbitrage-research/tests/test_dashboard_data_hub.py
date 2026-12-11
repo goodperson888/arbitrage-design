@@ -31,11 +31,15 @@ def test_monitor_entrypoint_passes_data_root_to_dashboard_only(tmp_path, monkeyp
     class OfflineMonitor:
         paper_batches = None
 
-        def __init__(self, config):
+        def __init__(self, config, *, runtime=None):
             captured["config"] = config
+            captured["runtime"] = runtime
 
         def get_state(self):
             return {}
+
+        def get_health(self):
+            return {"runtime": captured["runtime"].snapshot()}
 
         def request_stop(self):
             pass

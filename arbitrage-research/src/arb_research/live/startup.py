@@ -8,6 +8,9 @@ from pathlib import Path
 import socket
 import threading
 import time
+from urllib.parse import urlsplit
+
+from .state_views import previous_overview
 
 _listener = None
 
@@ -34,24 +37,47 @@ PAGE = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="vi
 
 
 class StartupDashboard:
-    def __init__(self, host, port):
+    def __init__(self, host, port, *, data_dir=None, runtime=None):
         self.started = time.monotonic()
         self.lock = threading.Lock()
         self.stage, self.details = "准备恢复历史账本", {}
+        self.runtime = runtime
+        self.previous = previous_overview(data_dir) if data_dir is not None else {}
         progress = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
+                path = urlsplit(self.path).path
                 if self.path == '/favicon.ico':
                     self.send_response(204)
                     self.end_headers()
                     return
-                if self.path == "/api/startup":
+                if path == "/api/startup":
                     with progress.lock:
                         payload = dict(ready=False, stage=progress.stage, details=progress.details,
                                        elapsedSeconds=round(time.monotonic() - progress.started, 1))
                     body, kind = json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8"
-                elif self.path in {"/", "/index.html"}:
+                elif data_dir is not None and path in {"/api/state", "/api/health"}:
+                    with progress.lock:
+                        stage, details = progress.stage, dict(progress.details)
+                    health = runtime.snapshot() if runtime is not None else dict(phase="restoring", accountsReady=False)
+                    service = dict(status="starting", startedAtUs=None, lastMessageAtUs=None,
+                                   lastError=None, dataDir=str(data_dir), runtime=health)
+                    payload = {**progress.previous, "service": service,
+                        "startup": dict(ready=False, stage=stage, details=details),
+                        "stateView": dict(view="overview", source="original")}
+                    if path == "/api/health":
+                        payload = service
+                    body, kind = json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8"
+                elif data_dir is not None and path in {"/", "/index.html", "/monitor.css", "/research.css",
+                        "/data-hub.css", "/paper-ui.js", "/state-poller.js", "/monitor.js", "/candidates.js",
+                        "/inventory.js", "/combinations.js", "/inventory-rules.js", "/data-quality.js",
+                        "/live-comparison.js", "/data-hub.js", "/vendor/echarts-5.6.0.min.js"}:
+                    name = "index.html" if path == "/" else path.lstrip("/")
+                    body = (Path(__file__).parent / "static" / name).read_bytes()
+                    kind = "text/html; charset=utf-8" if name.endswith(".html") else (
+                        "text/css; charset=utf-8" if name.endswith(".css") else "text/javascript; charset=utf-8")
+                elif path in {"/", "/index.html"}:
                     body, kind = PAGE.encode(), "text/html; charset=utf-8"
                 else:
                     self.send_error(503, "Restoring accounts")
@@ -82,6 +108,8 @@ class StartupDashboard:
     def update(self, stage, details):
         with self.lock:
             self.stage, self.details = stage, details
+        if self.runtime is not None:
+            self.runtime.update(stage=stage)
 
     @contextmanager
     def reporting(self):

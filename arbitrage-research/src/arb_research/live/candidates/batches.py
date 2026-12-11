@@ -6,6 +6,7 @@ Only signal types supported by the live feature engine can be registered here.
 from __future__ import annotations
 
 from copy import deepcopy
+from ..state_views import BATCH_METADATA
 import hashlib
 import json
 import math
@@ -266,8 +267,20 @@ class PaperBatchManager:
                      executionDelayMs=getattr(engine, "execution_delay_ms", 300))
                 for key, engine in self.engines.items()]
 
-    def state(self):
-        return dict(batches=[deepcopy(engine.public_state) for engine in self.engines.values()],
+    def state(self, view="full", source="inventory"):
+        selected = self.engines.get(source)
+        group = selected.public_state.get("executionGroupId") if selected is not None else None
+        def metadata(engine):
+            state = engine.public_state
+            result = {field: value for field, value in state.items() if field in BATCH_METADATA}
+            if view == "inventory" and group and state.get("executionGroupId") == group:
+                result["comparisonAccounts"] = [{field: account.get(field) for field in
+                    ("rule", "sizing", "fills", "wins", "losses", "pnl", "maxDrawdown", "noFills")}
+                    for account in state.get("accounts", [])]
+            return result
+        return dict(batches=[deepcopy(engine.public_state) if view == "full" or (
+                        view == "inventory" and key == source) else metadata(engine)
+                    for key, engine in self.engines.items()],
                     errors=dict(self.errors), enabled=bool(self.engines),
                     historyReplay=False, sharedObservations=True)
 

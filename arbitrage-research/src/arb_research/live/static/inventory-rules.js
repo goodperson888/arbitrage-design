@@ -43,6 +43,7 @@
   }
 
   function rule(id, fingerprint, label = "") {
+    if (!book && !pending && !error) queueMicrotask(() => { if (!book && !pending) load(); });
     const warning = unavailable(fingerprint);
     if (warning) return `<section class="strategy-entry-rules"><h4>${esc(label ? `${label}入场条件` : "本策略入场条件")}</h4>${warning}</section>`;
     const entry = Object.hasOwn(book.rules, id) && book.rules[id];
@@ -65,5 +66,4 @@
   }, true);
   document.addEventListener("click", (e) => { if (e.target.closest("[data-rules-retry]")) load(); });
   window.InventoryRules = Object.freeze({ rule, shared, get revision() { return revision; } });
-  load();
 })();

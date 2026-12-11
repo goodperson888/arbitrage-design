@@ -1,7 +1,8 @@
 """Read-only paper ledger analytics, kept entirely off the execution path.
 
 Readers consume complete newline-delimited records and cache compact derived
-data. They never repair, truncate, checkpoint or otherwise write a journal.
+data. They never repair, truncate or otherwise write a journal; disposable
+analysis checkpoints are stored in separate sidecar files.
 All metrics are calculated before chart sampling or response pagination.
 """
 from __future__ import annotations
@@ -13,6 +14,10 @@ import json
 import math
 from pathlib import Path
 import threading
+from time import perf_counter
+
+from .analysis_checkpoint import (AnalysisCheckpoint, HISTORY_GATE,
+                                  HISTORY_SLICE_SECONDS, restore_fields)
 
 
 DAY_US = 86_400_000_000
@@ -409,6 +414,11 @@ class PaperAnalyticsObserver:
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.thread = None
+        self.demand = threading.Event()
+        self.checkpoint = AnalysisCheckpoint(journal, "paper", dict(version="paper-index-1", source=source))
+
+    def _checkpoint_state(self):
+        return {key: value for key, value in vars(self.index).items() if key not in {"source", "cache"}}
 
     def refresh(self):
         with self.lock:
@@ -417,16 +427,30 @@ class PaperAnalyticsObserver:
             try:
                 if not self.journal.exists():
                     return
+                if not self.checkpoint.attempted:
+                    cached = self.checkpoint.load()
+                    if cached is not None:
+                        try:
+                            restored = PaperLedgerIndex(self.index.source)
+                            fields = tuple(key for key in vars(restored) if key not in {"source", "cache"})
+                            restore_fields(restored, cached[1], fields)
+                        except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+                            pass
+                        else:
+                            self.index, self.offset = restored, cached[0]
+                            self.checkpoint.mode = "indexed"
                 stat = self.journal.stat()
                 identity = stat.st_dev, stat.st_ino
                 if self.identity is not None and (identity != self.identity or stat.st_size < self.offset):
                     raise ValueError("原账本被替换或截断，分析暂停；原数据未修改")
                 self.identity = identity
                 if stat.st_size == self.offset:
+                    self.status = "ready"
                     return
                 with self.journal.open("rb") as stream:
                     stream.seek(self.offset)
                     limit = self.offset + 8 * 1024 * 1024
+                    deadline = perf_counter() + HISTORY_SLICE_SECONDS
                     while stream.tell() < limit:
                         line = stream.readline(2 * 1024 * 1024)
                         if len(line) == 2 * 1024 * 1024 and not line.endswith(b"\n"):
@@ -435,16 +459,25 @@ class PaperAnalyticsObserver:
                             break
                         self.index.consume(json.loads(line))
                         self.offset = stream.tell()
+                        if perf_counter() >= deadline:
+                            break
                 self.status = "replaying" if self.offset < stat.st_size else "ready"
                 self.error = None
+                if self.checkpoint.due(self.status == "ready"):
+                    self.checkpoint.save(self.offset, self._checkpoint_state(), force=True)
             except Exception as exc:
                 self.status, self.error = "error", f"{type(exc).__name__}: {exc}"
 
-    def start(self):
+    def start(self, *, lazy=False):
+        if not lazy:
+            self.demand.set()
         def run():
             while not self.stop_event.is_set():
-                self.refresh()
-                self.stop_event.wait(.5 if self.status == "replaying" else 2)
+                if not self.demand.wait(.2):
+                    continue
+                with HISTORY_GATE:
+                    self.refresh()
+                self.stop_event.wait(.1 if self.status == "replaying" else 2)
         self.thread = threading.Thread(target=run, daemon=True, name=f"paper-analytics-{self.index.source}")
         self.thread.start()
 
@@ -452,10 +485,18 @@ class PaperAnalyticsObserver:
         self.stop_event.set()
         if self.thread:
             self.thread.join(timeout=3)
+        if not self.thread or not self.thread.is_alive():
+            with self.lock:
+                if self.status in {"ready", "replaying"}:
+                    self.checkpoint.save(self.offset, self._checkpoint_state(), force=True)
 
     def execution_query(self, account_id, *, trade_page=1, trade_page_size=30):
         """Evidence-only view avoids re-sampling the full equity chart."""
+        self.demand.set()
         with self.lock:
+            if account_id not in self.index.accounts and self.status in {"waiting", "replaying"}:
+                return dict(meta=dict(status=self.status, complete=False, error=self.error, accountPending=True),
+                    metrics=dict(accountId=account_id), trades=[], executionDiagnostics=[], executionCounts={})
             derived = self.index.derived(account_id)
             trades, paging = paginate(derived["trades"], trade_page, trade_page_size)
             return dict(meta=dict(status=self.status, complete=self.status == "ready", error=self.error),
@@ -466,10 +507,12 @@ class PaperAnalyticsObserver:
     def query(self, account_id="", *, page=1, page_size=30, filters=None, sizing="",
               loss_page=1, loss_page_size=50, trade_page=1, trade_page_size=50,
               round_page=1, round_page_size=50, curve_limit=400, display_accounts=None):
+        self.demand.set()
         with self.lock:
             meta = dict(source=self.index.source, status=self.status, error=self.error,
                 sourceBytes=self.offset, events=self.index.events, firstUs=self.index.first_us,
                 lastUs=self.index.last_us, complete=self.status == "ready", readOnly=True,
+                resumeMode=self.checkpoint.mode,
                 metricScope="complete_ledger", fingerprints=sorted(self.index.fingerprints))
             def public_metrics(derived):
                 metrics = dict(derived["metrics"])
@@ -503,6 +546,10 @@ class PaperAnalyticsObserver:
                 rows.sort(key=lambda row: row["id"])
                 rows, paging = paginate(rows, page, page_size)
                 return dict(meta=meta, rows=rows, **paging)
+            if account_id not in self.index.accounts and (
+                    self.status in {"waiting", "replaying"} or account_id in (display_accounts or {})):
+                return dict(meta=dict(meta, accountPending=True, complete=False), metrics=dict(accountId=account_id),
+                    curve=[], trades=[], rounds=[], lossRuns=[])
             derived = self.index.derived(account_id)
             loss, loss_paging = paginate(list(reversed(derived["lossRuns"])), loss_page, loss_page_size)
             trades, trade_paging = paginate(derived["trades"], trade_page, trade_page_size)

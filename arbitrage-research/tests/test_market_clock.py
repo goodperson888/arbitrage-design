@@ -370,6 +370,9 @@ def test_service_closes_clock_client_when_startup_is_cancelled(monkeypatch, serv
         service.config = SimpleNamespace(proxy="http://127.0.0.1:7890")
         if service_kind == "paper":
             service.quality = SimpleNamespace(record_clock_sync=lambda event: None)
+            service.runtime = SimpleNamespace(start=lambda: None, stop=lambda: None,
+                update=lambda **fields: None, heartbeat=lambda lag: None)
+            service.stop_event = asyncio.Event()
         created = []
 
         def create(proxy):

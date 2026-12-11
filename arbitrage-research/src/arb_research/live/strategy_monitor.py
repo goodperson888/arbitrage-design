@@ -22,6 +22,7 @@ from .price_history import PriceHistory
 from .book_update_policy import decide_book_update, source_timestamp_us
 from .quality_events import BookQualityRecorder
 from .startup import report_startup
+from .runtime_health import RuntimeHealth
 
 
 GAMMA_URL = "https://gamma-api.polymarket.com"
@@ -171,6 +172,7 @@ class PaperLedger:
         self.positions: dict[str, dict[str, Any]] = {}
         self.closed: list[dict[str, Any]] = []
         self.recent_events: list[dict[str, Any]] = []
+        self._stats_cache = {}
         report_startup('恢复原策略成交记录')
         self._load()
         report_startup('原策略成交记录恢复完成', closedTrades=len(self.closed))
@@ -188,6 +190,7 @@ class PaperLedger:
                     self._apply(json.loads(line), loading=True)
 
     def _apply(self, event: dict[str, Any], *, loading: bool = False) -> None:
+        self._stats_cache.clear()
         event_type = event.get("eventType")
         market_id = str(event.get("marketId", ""))
         outcome = str(event.get("outcome", "DOWN"))
@@ -343,6 +346,9 @@ class PaperLedger:
         strategy_id: str | None = None,
         time_cohort: str | None = None,
     ) -> dict[str, Any]:
+        key = outcome, strategy_id, time_cohort
+        if key in self._stats_cache:
+            return dict(self._stats_cache[key])
         def matches_strategy(item: dict[str, Any]) -> bool:
             if strategy_id is None:
                 return True
@@ -368,7 +374,7 @@ class PaperLedger:
             (Decimal(str(item["payload"]["netPnl"])) for item in closed),
             Decimal("0"),
         )
-        return {
+        result = {
             "closedTrades": total,
             "wins": wins,
             "losses": total - wins,
@@ -376,10 +382,14 @@ class PaperLedger:
             "totalPnl": decimal_string(total_pnl),
             "openPositions": len(positions),
         }
+        self._stats_cache[key] = result
+        return dict(result)
 
 
 class ResearchPaperMonitor:
-    def __init__(self, config: LiveMonitorConfig) -> None:
+    def __init__(self, config: LiveMonitorConfig, runtime=None) -> None:
+        self.runtime = runtime or RuntimeHealth(config.data_dir)
+        self._snapshot_write_lock = threading.Lock()
         self.config = config
         self.store = PartitionedNDJSONStore(config.data_dir, compressed_streams=COMPRESSED_PAPER_STREAMS)
         self._disk_state = disk_space_state(config.data_dir)
@@ -557,12 +567,27 @@ class ResearchPaperMonitor:
         self.store.close()
 
     async def run(self, duration_seconds: float | None = None) -> None:
+        self.runtime.start()
+        self.runtime.update(phase="connecting", stage="等待服务器校时与行情连接")
+        heartbeat = asyncio.create_task(self._heartbeat_loop(), name="paper-heartbeat")
         unsubscribe_clock = market_clock.add_sync_listener(self.quality.record_clock_sync)
         try:
             async with market_clock.client(self.config.proxy) as clock_client:
                 await self._run_with_clock(clock_client, duration_seconds)
         finally:
             unsubscribe_clock()
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+            self.runtime.update(phase="stopped", stage="程序已停止")
+            self.runtime.stop()
+
+    async def _heartbeat_loop(self):
+        previous = time.monotonic()
+        while not self.stop_event.is_set():
+            current = time.monotonic()
+            self.runtime.heartbeat(max(0, current - previous - .5) * 1000)
+            previous = current
+            await asyncio.sleep(.5)
 
     async def _run_with_clock(self, clock_client, duration_seconds: float | None) -> None:
         await market_clock.synchronize(client=clock_client)
@@ -580,6 +605,8 @@ class ResearchPaperMonitor:
                           asyncio.create_task(self._inventory_loop())])
         if duration_seconds is not None and duration_seconds > 0:
             tasks.append(asyncio.create_task(self._duration_timer(duration_seconds)))
+        for task in tasks:
+            task.add_done_callback(self._background_task_done)
         try:
             await self.stop_event.wait()
         finally:
@@ -607,6 +634,15 @@ class ResearchPaperMonitor:
             await asyncio.to_thread(self.quality.close, now_us())
             self._write_latest_state()
             self.close()
+
+    def _background_task_done(self, task):
+        if task.cancelled() or self.stop_event.is_set():
+            return
+        error = task.exception()
+        if error is not None:
+            message = f"后台任务退出：{type(error).__name__}: {error}"[:1000]
+            self.runtime.update(phase="degraded", stage="后台任务异常，请查看运行诊断", taskError=message)
+            print(f"[运行诊断] {message}", flush=True)
 
     async def _candidate_loop(self) -> None:
         """Snapshot quickly; all account calculations and durable writes run off-loop."""
@@ -788,6 +824,7 @@ class ResearchPaperMonitor:
         ) as websocket:
             await websocket.send(json.dumps(subscription))
             self.connection_status = "live"
+            self.runtime.update(phase="running", stage="采集与纸上账户运行中")
             self.last_error = None
             last_app_ping = time.monotonic()
             while not self.stop_event.is_set() and now_us() < market.end_us + 2_000_000:
@@ -1501,8 +1538,11 @@ class ResearchPaperMonitor:
                 self._disk_state = await asyncio.to_thread(disk_space_state, self.config.data_dir)
                 self._disk_checked_at = time.monotonic()
             self._report_disk_space()
-            self._write_latest_state()
-            await asyncio.sleep(1)
+            try:
+                await asyncio.to_thread(self._write_latest_state)
+            except Exception as exc:
+                self.runtime.update(snapshotError=f"{type(exc).__name__}: {exc}"[:500])
+            await asyncio.sleep(5)
 
     def _report_disk_space(self) -> None:
         level = self._disk_state["level"]
@@ -1513,14 +1553,22 @@ class ResearchPaperMonitor:
             self._disk_reported_level = level
 
     def _write_latest_state(self) -> None:
-        state_dir = self.config.data_dir / "state"
-        state_dir.mkdir(parents=True, exist_ok=True)
-        target = state_dir / "latest.json"
-        temporary = state_dir / "latest.json.tmp"
-        temporary.write_text(json.dumps(self.get_state(), ensure_ascii=False, indent=2) + "\n")
-        temporary.replace(target)
+        started = time.monotonic()
+        with self._snapshot_write_lock:
+            state = self.get_state()
+            state_dir = self.config.data_dir / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            target = state_dir / "latest.json"
+            temporary = state_dir / "latest.json.tmp"
+            temporary.write_text(json.dumps(state, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+            temporary.replace(target)
+        self.runtime.update(snapshotWriteMs=round((time.monotonic() - started) * 1000, 1), snapshotError=None)
 
-    def get_state(self) -> dict[str, Any]:
+    def get_health(self):
+        return dict(status=self.connection_status, lastMessageAtUs=str(self.last_message_us) if self.last_message_us else None,
+                    lastError=self.last_error, runtime=self.runtime.snapshot())
+
+    def get_state(self, view="full", source="inventory") -> dict[str, Any]:
         with self._state_lock:
             market = self.active_market
             market_state: dict[str, Any] | None = None
@@ -1553,6 +1601,7 @@ class ResearchPaperMonitor:
                 }
             return {
                 "schemaVersion": 1,
+                "stateView": {"view": view, "source": source},
                 "generatedAtUs": str(now_us()),
                 "service": {
                     "status": self.connection_status,
@@ -1562,6 +1611,7 @@ class ResearchPaperMonitor:
                     "dataDir": str(self.config.data_dir.resolve()),
                     "clock": market_clock.snapshot(),
                     "dashboardUrl": getattr(self, "dashboard_url", None),
+                    "runtime": self.runtime.snapshot(),
                 },
                 "strategy": self.config.to_public_dict(),
                 "storage": dict(self._disk_state),
@@ -1583,19 +1633,21 @@ class ResearchPaperMonitor:
                 "openPositions": list(self.ledger.positions.values()),
                 "recentPaperEvents": self.ledger.recent_events[-25:],
                 "recentSignals": self.recent_signals[-25:],
+                "candidateFeed": (self.candidate_engine.public_state.get("feed", {})
+                                  if self.candidate_engine is not None else {}),
                 "candidates": ({**self.candidate_engine.public_state, "runtimeError": self.candidate_error}
                                if self.candidate_engine is not None else {
                                    "enabled": self.config.candidates_enabled,
                                    "runtimeError": self.candidate_error,
-                               }),
+                               }) if view in {"full", "candidates"} else {},
                 "candidateInventory": ({**self.inventory_engine.public_state, "runtimeError": self.inventory_error,
                                          "indicators": {"status": self.inventory_indicators.status,
                                                         "error": self.inventory_indicators.error}
                                          if self.inventory_indicators is not None else {}}
                                        if self.inventory_engine is not None else {
                                            "enabled": False, "runtimeError": self.inventory_error,
-                                       }),
-                "paperBatches": (self.paper_batches.state() if self.paper_batches is not None else
+                                       }) if view == "full" or (view == "inventory" and source == "inventory") else {},
+                "paperBatches": (self.paper_batches.state(view=view, source=source) if self.paper_batches is not None else
                                  {"batches": [], "errors": {}, "enabled": False}),
             }
 

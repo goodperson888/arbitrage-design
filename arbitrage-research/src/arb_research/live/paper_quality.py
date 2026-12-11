@@ -16,6 +16,7 @@ import threading
 import time
 from uuid import uuid4
 
+from .analysis_checkpoint import HISTORY_GATE, HISTORY_SLICE_SECONDS
 
 def _int(value):
     try:
@@ -55,6 +56,7 @@ class PaperQualityObserver:
         self.status = "waiting"
         self.stop_event = threading.Event()
         self.thread = None
+        self.demand = threading.Event()
         self.job_thread = None
         self.audit_process = None
         self.audit_cancel_event = threading.Event()
@@ -134,6 +136,7 @@ class PaperQualityObserver:
             self.session_statuses = statuses
         paths = sorted(root.glob("date=*/*.ndjson")) if root.exists() else []
         budget = 4 * 1024 * 1024
+        deadline = time.perf_counter() + HISTORY_SLICE_SECONDS
         complete = True
         for path in paths:
             if path.is_symlink():
@@ -144,7 +147,7 @@ class PaperQualityObserver:
                 raise ValueError("异常证据日志被替换或截断，不能按完整证据展示")
             if offset == stat.st_size:
                 continue
-            if budget <= 0:
+            if budget <= 0 or time.perf_counter() >= deadline:
                 complete = False
                 break
             with path.open("rb") as handle:
@@ -164,6 +167,8 @@ class PaperQualityObserver:
                     offset = handle.tell()
                     self.offsets[path] = identity, offset
                     budget -= len(line)
+                    if time.perf_counter() >= deadline:
+                        break
             self.offsets[path] = identity, offset
             if offset < stat.st_size:
                 complete = False
@@ -259,10 +264,15 @@ class PaperQualityObserver:
                 if not self.errors or self.errors[-1] != message:
                     self.errors.append(message)
 
-    def start(self):
+    def start(self, *, lazy=False):
+        if not lazy:
+            self.demand.set()
         def run():
             while not self.stop_event.is_set():
-                self.refresh()
+                if not self.demand.wait(.2):
+                    continue
+                with HISTORY_GATE:
+                    self.refresh()
                 self.stop_event.wait(.2 if self.status == "replaying" else 2)
         self.thread = threading.Thread(target=run, daemon=True, name="paper-quality-reader")
         self.thread.start()
@@ -444,6 +454,7 @@ class PaperQualityObserver:
             return dict(self.job)
 
     def query(self, runtime=None, account=None):
+        self.demand.set()
         with self.lock:
             runtime = runtime or {}
             journal = runtime.get("journal") or runtime

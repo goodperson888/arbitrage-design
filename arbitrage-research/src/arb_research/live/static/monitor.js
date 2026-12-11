@@ -25,7 +25,7 @@ const age = (value) => value == null ? "盘口 --" : `盘口 ${Math.round(Number
 
 const statusLabels = {
   live: ["实时连接", "live"],
-  starting: ["正在启动", "waiting"],
+  starting: ["等待校时与行情连接", "waiting"],
   waiting_for_market: ["等待市场", "waiting"],
   reconnecting: ["正在重连", "error"],
   stopped: ["监控已停止", "error"],
@@ -234,14 +234,35 @@ function renderGate(state) {
   }).join("");
 }
 
-function render(state) {
-  const service = state.service || {};
-  const [label, tone] = statusLabels[service.status] || [service.status || "未知", "waiting"];
+function renderStatus(service = {}, startup, previousSnapshotAtUs) {
+  const runtime = service.runtime || {};
+  const [label, tone] = startup?.ready === false || runtime.phase === "restoring" ? ["正在恢复账户", "waiting"]
+    : runtime.stale ? ["程序响应延迟", "error"]
+    : runtime.taskError ? ["后台任务异常", "error"]
+    : statusLabels[service.status] || [service.status || "未知", "waiting"];
   $("status-label").textContent = label;
   $("status-dot").dataset.tone = tone;
   $("last-message").textContent = service.lastMessageAtUs ? `最后消息 ${clock(service.lastMessageAtUs)}` : "等待官方数据";
+  if ($("runtime-detail")) {
+    const process = startup?.ready === false ? `账户恢复：${startup.stage}`
+      : runtime.stale ? `主循环心跳距今 ${number(runtime.heartbeatAgeSeconds, 1)}秒`
+      : runtime.taskError || runtime.snapshotError ? runtime.taskError || `状态保存异常：${runtime.snapshotError}`
+      : runtime.responsive ? `程序在线 · 已运行 ${number(runtime.processUptimeSeconds / 3600, 1)}小时`
+      : runtime.stage || "正在读取程序状态";
+    const resources = runtime.memoryMB == null ? "" : ` · 内存${number(runtime.memoryMB, 0)}MB${runtime.memoryKind === "peak_rss" ? "（峰值）" : ""} · CPU ${number(runtime.cpuPercent, 0)}%`;
+    const snapshot = previousSnapshotAtUs ? ` · 概览为上次保存 ${clock(previousSnapshotAtUs)}` : "";
+    $("runtime-detail").textContent = process + resources + snapshot;
+  }
+}
+
+let lastStateAt = 0;
+function render(state) {
+  lastStateAt = Date.now();
+  const service = state.service || {};
+  renderStatus(service, state.startup, state.previousSnapshotAtUs);
   $("data-dir").textContent = service.dataDir || "data/live_monitor";
 
+  if (!$("panel-original").hidden) {
   const market = state.market;
   $("market-heading").textContent = market?.title || "等待 BTC 5分钟市场";
   $("market-slug").textContent = market?.slug || "尚未发现市场";
@@ -277,9 +298,13 @@ function render(state) {
   renderOutcomeStats(state, "UP");
   renderOutcomeStats(state, "DOWN");
   renderGate(state);
-  if (window.renderCandidates) window.renderCandidates(state);
-  if (window.renderInventory) window.renderInventory(state);
-  if (window.renderCombinations) window.renderCombinations(state);
+  }
+  const visible = (id) => !$(id)?.hidden;
+  if (state.startup?.ready !== false) {
+    if (window.renderCandidates && visible("panel-strategies") && visible("panel-candidates") && state.candidates) window.renderCandidates(state);
+    if (window.renderInventory && visible("panel-strategies") && visible("panel-inventory")) window.renderInventory(state);
+    if (window.renderCombinations && visible("panel-combinations")) window.renderCombinations(state);
+  }
 
   const storage = state.storage || {};
   $("storage-status").textContent = storage.freeBytes == null
@@ -292,10 +317,12 @@ function render(state) {
   const storageMessage = lowStorage ? storage.message || "请检查数据盘余量。" : "";
   if (storageWarning.textContent !== storageMessage) storageWarning.textContent = storageMessage;
 
+  if (!$("panel-original").hidden) {
   const signals = state.recentSignals || [];
   renderSignalSummary(signals.at(-1));
   renderSignals(signals);
   renderPaper(state.recentPaperEvents || []);
+  }
   const banner = $("error-banner");
   if (service.lastError) {
     banner.hidden = false;
@@ -305,19 +332,50 @@ function render(state) {
   }
 }
 
-async function refresh() {
-  try {
-    const response = await fetch("/api/state", { cache: "no-store" });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    render(await response.json());
-  } catch (error) {
+function stateURL() {
+  const shown = (id) => $(id) && !$(id).hidden;
+  let view = "overview", source = shown("panel-original") ? "original" : "inventory";
+  if (!document.hidden) {
+    if (shown("panel-strategies")) {
+      if (shown("panel-candidates")) view = "candidates";
+      else { view = "inventory"; source = window.inventoryStateSource?.() || "inventory"; }
+    } else if (shown("panel-combinations")) {
+      view = "inventory"; source = $("combination-source")?.value || "inventory";
+    }
+  }
+  return `/api/state?${new URLSearchParams({ view, source })}`;
+}
+
+const healthPoller = window.MonitorPolling.createPoller({
+  url: () => "/api/health", intervalMs: 5000,
+  render(service) {
+    if (Date.now() - lastStateAt < 8000) return;
+    renderStatus(service);
+    if (lastStateAt && $("runtime-detail")) $("runtime-detail").textContent += " · 页面数据等待刷新";
+  },
+  error() {
+    if (Date.now() - lastStateAt < 8000) return;
+    $("status-label").textContent = "暂时联系不到后台";
+    $("status-dot").dataset.tone = "error";
+    $("runtime-detail").textContent = "请求超时或服务已停止，自动重试中；可查看开启窗口和运行诊断。";
+  },
+});
+const statePoller = window.MonitorPolling.createPoller({
+  url: stateURL, render,
+  error(error) {
     $("status-label").textContent = "页面连接中断";
     $("status-dot").dataset.tone = "error";
     $("last-message").textContent = String(error);
     if (window.candidateConnectionLost) window.candidateConnectionLost();
     if (window.inventoryConnectionLost) window.inventoryConnectionLost();
-  }
+    healthPoller.refresh();
+  },
+});
+window.addEventListener("monitor-tab-change", () => statePoller.refresh());
+for (const id of ["inventory-source", "inventory-execution", "combination-source"]) {
+  $(id)?.addEventListener("change", () => queueMicrotask(() => statePoller.refresh()));
 }
-
-refresh();
-setInterval(refresh, 1000);
+document.addEventListener("visibilitychange", () => { statePoller.refresh(); healthPoller.refresh(); });
+window.addEventListener("pagehide", () => { statePoller.stop(); healthPoller.stop(); });
+statePoller.refresh();
+healthPoller.refresh();

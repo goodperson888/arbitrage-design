@@ -206,6 +206,7 @@
   }
 
   function analyticsMarkup(data, node) {
+    if (data.meta?.accountPending) return '<p class="paper-detail-error" role="status">正在读取该账户的历史记录；新账户尚无记录时会等待首条账本。页面会自动继续刷新。</p>';
     const m = data.metrics || {}, fixed = m.sizing === "fixed" || node.dataset.accountId.endsWith(":fixed");
     const key = `account:${node.dataset.accountSource}:${node.dataset.accountId}`;
     const histogram = Object.entries(data.lossRunSummary?.countsByLength || {}).map(([length, count]) => `${num(length, 0)}连亏 × ${num(count, 0)}段`).join(" · ");
@@ -236,10 +237,10 @@
       const status = node.querySelector(".paper-detail-error");
       if (status) {
         status.hidden = data.meta?.complete !== false;
-        status.textContent = data.meta?.complete === false ? "账本回读中，当前统计尚未完整；页面会继续刷新。" : "";
+        if (!data.meta?.accountPending) status.textContent = data.meta?.complete === false ? "账本回读中，当前统计尚未完整；页面会继续刷新。" : "";
       }
       const chartNode = node.querySelector("[data-chart-key]");
-      renderChart(chartNode, chartNode.dataset.chartKey, data.curve || [], { capital: data.metrics?.initialCapital ?? data.metrics?.capital });
+      if (chartNode) renderChart(chartNode, chartNode.dataset.chartKey, data.curve || [], { capital: data.metrics?.initialCapital ?? data.metrics?.capital });
       node.dataset.fetchedAt = Date.now();
       root.PaperQuality?.refreshAccounts(node);
     } catch (error) {

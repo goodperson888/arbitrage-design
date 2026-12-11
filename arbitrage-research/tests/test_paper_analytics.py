@@ -44,6 +44,47 @@ def write_rows(path, rows):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
 
+def test_restart_cache_and_tail_match_full_replay_for_pending_trades_gaps_and_loss_runs(tmp_path):
+    rows = ledger([-1, -2, 5, -1, -2, -4, 10, -1], gaps=(1, 4))
+    journal = tmp_path / "accounts.ndjson"
+    write_rows(journal, rows[:-1])
+    first = PaperAnalyticsObserver(journal, "inventory")
+    first.refresh()
+    first.stop()
+    assert first.checkpoint.path.exists()
+    write_rows(journal, rows)  # Existing prefix is unchanged, with a new settlement suffix.
+    restarted = PaperAnalyticsObserver(journal, "inventory")
+    restarted.refresh()
+    assert restarted.checkpoint.mode == "indexed"
+    full_path = tmp_path / "full/accounts.ndjson"
+    full_path.parent.mkdir()
+    write_rows(full_path, rows)
+    full = PaperAnalyticsObserver(full_path, "inventory")
+    full.refresh()
+    actual, expected = restarted.query(rows[0]["accountId"]), full.query(rows[0]["accountId"])
+    actual.pop("meta")
+    expected.pop("meta")
+    assert actual == expected
+    assert journal.read_bytes() == full_path.read_bytes()
+
+
+def test_lazy_detail_waits_for_account_history_and_then_returns_exact_metrics(tmp_path):
+    rows = ledger([-1, 3])
+    journal = tmp_path / "accounts.ndjson"
+    observer = PaperAnalyticsObserver(journal, "inventory")
+    account_id = rows[0]["accountId"]
+    pending = observer.query(account_id)
+    assert pending["meta"]["accountPending"] and not pending["meta"]["complete"]
+    assert "pnl" not in pending["metrics"] and not pending["trades"]
+    assert observer.execution_query(account_id)["meta"]["accountPending"]
+    write_rows(journal, rows)
+    observer.refresh()
+    assert observer.query(account_id)["metrics"]["pnl"] == 2
+    assert observer.query(account_id)["meta"]["complete"]
+    with pytest.raises(ValueError, match="未知账户"):
+        observer.query("unregistered")
+
+
 def test_complete_ledger_metrics_and_run_pages_do_not_use_recent_forty_or_chart_sample(tmp_path):
     outcomes = [-2, -3, 10] + [-1] * 45 + [50, -4, 8, -5]
     rows = ledger(outcomes, gaps=(12, 30))
@@ -207,8 +248,8 @@ def test_http_routes_resolve_only_registered_sources_and_use_current_batch_rules
         def server_close(self):
             pass
     monkeypatch.setattr(dashboard, "LocalHTTPServer", FakeHTTPServer)
-    monkeypatch.setattr(dashboard.PaperAnalyticsObserver, "start", lambda self: None)
-    monkeypatch.setattr(dashboard.CombinationObserver, "start", lambda self: None)
+    monkeypatch.setattr(dashboard.PaperAnalyticsObserver, "start", lambda self, **kwargs: None)
+    monkeypatch.setattr(dashboard.CombinationObserver, "start", lambda self, **kwargs: None)
     monkeypatch.delenv("ARB_WEB_READY_FILE", raising=False)
     rows = ledger([-1, 2], source="legacy", sizing="fixed", capital="100")
     legacy = tmp_path / "legacy.ndjson"

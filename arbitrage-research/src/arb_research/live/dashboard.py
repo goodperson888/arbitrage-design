@@ -94,8 +94,15 @@ class DashboardServer:
         audit_reports_dir: Path | None = None,
         combination_sources: list[dict[str, Any]] | None = None,
         data_root: Path | None = None,
+        view_provider=None,
+        health_provider=None,
     ) -> None:
         self.state_provider = state_provider
+        self.view_provider = view_provider
+        self.health_provider = health_provider
+        self._gate_cache = None
+        self._gate_loaded_at = 0
+        self._gate_lock = threading.Lock()
         self.host = host
         self.port = port
         self.gate_state_path = gate_state_path
@@ -151,6 +158,11 @@ class DashboardServer:
         quality = self.paper_quality
         comparison = self.live_comparison
         data_hub = self.data_hub
+        view_provider = self.view_provider
+        health_provider = self.health_provider
+        def scoped_state(view="overview", source="inventory"):
+            return view_provider(view, source) if view_provider is not None else provider()
+        dashboard = self
         allowed_host = self.host
 
         class Handler(BaseHTTPRequestHandler):
@@ -192,7 +204,8 @@ class DashboardServer:
                         strategy_id = args.get("strategyId", [""])[0]
                         if not strategy_id:
                             raise ValueError("请选择要导出的策略")
-                        payload, filename = export_strategy(provider(), args.get("source", ["inventory"])[0],
+                        source = args.get("source", ["inventory"])[0]
+                        payload, filename = export_strategy(scoped_state("candidates" if source == "legacy" else "inventory", source), source,
                                                             strategy_id, args.get("sizing", ["fixed"])[0])
                     except LookupError as exc:
                         self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 404)
@@ -214,7 +227,7 @@ class DashboardServer:
                                 raise KeyError("该账本来源未配置")
                             account = reader.execution_query(value("accountId"), trade_page=int(value("tradePage", "1")),
                                 trade_page_size=int(value("tradePageSize", "30")))
-                        payload = quality.query(provider().get("dataQuality"), account)
+                        payload = quality.query(scoped_state().get("dataQuality"), account)
                     except (ValueError, KeyError) as exc:
                         self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
                         return
@@ -225,7 +238,7 @@ class DashboardServer:
                     if source in {"inventory", "existing-inventory"}:
                         payload = inventory_rules
                     else:
-                        batch = next((batch for batch in provider().get("paperBatches", {}).get("batches", [])
+                        batch = next((batch for batch in scoped_state("inventory", source).get("paperBatches", {}).get("batches", [])
                                       if batch.get("batchId") == source), None)
                         if batch is None or not batch.get("definitions"):
                             self._send(json.dumps({"error": "该账本未配置规则说明"}, ensure_ascii=False).encode(), "application/json", 404)
@@ -286,7 +299,7 @@ class DashboardServer:
                         self._send(json.dumps(payload, ensure_ascii=False).encode(), "application/json", 404)
                         return
                     try:
-                        state = provider()
+                        state = scoped_state("candidates" if source == "legacy" else "inventory", source)
                         source_state = state.get("candidateInventory" if source == "inventory" else "candidates", {})
                         if source not in {"inventory", "legacy"}:
                             source_state = next((batch for batch in state.get("paperBatches", {}).get("batches", [])
@@ -308,20 +321,41 @@ class DashboardServer:
                     self.send_response(204)
                     self.end_headers()
                     return
-                if self.path in {"/api/state", "/api/health"}:
-                    state = provider()
-                    gate_state = load_gate_dashboard_state(gate_state_path)
-                    if gate_state is not None:
-                        state = {**state, "gateMonitor": gate_state}
-                    payload = state if self.path == "/api/state" else {
-                        "status": state["service"]["status"],
-                        "lastMessageAtUs": state["service"]["lastMessageAtUs"],
-                        "lastError": state["service"]["lastError"],
-                    }
+                if url.path == "/api/health":
+                    if health_provider is not None:
+                        payload = health_provider()
+                    else:
+                        state = provider()
+                        payload = {key: state["service"].get(key) for key in ("status", "lastMessageAtUs", "lastError", "runtime")}
                     self._send(json.dumps(payload, ensure_ascii=False).encode(), "application/json")
                     return
+                if url.path == "/api/state":
+                    from .state_views import project_state
+                    try:
+                        args = parse_qs(url.query, keep_blank_values=True, max_num_fields=2)
+                        if set(args) - {"view", "source"} or any(len(values) != 1 for values in args.values()):
+                            raise ValueError("页面状态仅接受范围和观察批次")
+                        view, source = args.get("view", ["full"])[0], args.get("source", ["inventory"])[0]
+                        if len(source) > 160:
+                            raise ValueError("观察批次无效")
+                        state = project_state(view_provider(view, source) if view_provider else provider(), view, source)
+                    except (ValueError, KeyError) as exc:
+                        self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
+                        return
+                    gate_state = None
+                    if view == "full" or source == "original":
+                        import time
+                        with dashboard._gate_lock:
+                            if time.monotonic() - dashboard._gate_loaded_at >= 5:
+                                dashboard._gate_cache = load_gate_dashboard_state(gate_state_path)
+                                dashboard._gate_loaded_at = time.monotonic()
+                            gate_state = dashboard._gate_cache
+                    if gate_state is not None:
+                        state = {**state, "gateMonitor": gate_state}
+                    self._send(json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode(), "application/json")
+                    return
                 name = "index.html" if self.path in {"/", "/index.html"} else self.path.lstrip("/")
-                if name not in {"index.html", "monitor.css", "monitor.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js", "paper-ui.js", "data-quality.js", "live-comparison.js", "data-hub.js", "data-hub.css", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
+                if name not in {"index.html", "monitor.css", "monitor.js", "state-poller.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js", "paper-ui.js", "data-quality.js", "live-comparison.js", "data-hub.js", "data-hub.css", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
                     self.send_error(404)
                     return
                 path = STATIC_DIR / name
@@ -403,7 +437,10 @@ class DashboardServer:
                 for key, value in (headers or {}).items():
                     self.send_header(key, value)
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass  # A tab switch or request timeout can close the client first.
 
             def log_message(self, format: str, *args: Any) -> None:
                 return
@@ -427,10 +464,10 @@ class DashboardServer:
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
             self._thread.start()
         for observer in combination_observers.values():
-            observer.start()
+            observer.start(lazy=True)
         for reader in analytics.values():
-            reader.start()
-        quality.start()
+            reader.start(lazy=True)
+        quality.start(lazy=True)
         comparison.start()
 
     def stop(self) -> None:

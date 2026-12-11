@@ -90,6 +90,7 @@
   const UI = window.PaperUI;
   let latest, group = "all", sizing = "martin11", source = "inventory", executionDelay = 300, page = 1, pageSize = 30, renderedGroups = "", renderedRows = "";
   const expanded = new Set();
+  window.inventoryStateSource = () => source;
   const labels = { ACCOUNT_STARTED: "账户启用", ATTEMPT: "提交", FILLED: "成交", NO_FILL: "未成交", RESIZE_REJECTED: "金额深度不足", SETTLED: "结算", DATA_GAP: "数据断档", TRIGGER_SEEN: "触发信号", WINDOW_ENDED: "跟随窗口结束", BANKROLL_STOP: "余额停止" };
 
   function chooseGroup(key, focus = false) {
@@ -148,7 +149,7 @@
     const h = d.historical || {}, p = a.position, up = a.byOutcome?.UP || {}, down = a.byOutcome?.DOWN || {};
     const events = (c.recentEvents || []).filter((e) => e.accountId === a.id).reverse().slice(0, 12);
     const peers = c.executionGroupId ? (latest?.paperBatches?.batches || []).filter((batch) => batch.executionGroupId === c.executionGroupId) : [];
-    const comparison = peers.length > 1 ? `<details data-fold="${esc(c.executionGroupId + ':' + a.rule + ':' + sizing)}:execution"><summary>同一策略的300毫秒 / 1秒对照</summary><p class="candidate-note">两种执行观察共用信号和行情，分别按延迟后的盘口模拟成交，各有独立账本。收益不可相加；切换展示不会启停账户。</p><div class="table-scroll"><table class="candidate-table"><thead><tr><th>模拟执行观察</th><th>成交 / 胜负</th><th>已结算收益</th><th>最大回撤</th><th>未成交</th></tr></thead><tbody>${peers.map((batch) => { const account = (batch.accounts || []).find((item) => item.rule === selected && item.sizing === sizing); return `<tr><td>${esc(executionLabel(batch.executionDelayMs))}${batch.batchId === source ? "（当前展示）" : ""}</td><td>${num(account?.fills, 0)}笔 · ${num(account?.wins, 0)}胜 / ${num(account?.losses, 0)}负</td><td>${money(account?.pnl)}</td><td>${num(account?.maxDrawdown, 3)}U</td><td>${num(account?.noFills, 0)}</td></tr>`; }).join("")}</tbody></table></div></details>` : "";
+    const comparison = peers.length > 1 ? `<details data-fold="${esc(c.executionGroupId + ':' + a.rule + ':' + sizing)}:execution"><summary>同一策略的300毫秒 / 1秒对照</summary><p class="candidate-note">两种执行观察共用信号和行情，分别按延迟后的盘口模拟成交，各有独立账本。收益不可相加；切换展示不会启停账户。</p><div class="table-scroll"><table class="candidate-table"><thead><tr><th>模拟执行观察</th><th>成交 / 胜负</th><th>已结算收益</th><th>最大回撤</th><th>未成交</th></tr></thead><tbody>${peers.map((batch) => { const account = (batch.accounts || batch.comparisonAccounts || []).find((item) => item.rule === selected && item.sizing === sizing); return account ? `<tr><td>${esc(executionLabel(batch.executionDelayMs))}${batch.batchId === source ? "（当前展示）" : ""}</td><td>${num(account.fills, 0)}笔 · ${num(account.wins, 0)}胜 / ${num(account.losses, 0)}负</td><td>${money(account.pnl)}</td><td>${num(account.maxDrawdown, 3)}U</td><td>${num(account.noFills, 0)}</td></tr>` : `<tr><td>${esc(executionLabel(batch.executionDelayMs))}</td><td colspan="4">等待该观察数据</td></tr>`; }).join("")}</tbody></table></div></details>` : "";
     const historical = h.n != null ? `${num(h.n, 0)}笔 · 历史净收益${money(h.netPnl)} · 连续段最长连亏${num(h.maxSegmentLosses, 0)} / 跨断档${num(h.maxLosses, 0)}。仅为历史参数筛选，未计入上表新统计。` : "历史筛选依据保留在本批次冻结规则中；回测结果未写入本页账户。";
     return `<section class="row-detail" aria-label="${esc(d.name)}详情"><h3>${esc(d.name)} · ${sizing === "fixed" ? "固定1U" : "11级倍投"}</h3>
       ${isNewMethods(c, d) ? '<p class="candidate-note">新方法候选目前用于纸上验证；接入实盘前仍需独立适配并验证执行，暂不提供实盘策略包导出。</p>' : exportMount(source, d.id, sizing)}
@@ -181,13 +182,19 @@
     const execution = $("inventory-execution"), delayOptions = cohort.batches.length ? cohort.batches.map((batch) => `<option value="${esc(batch.batchId)}">${esc(executionLabel(batch.executionDelayMs))}</option>`).join("") : '<option value="inventory">原执行模型</option>';
     if (execution) { if (execution.dataset.options !== delayOptions) { execution.innerHTML = delayOptions; execution.dataset.options = delayOptions; } execution.value = source; execution.disabled = cohort.batches.length < 2; }
     const c = source === "inventory" ? state.candidateInventory || {} : batches.find((b) => b.batchId === source) || {};
+    if (!c.accounts) {
+      $("inventory-health").textContent = "正在加载所选批次，历史账本保留。";
+      $("inventory-rows").innerHTML = '<tr><td colspan="11">正在加载所选批次…</td></tr>';
+      renderedRows = "";
+      return;
+    }
     const definitions = c.definitions || [], accounts = c.accounts || [];
     const sourceName = source === "inventory" ? "原81条保留参数" : cohort.label;
     $("inventory-source-description").textContent = source === "inventory" ? "原81条保留参数（80条严格筛选＋4／2条件候选）沿用原账本；从各自启用时开始统计，历史回测收益未写入账户。" : `${sourceName} · 当前展示${executionLabel(c.executionDelayMs)}执行观察，${definitions.length}条冻结参数，每条分别设固定1U和11级倍投账户。各执行观察与原81条旧账户独立统计，历史收益不写入新账户。`;
     const error = c.runtimeError || c.failure;
     $("inventory-error").hidden = !error;
     $("inventory-error").textContent = error || "";
-    const feed = state.candidates?.feed || {}, clock = feed.timeSync || {}, indicator = c.indicators || {};
+    const feed = state.candidateFeed || state.candidates?.feed || {}, clock = feed.timeSync || {}, indicator = c.indicators || {};
     const statuses = { live: "已连接", warming: "预热中", reconnecting: "重连中", starting: "连接中", synced: "有效", stale: "过期", pending: "等待" };
     $("inventory-health").textContent = !c.enabled ? "新增模块尚未启用" : `${definitions.length}条参数 / ${accounts.length}本独立账户 · Binance ${statuses[feed.status] || "等待行情"} · ${isNewMethods(c) ? "新方法特征" : "多周期指标"}${statuses[indicator.status] || "等待"} · 校时${statuses[clock.status] || "等待"}${indicator.error ? ` · ${indicator.error}` : ""}`;
     const v = c.coverage || {};

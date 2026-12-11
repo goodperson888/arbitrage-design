@@ -201,6 +201,9 @@ def test_monitor_clock_listener_is_scoped_and_subscribed_before_initial_sync(mon
     monitor = ResearchPaperMonitor.__new__(ResearchPaperMonitor)
     monitor.config = SimpleNamespace(proxy=None)
     monitor.quality = SimpleNamespace(record_clock_sync=received.append)
+    monitor.runtime = SimpleNamespace(start=lambda: None, stop=lambda: None,
+        update=lambda **fields: None, heartbeat=lambda lag: None)
+    monitor.stop_event = asyncio.Event()
     async def run_with_clock(client, duration):
         state["listener"](sample())
         if fail_run == "cancel":

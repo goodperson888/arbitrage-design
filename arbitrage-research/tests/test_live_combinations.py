@@ -99,6 +99,34 @@ def test_same_market_without_time_overlap_is_separate():
     assert r["oppositeMarkets"] == r["offsetAmount"] == 0
 
 
+def test_cached_pending_pair_and_same_timestamp_tail_match_full_replay(tmp_path):
+    journal = tmp_path / "accounts.ndjson"
+    a = fill("A", "m", cost="8", quantity="16")
+    b = fill("B", "m", side="DOWN", cost="8", quantity="16")
+    prefix = b"".join((json.dumps(row) + "\n").encode() for row in
+                      (a, b, settle(a, winner="DOWN", at=30)))
+    journal.write_bytes(prefix)
+    initial = CombinationObserver(journal, DEFINITIONS)
+    initial.refresh()
+    initial.stop()
+    assert initial.checkpoint.path.exists()
+    with journal.open("ab") as handle:
+        handle.write((json.dumps(settle(b, winner="DOWN", at=30)) + "\n").encode())
+    restarted = CombinationObserver(journal, DEFINITIONS)
+    restarted.refresh()
+    assert restarted.checkpoint.mode == "indexed"
+    full_path = tmp_path / "full/accounts.ndjson"
+    full_path.parent.mkdir()
+    full_path.write_bytes(journal.read_bytes())
+    full = CombinationObserver(full_path, DEFINITIONS)
+    full.refresh()
+    assert restarted.query(mode="all")["rows"] == full.query(mode="all")["rows"]
+    actual, expected = restarted.query(pair="A~B"), full.query(pair="A~B")
+    assert actual["detail"] == expected["detail"]
+    assert actual["pair"]["pnl"] == actual["pair"]["maxDrawdown"] == 0
+    assert journal.read_bytes() == prefix + (json.dumps(settle(b, winner="DOWN", at=30)) + "\n").encode()
+
+
 @pytest.mark.parametrize("split_read", [False, True])
 def test_simultaneous_settlement_cannot_invent_drawdown(split_read):
     index = CombinationIndex(DEFINITIONS)
@@ -253,6 +281,7 @@ def test_loss_denominator_includes_losses_without_a_hedge():
 
 def test_event_rebuilds_only_pairs_containing_its_strategy():
     index = CombinationIndex(DEFINITIONS)
+    index.consume(fill("C", "initial", at=1))
     before = {r["id"]: r for r in index.rows() if r["sizing"] == "martin11"}
     index.consume(fill("C", "m"))
     after = {r["id"]: r for r in index.rows() if r["sizing"] == "martin11"}

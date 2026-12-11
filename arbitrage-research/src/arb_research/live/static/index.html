@@ -12,6 +12,7 @@
     <script src="/paper-ui.js" defer></script>
     <script src="/data-quality.js" defer></script>
     <script src="/inventory-rules.js" defer></script>
+    <script src="/state-poller.js" defer></script>
     <script src="/monitor.js" defer></script>
     <script src="/candidates.js" defer></script>
     <script src="/inventory.js" defer></script>
@@ -35,8 +36,9 @@
       <div class="connection" aria-live="polite">
         <span id="status-dot" class="status-dot" data-tone="waiting"></span>
         <div>
-          <span id="status-label" class="status-label">正在启动</span>
-          <span id="last-message" class="status-detail">等待官方数据</span>
+          <span id="status-label" class="status-label">正在连接页面</span>
+          <span id="last-message" class="status-detail">等待程序状态</span>
+          <span id="runtime-detail" class="status-detail" role="status"></span>
         </div>
       </div>
     </header>
