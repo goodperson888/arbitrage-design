@@ -14,9 +14,13 @@
     changed();
     pending = (async () => {
       try {
-        const response = await fetch("/api/inventory-rules", { cache: "no-store" });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const result = await response.json();
+        let result;
+        if (window.AnalysisUI) result = await window.AnalysisUI.readJSON("/api/inventory-rules");
+        else {
+          const response = await fetch("/api/inventory-rules", { cache: "no-store" });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          result = await response.json();
+        }
         if (!result.rules || !result.execution || !result.sizing || !result.fingerprint) throw new Error("说明数据不完整");
         book = result;
       } catch (e) {

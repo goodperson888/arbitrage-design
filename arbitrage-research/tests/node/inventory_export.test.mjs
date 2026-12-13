@@ -5,7 +5,22 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
-const { exportMount, exportFilename, downloadStrategy, handleExport, batchLabel, observationCohorts, resolveCohortSource, executionLabel } = require('../../src/arb_research/live/static/inventory.js');
+const { exportMount, exportFilename, downloadStrategy, handleExport, batchLabel, observationCohorts, resolveCohortSource, executionLabel, executionRows, isNewMethods } = require('../../src/arb_research/live/static/inventory.js');
+
+test('V2 execution cohort explains fees and zero-fill stake without classifying old signals as new methods', () => {
+  const batch = { executionProfile: 'v2-fok-v1', exportSupported: false,
+    executionMetadata: { status: 'ready', rate: '0.05', exponent: '1' } };
+  assert.equal(isNewMethods(batch), false);
+  assert.equal(isNewMethods({ ...batch, newFamily: true }), true);
+  assert.equal(executionRows({}, {}), '');
+  const html = executionRows(batch, { lastExecutionRejection: { reason: '<small>不足5份</small>', stepBefore: 3, stepAfter: 3 } });
+  assert.match(html, /FOK整单成交或零成交/);
+  assert.match(html, /费率参数0.05/);
+  assert.match(html, /无额外80%余量/);
+  assert.match(html, /档位4→4（未推进）/);
+  assert.match(html, /&lt;small&gt;/);
+  assert.doesNotMatch(html, /<small>/);
+});
 
 test('batch labels explain internal English identifiers and execution variants share one cohort', () => {
   assert.equal(batchLabel({ batchId: 'old-english-internal-name', label: 'batch-v1' }, 2), '新增观察批次（第3批）');

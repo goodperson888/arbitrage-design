@@ -456,6 +456,7 @@ class ResearchPaperMonitor:
         self.inventory_engine = None
         self.inventory_indicators = None
         self.paper_batches = None
+        self.execution_metadata = None
         self.inventory_error: str | None = None
         self.inventory_settlements: dict[str, dict[str, Any]] = {}
         if config.candidates_enabled:
@@ -484,6 +485,10 @@ class ResearchPaperMonitor:
                     from .candidates.batches import PaperBatchManager
                     self.paper_batches = PaperBatchManager(
                         config.data_dir / "candidates" / "batches", config.paper_batches_path, self.started_us)
+                    if self.paper_batches.needs_execution_metadata:
+                        from .candidates.execution_metadata import ExecutionMetadata
+                        self.execution_metadata = ExecutionMetadata(lambda value: self.store.append(
+                            'execution_metadata', dict(type='EXECUTION_METADATA', **value), value['atUs']))
                     def observe_closed_bar(bar, received):
                         self.inventory_indicators.accept_bar(bar, received)
                         try:
@@ -603,6 +608,9 @@ class ResearchPaperMonitor:
         if self.inventory_engine is not None and self.inventory_indicators is not None and not self.inventory_error:
             tasks.extend([asyncio.create_task(self.inventory_indicators.warmup(self.config.proxy)),
                           asyncio.create_task(self._inventory_loop())])
+        if self.execution_metadata is not None:
+            tasks.append(asyncio.create_task(self.execution_metadata.run(
+                self.config.proxy, self._execution_market, self.stop_event, now_us)))
         if duration_seconds is not None and duration_seconds > 0:
             tasks.append(asyncio.create_task(self._duration_timer(duration_seconds)))
         for task in tasks:
@@ -643,6 +651,12 @@ class ResearchPaperMonitor:
             message = f"后台任务退出：{type(error).__name__}: {error}"[:1000]
             self.runtime.update(phase="degraded", stage="后台任务异常，请查看运行诊断", taskError=message)
             print(f"[运行诊断] {message}", flush=True)
+
+    def _execution_market(self):
+        with self._state_lock:
+            market = self.active_market
+            return None if market is None else dict(marketId=market.market_id,
+                conditionId=market.condition_id, tokenByOutcome=dict(market.token_by_outcome))
 
     async def _candidate_loop(self) -> None:
         """Snapshot quickly; all account calculations and durable writes run off-loop."""
@@ -719,7 +733,9 @@ class ResearchPaperMonitor:
                 data = self.inventory_indicators.snapshot()
                 await asyncio.to_thread(self.inventory_engine.tick, definition, books, feed, data, labels, current_us)
                 if self.paper_batches is not None:
-                    await asyncio.to_thread(self.paper_batches.tick, definition, books, feed, data, labels, current_us,
+                    batch_feed = feed if self.execution_metadata is None else {
+                        **feed, 'executionMetadata': self.execution_metadata.snapshot(definition, current_us)}
+                    await asyncio.to_thread(self.paper_batches.tick, definition, books, batch_feed, data, labels, current_us,
                                             full_books=full_books)
                 with self._state_lock:
                     for key, label in labels.items():
@@ -896,6 +912,8 @@ class ResearchPaperMonitor:
     ) -> None:
         with self._state_lock:
             event_type = str(message.get("event_type", ""))
+            if event_type == 'tick_size_change' and self.execution_metadata is not None and str(message.get('asset_id')) in token_to_outcome:
+                self.execution_metadata.invalidate('盘口价格步长发生变化，等待重新获取执行参数')
             if event_type == "book":
                 asset_id = str(message.get("asset_id", ""))
                 source_us = source_timestamp_us(message) or received_us

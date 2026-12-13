@@ -213,6 +213,12 @@
 .lc-facts dt { color: var(--color-secondary-text); font-size: 12px; margin-bottom: 5px; }
 .lc-facts dd { margin: 0; font-size: 13px; line-height: 1.7; }
 .lc-reasons { padding-left: 20px; font-size: 13px; color: var(--color-secondary-text); line-height: 1.8; }
+.analysis-progress { margin-block: 12px; padding: 12px 16px; border: 1px solid var(--color-border); border-radius: 10px; }
+.analysis-progress > div { display: flex; flex-wrap: wrap; gap: 8px 20px; justify-content: space-between; line-height: 1.7; }
+.analysis-progress span, .analysis-progress small { color: var(--color-secondary-text); }
+.analysis-progress small { display: block; margin-top: 6px; line-height: 1.6; }
+.analysis-progress progress { display: block; width: 100%; height: 8px; margin-block: 10px; accent-color: var(--color-accent); }
+[aria-busy="true"] .candidate-table { opacity: .8; }
 .lc-fact-table { min-width: 600px; table-layout: fixed; }
 .lc-fact-table :is(th,td) { white-space: normal; overflow-wrap: anywhere; }
 .lc-fact-table caption { color: var(--color-secondary-text); text-align: left; font-size: 13px; padding-block: 0 12px; line-height: 1.7; }

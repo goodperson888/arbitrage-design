@@ -97,9 +97,17 @@ def _ingest(db, inputs, start, end, problems):
                 canonical = json.dumps(definition, sort_keys=True, ensure_ascii=False, allow_nan=False)
                 if hashlib.sha256(canonical.encode()).hexdigest() != manifest.get("definitionSha256"):
                     raise ValueError("batch definition hash mismatch")
-                if definition.get("executionModelVersion") != EXECUTION_MODEL:
+                if definition.get("executionProfile") == "v2-fok-v1":
+                    from ..execution.venue_fok import POLICY, PROFILE
+                    delay = definition.get("executionDelayMs")
+                    if type(delay) is not int or delay not in (300, 1000) or definition.get("executionModelVersion") != f"{PROFILE}-delay{delay}":
+                        raise ValueError("unsupported FOK batch execution model")
+                    fingerprint_input = dict(strategies=definition["strategies"], execution=dict(POLICY, delayMs=delay))
+                elif definition.get("executionModelVersion") == EXECUTION_MODEL and not definition.get("executionProfile"):
+                    fingerprint_input = definition["strategies"]
+                else:
                     raise ValueError("unsupported batch execution model")
-                fingerprint = hashlib.sha256(json.dumps(definition["strategies"], sort_keys=True).encode()).hexdigest()
+                fingerprint = hashlib.sha256(json.dumps(fingerprint_input, sort_keys=True).encode()).hexdigest()
                 db.execute("INSERT OR REPLACE INTO batch_models VALUES (?,?)", (item.stream.removeprefix("manifest/"), fingerprint))
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 problems(dict(path=str(item.path), line=0, code="invalid_batch_manifest", detail=str(exc)))

@@ -8,6 +8,8 @@ All metrics are calculated before chart sampling or response pagination.
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
+from copy import copy
+from contextlib import nullcontext
 from bisect import bisect_right
 from decimal import Decimal as D
 import json
@@ -16,8 +18,8 @@ from pathlib import Path
 import threading
 from time import perf_counter
 
-from .analysis_checkpoint import (AnalysisCheckpoint, HISTORY_GATE,
-                                  HISTORY_SLICE_SECONDS, restore_fields)
+from .analysis_checkpoint import HISTORY_GATE, HISTORY_SLICE_SECONDS, restore_fields
+from .analysis_index import AnalysisIndex, AnalysisViews
 
 
 DAY_US = 86_400_000_000
@@ -239,6 +241,7 @@ class PaperLedgerIndex:
         self.events = 0
         self.first_us = self.last_us = None
         self.fingerprints = set()
+        self.persist_accounts = set()
 
     def consume(self, row):
         at = int(row["atUs"])
@@ -265,6 +268,7 @@ class PaperLedgerIndex:
         if not key:
             raise ValueError("账户事件缺少accountId")
         previous = self.accounts.get(key, {})
+        self.persist_accounts.add(key)
         self.accounts[key] = account
         self.account_first[key] = min(self.account_first.get(key, at), at)
         self.account_last[key] = max(self.account_last.get(key, at), at)
@@ -415,10 +419,11 @@ class PaperAnalyticsObserver:
         self.stop_event = threading.Event()
         self.thread = None
         self.demand = threading.Event()
-        self.checkpoint = AnalysisCheckpoint(journal, "paper", dict(version="paper-index-1", source=source))
+        self.checkpoint = AnalysisIndex(journal, "paper", dict(version="paper-index-2", source=source))
+        self.views = AnalysisViews()
 
     def _checkpoint_state(self):
-        return {key: value for key, value in vars(self.index).items() if key not in {"source", "cache"}}
+        return {key: value for key, value in vars(self.index).items() if key not in {"source", "cache", "persist_accounts"}}
 
     def refresh(self):
         with self.lock:
@@ -432,13 +437,14 @@ class PaperAnalyticsObserver:
                     if cached is not None:
                         try:
                             restored = PaperLedgerIndex(self.index.source)
-                            fields = tuple(key for key in vars(restored) if key not in {"source", "cache"})
+                            fields = tuple(key for key in vars(restored) if key not in {"source", "cache", "persist_accounts"})
                             restore_fields(restored, cached[1], fields)
                         except (ValueError, KeyError, TypeError, IndexError, AttributeError):
-                            pass
+                            self.checkpoint.reset("账户分析索引结构不匹配，正在重建")
                         else:
                             self.index, self.offset = restored, cached[0]
                             self.checkpoint.mode = "indexed"
+                    self.checkpoint.attach(self.index)
                 stat = self.journal.stat()
                 identity = stat.st_dev, stat.st_ino
                 if self.identity is not None and (identity != self.identity or stat.st_size < self.offset):
@@ -446,8 +452,10 @@ class PaperAnalyticsObserver:
                 self.identity = identity
                 if stat.st_size == self.offset:
                     self.status = "ready"
+                    self.checkpoint.note("ready", self.offset, self.index.events)
                     return
                 with self.journal.open("rb") as stream:
+                    self.checkpoint.note("reading", self.offset, self.index.events)
                     stream.seek(self.offset)
                     limit = self.offset + 8 * 1024 * 1024
                     deadline = perf_counter() + HISTORY_SLICE_SECONDS
@@ -464,9 +472,19 @@ class PaperAnalyticsObserver:
                 self.status = "replaying" if self.offset < stat.st_size else "ready"
                 self.error = None
                 if self.checkpoint.due(self.status == "ready"):
-                    self.checkpoint.save(self.offset, self._checkpoint_state(), force=True)
+                    self.checkpoint.note("saving_index", self.offset, self.index.events)
+                    self._save_index()
+                self.checkpoint.note("ready" if self.status == "ready" else "reading", self.offset, self.index.events)
             except Exception as exc:
                 self.status, self.error = "error", f"{type(exc).__name__}: {exc}"
+                self.checkpoint.note("error", self.offset, self.index.events, error=self.error)
+
+    def _save_index(self):
+        if self.checkpoint.save(self.offset, self._checkpoint_state(), force=True, accounts=self.index.persist_accounts):
+            self.index.persist_accounts.clear()
+
+    def progress(self):
+        return dict(self.checkpoint.status(), status=self.status, error=self.error)
 
     def start(self, *, lazy=False):
         if not lazy:
@@ -482,13 +500,14 @@ class PaperAnalyticsObserver:
         self.thread.start()
 
     def stop(self):
+        self.views.stop()
         self.stop_event.set()
         if self.thread:
             self.thread.join(timeout=3)
         if not self.thread or not self.thread.is_alive():
             with self.lock:
                 if self.status in {"ready", "replaying"}:
-                    self.checkpoint.save(self.offset, self._checkpoint_state(), force=True)
+                    self._save_index()
 
     def execution_query(self, account_id, *, trade_page=1, trade_page_size=30):
         """Evidence-only view avoids re-sampling the full equity chart."""
@@ -497,23 +516,85 @@ class PaperAnalyticsObserver:
             if account_id not in self.index.accounts and self.status in {"waiting", "replaying"}:
                 return dict(meta=dict(status=self.status, complete=False, error=self.error, accountPending=True),
                     metrics=dict(accountId=account_id), trades=[], executionDiagnostics=[], executionCounts={})
-            derived = self.index.derived(account_id)
-            trades, paging = paginate(derived["trades"], trade_page, trade_page_size)
-            return dict(meta=dict(status=self.status, complete=self.status == "ready", error=self.error),
-                metrics=dict(accountId=account_id), trades=trades, tradesPage=paging,
-                executionDiagnostics=list(reversed(self.index.execution_diagnostics[account_id])),
-                executionCounts=dict(self.index.execution_counts[account_id]))
+            frozen = self._freeze(account_id)
+        derived = frozen.derived(account_id)
+        self._remember(frozen, account_id)
+        trades, paging = paginate(derived["trades"], trade_page, trade_page_size)
+        return dict(meta=dict(frozen.read_meta), metrics=dict(accountId=account_id), trades=trades, tradesPage=paging,
+            executionDiagnostics=list(reversed(frozen.execution_diagnostics[account_id])),
+            executionCounts=dict(frozen.execution_counts[account_id]))
 
-    def query(self, account_id="", *, page=1, page_size=30, filters=None, sizing="",
-              loss_page=1, loss_page_size=50, trade_page=1, trade_page_size=50,
-              round_page=1, round_page_size=50, curve_limit=400, display_accounts=None):
-        self.demand.set()
+    def _freeze(self, key):
+        """Copy one account quickly; curves/sorting never hold the reader lock."""
+        view = copy(self.index)
+        view.read_meta = dict(status=self.status, complete=self.status == "ready", error=self.error, sourceBytes=self.offset)
+        view.accounts = dict(self.index.accounts)
+        view.versions = Counter(self.index.versions)
+        view.account_first, view.account_last = dict(self.index.account_first), dict(self.index.account_last)
+        view.gap_evidence = list(self.index.gap_evidence)
+        view.fingerprints = set(self.index.fingerprints)
+        for field in ("gaps", "failures", "rounds", "active_round", "metadata", "execution_diagnostics", "execution_counts"):
+            value = getattr(self.index, field).get(key)
+            if field == "gaps":
+                frozen = set(value or ())
+            elif field in {"failures", "rounds", "execution_diagnostics"}:
+                frozen = [dict(item) for item in (value or ())]
+            else:
+                frozen = dict(value or {})
+            setattr(view, field, defaultdict(dict if field in {"active_round", "metadata", "execution_counts"} else list,
+                {key: frozen}) if field != "active_round" or value is not None else {})
+        cached = self.index.cache.get(key)
+        valid = cached and cached[0] == (self.index.versions[key], self.index.gap_version)
+        # A concurrent reader may replace the shared cache after this freeze.
+        # Keep the captured result together with its version and trade snapshot.
+        view.cache = {key: cached} if valid else {}
+        view.trades = {key: {} if valid else dict(self.index.trades[key].items())}
+        return view
+
+    def _remember(self, frozen, key):
+        cached = frozen.cache.get(key)
         with self.lock:
-            meta = dict(source=self.index.source, status=self.status, error=self.error,
-                sourceBytes=self.offset, events=self.index.events, firstUs=self.index.first_us,
-                lastUs=self.index.last_us, complete=self.status == "ready", readOnly=True,
+            if cached and cached[0] == (self.index.versions[key], self.index.gap_version):
+                self.index.cache[key] = cached
+
+    def query(self, account_id="", *, page=1, page_size=30, filters=None, sizing="", defer=False,
+              loss_page=1, loss_page_size=50, trade_page=1, trade_page_size=50,
+              round_page=1, round_page_size=50, curve_limit=400, display_accounts=None, _frozen=None):
+        self.demand.set()
+        if defer:
+            options = dict(page=page, page_size=page_size, filters=filters, sizing=sizing,
+                loss_page=loss_page, loss_page_size=loss_page_size, trade_page=trade_page, trade_page_size=trade_page_size,
+                round_page=round_page, round_page_size=round_page_size, curve_limit=curve_limit, display_accounts=display_accounts)
+            display = (display_accounts or {}).get(account_id, {})
+            labels = {key: display.get(key) for key in ("batchId", "batchLabel", "name", "definitionVersion",
+                "executionModelVersion", "feeModelVersion", "executionPolicyVersion", "enabledAtUs")}
+            key = (account_id, self.index.versions[account_id], self.index.gap_version, self.status,
+                   json.dumps({**options, "display_accounts": labels}, sort_keys=True, default=str))
+            ready, value = self.views.get(key, lambda: self.query(account_id, **options), resource=(account_id, key[-1]))
+            if ready:
+                return value
+            return dict(meta=dict(status=self.status, complete=False, accountPending=True,
+                detailPending=True, progress=dict(self.checkpoint.status(), detailPhase="calculating")),
+                metrics=dict(accountId=account_id), curve=[], trades=[], rounds=[], lossRuns=[])
+        if account_id and _frozen is None:
+            with self.lock:
+                frozen = self._freeze(account_id)
+            result = self.query(account_id, page=page, page_size=page_size, filters=filters, sizing=sizing,
+                loss_page=loss_page, loss_page_size=loss_page_size, trade_page=trade_page, trade_page_size=trade_page_size,
+                round_page=round_page, round_page_size=round_page_size, curve_limit=curve_limit,
+                display_accounts=display_accounts, _frozen=frozen)
+            self._remember(frozen, account_id)
+            return result
+        with nullcontext() if _frozen is not None else self.lock:
+            index = _frozen or self.index
+            meta = dict(source=index.source, status=self.status, error=self.error,
+                sourceBytes=self.offset, events=index.events, firstUs=index.first_us,
+                progress=self.checkpoint.status(),
+                lastUs=index.last_us, complete=self.status == "ready", readOnly=True,
                 resumeMode=self.checkpoint.mode,
-                metricScope="complete_ledger", fingerprints=sorted(self.index.fingerprints))
+                metricScope="complete_ledger", fingerprints=sorted(index.fingerprints))
+            if _frozen is not None:
+                meta.update(index.read_meta)
             def public_metrics(derived):
                 metrics = dict(derived["metrics"])
                 # The live state's additive display metadata also describes
@@ -529,7 +610,7 @@ class PaperAnalyticsObserver:
                 metrics["batchIds"] = [metrics["batchId"]]
                 if display.get("batchId"):
                     metrics["metadataInferred"] = False
-                end = self.index.last_us or metrics["observationEndUs"]
+                end = index.last_us or metrics["observationEndUs"]
                 metrics["observationEndUs"] = end
                 metrics["observationDays"] = max(0, end - metrics["observationStartUs"]) / DAY_US
                 metrics["observationSpanDays"] = metrics["observationDays"]
@@ -537,7 +618,7 @@ class PaperAnalyticsObserver:
                 metrics["observationCoverage"] = "span_only"
                 return metrics
             if not account_id:
-                rows = [public_metrics(self.index.derived(key)) for key in self.index.accounts]
+                rows = [public_metrics(index.derived(key)) for key in index.accounts]
                 if sizing:
                     if sizing not in {"fixed", "martin11"}:
                         raise ValueError("不支持的账本")
@@ -546,16 +627,16 @@ class PaperAnalyticsObserver:
                 rows.sort(key=lambda row: row["id"])
                 rows, paging = paginate(rows, page, page_size)
                 return dict(meta=meta, rows=rows, **paging)
-            if account_id not in self.index.accounts and (
-                    self.status in {"waiting", "replaying"} or account_id in (display_accounts or {})):
+            if account_id not in index.accounts and (
+                    meta["status"] in {"waiting", "replaying"} or account_id in (display_accounts or {})):
                 return dict(meta=dict(meta, accountPending=True, complete=False), metrics=dict(accountId=account_id),
                     curve=[], trades=[], rounds=[], lossRuns=[])
-            derived = self.index.derived(account_id)
+            derived = index.derived(account_id)
             loss, loss_paging = paginate(list(reversed(derived["lossRuns"])), loss_page, loss_page_size)
             trades, trade_paging = paginate(derived["trades"], trade_page, trade_page_size)
             rounds, round_paging = paginate(derived["rounds"], round_page, round_page_size)
             failures, failure_paging = paginate(derived["failures"], loss_page, loss_page_size)
-            evidence, evidence_paging = paginate(list(reversed(self.index.gap_evidence)), loss_page, loss_page_size)
+            evidence, evidence_paging = paginate(list(reversed(index.gap_evidence)), loss_page, loss_page_size)
             sampled = sample_curve(derived["curve"], ("pnl",), curve_limit)
             return dict(meta=meta, metrics=public_metrics(derived), curve=sampled,
                 curveInfo=dict(totalPoints=len(derived["curve"]), returnedPoints=len(sampled),
@@ -564,6 +645,6 @@ class PaperAnalyticsObserver:
                 lossRunBasis="settled_trade_outcome",
                 trades=trades, tradesPage=trade_paging, rounds=rounds, roundsPage=round_paging,
                 failures=failures, failuresPage=failure_paging,
-                executionDiagnostics=list(reversed(self.index.execution_diagnostics[account_id])),
-                executionCounts=dict(self.index.execution_counts[account_id]),
+                executionDiagnostics=list(reversed(index.execution_diagnostics[account_id])),
+                executionCounts=dict(index.execution_counts[account_id]),
                 gapEvidence=evidence, gapEvidencePage=evidence_paging)

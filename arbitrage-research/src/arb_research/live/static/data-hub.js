@@ -58,6 +58,7 @@
     get("import-form").setAttribute("aria-busy", String(sending || busy(state?.job) && ["preview", "import"].includes(state.job.kind)));
   }
   async function request(path, body, signal) {
+    if (body === undefined && window.AnalysisUI) return window.AnalysisUI.readJSON(`/api/data-hub${path}`, { signal });
     const response = await fetch(`/api/data-hub${path}`, body === undefined ? { signal } : {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal,
     });

@@ -1,0 +1,302 @@
+"""Disposable incremental indexes: atomic commits, lazy trades and exact queries."""
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+import json
+import sqlite3
+import threading
+from types import SimpleNamespace
+import urllib.request
+
+import pytest
+
+from arb_research.live.analysis_index import AnalysisIndex, AnalysisViews
+from arb_research.live.combinations import CombinationIndex, CombinationObserver
+from arb_research.live.dashboard import DashboardServer
+from arb_research.live.paper_analytics import PaperAnalyticsObserver, PaperLedgerIndex
+from tests.test_live_combinations import DEFINITIONS, fill, settle
+from tests.test_paper_analytics import ledger, write_rows
+
+
+def store_fixture(tmp_path):
+    journal = tmp_path / "accounts.ndjson"
+    journal.write_bytes(b'{"original":1}\n')
+    store = AnalysisIndex(journal, "paper", {"version": 1})
+    state = dict(accounts={"A": {"cash": Decimal("123.4567890123456789")}, "B": {"cash": Decimal(2)}},
+        versions=Counter(A=1, B=1), active_round={"A": {"step": 1}}, events=2)
+    view = SimpleNamespace()
+    store.prepare()
+    store.attach(view)
+    view.trades["A"]["m1"] = {"marker": "trade-on-disk", "amount": Decimal(".1")}
+    assert store.save(journal.stat().st_size, state)
+    return store, state, view
+
+
+def test_cursor_state_trades_commit_atomically_and_retry_keeps_pending_delta(tmp_path):
+    store, state, view = store_fixture(tmp_path)
+    before = store.journal.read_bytes()
+    old_offset = len(before)
+    with store.journal.open("ab") as out:
+        out.write(b'{"original":2}\n')
+    state["accounts"]["A"]["cash"] = Decimal(99)
+    state["versions"]["A"] += 1
+    state["active_round"].clear()
+    state["events"] += 1
+    view.trades["A"]["m2"] = {"amount": Decimal(".2")}
+    with store.connection() as db, db:
+        db.execute("CREATE TRIGGER reject_commit BEFORE INSERT ON metadata BEGIN SELECT RAISE(ABORT,'injected failure'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="injected failure"):
+        store.save(store.journal.stat().st_size, state, accounts={"A"})
+    restored = AnalysisIndex(store.journal, "paper", {"version": 1})
+    offset, previous = restored.load()
+    assert offset == old_offset
+    assert previous["accounts"]["A"]["cash"] == Decimal("123.4567890123456789")
+    assert previous["active_round"]["A"]["step"] == 1
+    disk = SimpleNamespace()
+    restored.attach(disk)
+    assert "m2" not in disk.trades["A"]
+    assert len(store.pending) == 1
+    with store.connection() as db, db:
+        db.execute("DROP TRIGGER reject_commit")
+    store.save(store.journal.stat().st_size, state, accounts={"A"})
+    offset, current = AnalysisIndex(store.journal, "paper", {"version": 1}).load()
+    assert offset == store.journal.stat().st_size and not current["active_round"]
+    assert current["accounts"]["B"] == previous["accounts"]["B"]
+    assert current["accounts"]["A"]["cash"] == 99 and not store.pending
+    assert store.journal.read_bytes() == before + b'{"original":2}\n'
+
+
+@pytest.mark.parametrize("damage", ["database", "header", "state", "model", "truncate", "replace", "edit"])
+def test_invalid_derived_index_rebuilds_without_modifying_journal(tmp_path, damage):
+    store, _, _ = store_fixture(tmp_path)
+    model = {"version": 1}
+    if damage == "database":
+        store.path.write_bytes(b"not a SQLite database")
+    elif damage in {"header", "state"}:
+        with store.connection() as db, db:
+            db.execute("UPDATE " + ("metadata" if damage == "header" else "state") + " SET digest='damaged'")
+    elif damage == "model":
+        model = {"version": 2}
+    elif damage == "truncate":
+        store.journal.write_bytes(b"{}\n")
+    elif damage == "replace":
+        replacement = tmp_path / "replacement.ndjson"
+        replacement.write_bytes(store.journal.read_bytes())
+        replacement.replace(store.journal)
+    else:
+        store.journal.write_bytes(b'{"original":9}\n')
+    source = store.journal.read_bytes()
+    restored = AnalysisIndex(store.journal, "paper", model)
+    assert restored.load() is None
+    assert restored.error and restored.mode == "full"
+    assert store.journal.read_bytes() == source
+    with restored.connection() as db:
+        assert db.execute("SELECT count(*) FROM trades").fetchone()[0] == 0
+    if damage in {"database", "header"}:
+        assert list(tmp_path.glob("*.invalid-*"))
+
+
+def test_restoring_state_does_not_read_or_deserialize_trade_history(tmp_path, monkeypatch):
+    store, state, _ = store_fixture(tmp_path)
+    import arb_research.live.analysis_index as module
+    original = module.checked
+    def small_only(body, digest):
+        assert "trade-on-disk" not in body, "startup must not unpack trade history"
+        return original(body, digest)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(module, "checked", small_only)
+        restored = AnalysisIndex(store.journal, "paper", {"version": 1})
+        _, loaded = restored.load()
+    assert loaded["accounts"] == state["accounts"] and loaded["trades"] == {}
+    view = SimpleNamespace()
+    restored.attach(view)
+    assert view.trades["A"]["m1"]["amount"] == Decimal(".1")
+    assert dict(view.trades["B"].items()) == {}
+
+
+def test_append_only_writes_touched_accounts_and_new_trades(tmp_path):
+    store, state, view = store_fixture(tmp_path)
+    with store.connection() as db:
+        db.executescript("""
+            CREATE TABLE writes(section TEXT, key TEXT);
+            CREATE TRIGGER state_writes AFTER INSERT ON state BEGIN INSERT INTO writes VALUES(new.section,new.key); END;
+            CREATE TRIGGER trade_writes AFTER INSERT ON trades BEGIN INSERT INTO writes VALUES('trades',new.market); END;
+        """)
+    with store.journal.open("ab") as out:
+        out.write(b'{"original":2}\n')
+    state["versions"]["A"] += 1
+    view.trades["A"]["m2"] = {"amount": Decimal(2)}
+    store.save(store.journal.stat().st_size, state, accounts={"A"})
+    with store.connection() as db:
+        writes = db.execute("SELECT section,key FROM writes").fetchall()
+    assert ("trades", "m2") in writes and ("trades", "m1") not in writes
+    assert not any(key == '"B"' for _, key in writes)
+
+
+@pytest.mark.parametrize("sort", ["pnl", "maxDrawdown", "offsetRate", "maxLossStreak", "balance", "observationDays", "roiPct"])
+@pytest.mark.parametrize("options", [dict(mode="all"), dict(mode="reverse"), dict(mode="exclusive"),
+    dict(mode="all", rule="A", peer="B"), dict(mode="all", search="策略a"),
+    dict(mode="all", favorites={"A~B", "A~C"}), dict(mode="all", favorites=set()),
+    dict(mode="all", filters=[dict(field="drawdownU", op="<=", value=5), dict(field="roiPct", op=">=", value=-1)]),
+    dict(mode="all", filters=[dict(field="offsetRate", op="!=", value=0)]),
+    dict(mode="all", filters=[dict(field="observationDays", op=">=", value=0)])])
+def test_sql_filter_sort_pagination_matches_complete_memory_model(tmp_path, sort, options):
+    a, b = fill("A", "m", side="UP"), fill("B", "m", side="DOWN", cost="2", quantity="4")
+    rows = [a, b, settle(a), settle(b)]
+    journal = tmp_path / "combinations.ndjson"
+    write_rows(journal, rows)
+    observer = CombinationObserver(journal, DEFINITIONS)
+    observer.refresh()
+    assert observer.status == "ready", observer.error
+    query = dict(sort=sort, page=2, page_size=1, **options)
+    actual = observer.query(**query)
+    header = observer.checkpoint.header
+    try:
+        observer.checkpoint.header = None
+        expected = observer.query(**query)
+    finally:
+        observer.checkpoint.header = header
+    actual.pop("meta")
+    expected.pop("meta")
+    assert actual == expected
+
+
+def test_cached_lists_are_queryable_before_background_restore(tmp_path, monkeypatch):
+    journal = tmp_path / "accounts.ndjson"
+    a = fill("A", "m")
+    write_rows(journal, [a, settle(a)])
+    first = CombinationObserver(journal, DEFINITIONS)
+    first.refresh()
+    expected = first.query(mode="all")["rows"]
+    restarted = CombinationObserver(journal, DEFINITIONS)
+    assert not restarted.checkpoint.attempted
+    monkeypatch.setattr(CombinationIndex, "consume", lambda *_: pytest.fail("HTTP list must not replay history"))
+    assert restarted.query(mode="all")["rows"] == expected
+    assert restarted.query(pair="A~B", defer=True)["detailPending"]
+
+
+def test_unrelated_strategy_append_preserves_pair_detail_cache(tmp_path, monkeypatch):
+    journal = tmp_path / "accounts.ndjson"
+    a = fill("A", "m")
+    write_rows(journal, [a, settle(a)])
+    observer = CombinationObserver(journal, DEFINITIONS)
+    observer.refresh()
+    result = observer.query(pair="A~B")
+    monkeypatch.setattr(CombinationIndex, "detail", lambda *_args, **_kw: pytest.fail("unrelated C must not rebuild A/B"))
+    with journal.open("a") as out:
+        out.write(json.dumps(fill("C", "other", at=40)) + "\n")
+    observer.refresh()
+    assert observer.query(pair="A~B")["detail"]["pnl"] == result["detail"]["pnl"]
+
+
+def test_deferred_account_calculation_does_not_hold_replay_or_progress_lock(tmp_path, monkeypatch):
+    journal = tmp_path / "accounts.ndjson"
+    rows = ledger([-1, 3])
+    write_rows(journal, rows)
+    observer = PaperAnalyticsObserver(journal, "inventory")
+    observer.refresh()
+    entered, release = threading.Event(), threading.Event()
+    calculate = PaperLedgerIndex.derived
+    def paused(index, key):
+        entered.set()
+        assert release.wait(3)
+        return calculate(index, key)
+    monkeypatch.setattr(PaperLedgerIndex, "derived", paused)
+    account = rows[0]["accountId"]
+    try:
+        assert observer.query(account, defer=True)["meta"]["detailPending"]
+        assert entered.wait(1)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pool.submit(observer.refresh).result(timeout=1)
+            assert pool.submit(observer.progress).result(timeout=1)["readBytes"] == journal.stat().st_size
+    finally:
+        release.set()
+        observer.views.worker.shutdown(wait=True)
+    result = observer.query(account, defer=True)
+    assert result["metrics"]["pnl"] == 2 and result["meta"]["complete"]
+
+
+def test_detail_queue_is_bounded_and_duplicate_requests_share_work():
+    views = AnalysisViews()
+    entered, release = threading.Event(), threading.Event()
+    def paused():
+        entered.set()
+        assert release.wait(3)
+        return 42
+    try:
+        assert views.get("same", paused) == (False, None)
+        assert entered.wait(1)
+        assert views.get("same", lambda: pytest.fail("duplicate work")) == (False, None)
+        for key in range(50):
+            views.get(key, lambda: 1)
+        assert len(views.views) <= 16
+    finally:
+        release.set()
+        views.worker.shutdown(wait=True)
+
+
+def test_new_detail_version_replaces_obsolete_queued_versions():
+    views = AnalysisViews()
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    def paused():
+        entered.set()
+        assert release.wait(3)
+        return 0
+    try:
+        views.get(0, paused, resource="A")
+        assert entered.wait(1)
+        for version in range(1, 50):
+            views.get(version, lambda version=version: calls.append(version), resource="A")
+        assert len(views.views) == len(views.resources) == 2
+    finally:
+        release.set()
+        views.worker.shutdown(wait=True)
+    assert calls == [49]
+
+
+def test_http_progress_does_not_wait_for_any_history_lock(tmp_path):
+    journal = tmp_path / "absent.ndjson"
+    server = DashboardServer(lambda: {}, port=0, inventory_journal=journal)
+    server.start()
+    try:
+        with server.combinations.lock, server.paper_analytics["inventory"].lock, server.paper_quality.lock:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{server.port}/api/analysis-status", timeout=1) as response:
+                progress = json.load(response)
+        assert progress["combinations"]["inventory"]["readBytes"] == 0
+        assert progress["accounts"]["inventory"]["indexFormat"] == "sqlite-v2"
+        assert progress["quality"]["status"] == "waiting"
+    finally:
+        server.stop()
+
+
+def test_frozen_account_response_keeps_its_cursor_and_finances_together(tmp_path, monkeypatch):
+    journal = tmp_path / "accounts.ndjson"
+    rows = ledger([-1, 3])
+    write_rows(journal, rows)
+    observer = PaperAnalyticsObserver(journal, "inventory")
+    observer.refresh()
+    old_size, old_events = observer.offset, observer.index.events
+    entered, release = threading.Event(), threading.Event()
+    calculate = PaperLedgerIndex.derived
+    def paused(index, key):
+        entered.set()
+        assert release.wait(3)
+        return calculate(index, key)
+    account = rows[0]["accountId"]
+    with monkeypatch.context() as scoped, ThreadPoolExecutor(max_workers=1) as pool:
+        scoped.setattr(PaperLedgerIndex, "derived", paused)
+        pending = pool.submit(observer.query, account)
+        try:
+            assert entered.wait(1)
+            with journal.open("a") as out:
+                out.write("".join(json.dumps(row) + "\n" for row in ledger([-1, 3, -1])[len(rows):]))
+            observer.refresh()
+        finally:
+            release.set()
+        frozen = pending.result(timeout=1)
+    assert frozen["meta"]["sourceBytes"] == old_size and frozen["meta"]["events"] == old_events
+    assert frozen["metrics"]["pnl"] == 2
+    current = observer.query(account)
+    assert current["metrics"]["pnl"] == 1 and current["meta"]["sourceBytes"] > old_size

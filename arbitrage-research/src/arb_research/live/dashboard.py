@@ -171,6 +171,12 @@ class DashboardServer:
                     self._send(b'{"ready":true}', 'application/json')
                     return
                 url = urlsplit(self.path)
+                if url.path == "/api/analysis-status":
+                    # This endpoint never acquires an observer's history lock.
+                    payload = dict(combinations={key: item.progress() for key, item in combination_observers.items()},
+                        accounts={key: item.progress() for key, item in analytics.items()}, quality=quality.progress())
+                    self._send(json.dumps(payload, ensure_ascii=False).encode(), "application/json")
+                    return
                 if data_hub_http.get(self, data_hub, url):
                     return
                 if url.path == "/api/live-comparison":
@@ -243,7 +249,7 @@ class DashboardServer:
                         if batch is None or not batch.get("definitions"):
                             self._send(json.dumps({"error": "该账本未配置规则说明"}, ensure_ascii=False).encode(), "application/json", 404)
                             return
-                        book = build_rulebook(batch["definitions"])
+                        book = build_rulebook(batch["definitions"], execution_profile=batch.get('executionProfile'))
                         book.update(batchId=source, definitionVersion=batch.get("definitionVersion"),
                                     fingerprint=batch.get("fingerprint", book["fingerprint"]))
                         payload = json.dumps(book, ensure_ascii=False).encode()
@@ -275,7 +281,7 @@ class DashboardServer:
                             page_size=int(value("pageSize")) if "pageSize" in args else None,
                             loss_page=int(value("lossPage", "1")), loss_page_size=int(value("lossPageSize", "50")),
                             market_page=int(value("marketPage", "1")), market_page_size=int(value("marketPageSize", "50")),
-                            curve_limit=int(value("curveLimit", "400")))
+                            curve_limit=int(value("curveLimit", "400")), defer=value("async") == "1")
                     except (ValueError, KeyError) as exc:
                         self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
                         return
@@ -311,7 +317,7 @@ class DashboardServer:
                             loss_page=int(value("lossPage", "1")), loss_page_size=int(value("lossPageSize", "50")),
                             trade_page=int(value("tradePage", "1")), trade_page_size=int(value("tradePageSize", "50")),
                             round_page=int(value("roundPage", "1")), round_page_size=int(value("roundPageSize", "50")),
-                            curve_limit=int(value("curveLimit", "400")), display_accounts=display_accounts)
+                            curve_limit=int(value("curveLimit", "400")), display_accounts=display_accounts, defer=value("async") == "1")
                     except (ValueError, KeyError) as exc:
                         self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
                         return
@@ -355,7 +361,7 @@ class DashboardServer:
                     self._send(json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode(), "application/json")
                     return
                 name = "index.html" if self.path in {"/", "/index.html"} else self.path.lstrip("/")
-                if name not in {"index.html", "monitor.css", "monitor.js", "state-poller.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js", "paper-ui.js", "data-quality.js", "live-comparison.js", "data-hub.js", "data-hub.css", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
+                if name not in {"index.html", "monitor.css", "monitor.js", "analysis-ui.js", "state-poller.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js", "paper-ui.js", "data-quality.js", "live-comparison.js", "data-hub.js", "data-hub.css", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
                     self.send_error(404)
                     return
                 path = STATIC_DIR / name
@@ -463,8 +469,8 @@ class DashboardServer:
         if startup is None:
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
             self._thread.start()
-        for observer in combination_observers.values():
-            observer.start(lazy=True)
+        for index, observer in enumerate(combination_observers.values()):
+            observer.start(lazy=True, warm_after=8 + index * 30)
         for reader in analytics.values():
             reader.start(lazy=True)
         quality.start(lazy=True)

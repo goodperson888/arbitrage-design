@@ -5,7 +5,7 @@ monetary event updates only pairs containing its strategy, within one sizing.
 """
 from __future__ import annotations
 
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import Future
 from copy import copy
 from decimal import Decimal as D
@@ -15,10 +15,10 @@ from pathlib import Path
 import threading
 from time import perf_counter
 
-from .analysis_checkpoint import (AnalysisCheckpoint, HISTORY_GATE,
-                                  HISTORY_SLICE_SECONDS, restore_fields)
-from .paper_analytics import (DAY_US, account_status, equity_curve, filter_rows,
-                              loss_runs, paginate, sample_curve)
+from .analysis_checkpoint import HISTORY_GATE, HISTORY_SLICE_SECONDS, restore_fields
+from .analysis_index import AnalysisIndex, AnalysisViews
+from .paper_analytics import (DAY_US, FILTER_FIELDS, account_status, equity_curve, filter_rows,
+                              loss_runs, paginate, parse_filters, sample_curve)
 
 
 VERSION = "combinations-v1"
@@ -132,7 +132,7 @@ class Pair:
 
 class CombinationIndex:
     cache_fields = ("accounts", "trades", "account_metadata", "account_first", "gaps", "failure_events",
-                    "fingerprint", "first_us", "last_us", "pending_at", "events", "fills", "settlements")
+                    "fingerprint", "first_us", "last_us", "pending_at", "events", "fills", "settlements", "account_versions")
 
     def __init__(self, definitions, expected_fingerprint=None):
         self.definitions = {s["id"]: s for s in definitions}
@@ -147,6 +147,8 @@ class CombinationIndex:
         self.pending_at, self.dirty = None, set()
         self.row_cache, self.changed_rows = {}, set(self.pairs)
         self.events = self.fills = self.settlements = 0
+        self.account_versions = Counter()
+        self.persist_accounts, self.persist_pairs = set(), set()
 
     def checkpoint_state(self):
         self.flush()
@@ -194,6 +196,9 @@ class CombinationIndex:
             raise ValueError("组合观察发现未知策略或账本")
         previous = self.accounts.get((sizing, rule), {})
         account_key = sizing, rule
+        self.persist_accounts.add(account_key)
+        self.account_versions[account_key] += 1
+        self.changed_rows.update((sizing, *sorted((rule, other))) for other in self.rules if other != rule)
         self.account_first[account_key] = min(self.account_first.get(account_key, at), at)
         if isinstance(row.get("metadata"), dict):
             self.account_metadata[account_key] = {**self.account_metadata.get(account_key, {}), **row["metadata"]}
@@ -266,6 +271,7 @@ class CombinationIndex:
 
     def rows(self):
         self.flush()
+        self.persist_pairs.update(self.changed_rows)
         for sizing, left, right in self.changed_rows:
             pair = self.pairs[sizing, left, right]
             r = {k: float(v) if isinstance(v, D) else v for k, v in pair.totals.items()}
@@ -312,6 +318,7 @@ class CombinationIndex:
                      lastObservedAtUs=self.last_us, observationCoverage="span_only",
                      maxLegLossStreak=r["maxLossStreak"], lossStreakBasis="max_leg_outcome_streak")
             r["drawdownReduction"] = min(r["aMaxDrawdown"], r["bMaxDrawdown"]) - r["maxDrawdown"]
+            r["detailVersion"] = self.account_versions[sizing, left] + self.account_versions[sizing, right]
             self.row_cache[sizing, left, right] = r
         self.changed_rows.clear()
         return [self.row_cache[key] for key in self.pairs]
@@ -324,7 +331,7 @@ class CombinationIndex:
         """
         view = copy(self)
         keys = [(sizing, rule) for rule in (left, right)]
-        view.trades = {key: dict(self.trades.get(key, {})) for key in keys}
+        view.trades = {key: dict(self.trades.get(key, {}).items()) for key in keys}
         view.accounts = {key: dict(self.accounts.get(key, {})) for key in keys}
         view.account_first = {key: self.account_first[key] for key in keys if key in self.account_first}
         view.gaps = {key: set(self.gaps.get(key, ())) for key in keys}
@@ -451,15 +458,20 @@ class CombinationObserver:
         self.snapshot_lock = threading.Lock()
         self.detail_lock = threading.Lock()
         self.detail_cache = OrderedDict()
+        self.views = AnalysisViews()
         self.revision = 0
         self.reader_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.thread = None
         self.demand = threading.Event()
-        self.checkpoint = AnalysisCheckpoint(journal, "combinations", dict(
-            version="combinations-index-1", definitions=list(self.index.definitions.values()), fingerprint=expected_fingerprint))
+        self.checkpoint = AnalysisIndex(journal, "combinations", dict(
+            version="combinations-index-2", definitions=list(self.index.definitions.values()), fingerprint=expected_fingerprint))
         self.snapshot = self.index.rows()
         self._publish()
+        if self.checkpoint.path.is_file():
+            # Validate just the small header. Published lists can be queried
+            # before the background worker restores account/pair state.
+            self.checkpoint.prepare()
 
     def _publish(self):
         """Replace a complete read model; list queries never acquire the writer lock."""
@@ -481,6 +493,7 @@ class CombinationObserver:
                 failureAccounts=sum(int(a.get("capLossCycles", 0)) > 0
                     for (s, _), a in self.index.accounts.items() if s == sizing),
                 scope="existing-inventory", resumeMode=self.checkpoint.mode,
+                progress=self.checkpoint.status(), complete=self.status == "ready",
                 batchIds=sorted({batch for r in rows for batch in r["batchIds"]}))
             published[sizing] = dict(revision=self.revision, rows=rows,
                 pairs={r["id"]: r for r in rows}, meta=meta)
@@ -499,23 +512,26 @@ class CombinationObserver:
                 if not self.journal.exists():
                     return
                 if not self.checkpoint.attempted:
+                    self.checkpoint.note("restoring_index", self.offset, self.index.events)
                     cached = self.checkpoint.load()
                     if cached is not None:
                         try:
                             restored = CombinationIndex(list(self.index.definitions.values()), self.index.fingerprint)
                             restored.restore_checkpoint(cached[1])
                         except (ValueError, KeyError, TypeError, IndexError, AttributeError):
-                            pass
+                            self.checkpoint.reset("组合分析索引结构不匹配，正在重建")
                         else:
                             self.index, self.offset = restored, cached[0]
                             self.checkpoint.mode = "indexed"
                             changed = True
+                    self.checkpoint.attach(self.index)
                 stat = self.journal.stat()
                 identity = (stat.st_dev, stat.st_ino)
                 if self.identity is not None and (identity != self.identity or stat.st_size < self.offset):
                     raise ValueError("原账本被替换或截断；请重启组合观察重新核对")
                 self.identity = identity
                 with self.lock, self.journal.open("rb") as stream:
+                    self.checkpoint.note("reading", self.offset, self.index.events)
                     stream.seek(self.offset)
                     limit = self.offset + 8 * 1024 * 1024
                     deadline = perf_counter() + self.replay_slice_seconds
@@ -531,6 +547,7 @@ class CombinationObserver:
                         if perf_counter() >= deadline:
                             break
                     if changed:
+                        self.checkpoint.note("summarizing", self.offset, self.index.events)
                         self.snapshot = self.index.rows()
                         self.revision += 1
                     self.error = None
@@ -540,24 +557,41 @@ class CombinationObserver:
                     previous = self._read("fixed")["meta"]
                     if changed or previous["status"] != self.status or previous["error"] != self.error:
                         self._publish()
-                    if changed and self.checkpoint.due(self.status == "ready"):
-                        self.checkpoint.save(self.offset, self.index.checkpoint_state(), force=True)
+                    if changed:
+                        self.checkpoint.note("saving_index", self.offset, self.index.events)
+                        self._save_index()
+                    self.checkpoint.note("ready" if self.status == "ready" else "reading", self.offset, self.index.events)
             except Exception as exc:
                 with self.lock:
                     self.error = f"{type(exc).__name__}: {exc}"
                     self.status = "error"
+                    self.checkpoint.note("error", self.offset, self.index.events, error=self.error)
                     # Preserve the last complete publication if replay fails.
                     with self.snapshot_lock:
                         self.published = {s: dict(p, meta=dict(p["meta"],
                             status=self.status, error=self.error)) for s, p in self.published.items()}
 
-    def start(self, *, lazy=False):
+    def _save_index(self):
+        if self.checkpoint.save(self.offset, self.index.checkpoint_state(), force=True,
+                accounts=self.index.persist_accounts, pairs=self.index.persist_pairs,
+                rows=(self.index.row_cache[key] for key in self.index.persist_pairs),
+                meta={s: p["meta"] for s, p in self.published.items()}):
+            self.index.persist_accounts.clear()
+            self.index.persist_pairs.clear()
+
+    def progress(self):
+        return dict(self.checkpoint.status(), status=self.status, error=self.error)
+
+    def start(self, *, lazy=False, warm_after=None):
         if not lazy:
             self.demand.set()
         def run():
+            warm_at = perf_counter() + warm_after if warm_after is not None else None
             while not self.stop_event.is_set():
                 if not self.demand.wait(.2):
-                    continue
+                    if warm_at is None or perf_counter() < warm_at:
+                        continue
+                    self.demand.set()
                 previous_offset = self.offset
                 with HISTORY_GATE:
                     self.refresh()
@@ -567,17 +601,19 @@ class CombinationObserver:
         self.thread.start()
 
     def stop(self):
+        self.views.stop()
         self.stop_event.set()
         if self.thread:
             self.thread.join(timeout=3)
         if not self.thread or not self.thread.is_alive():
             with self.lock:
                 if self.status in {"ready", "replaying"}:
-                    self.checkpoint.save(self.offset, self.index.checkpoint_state(), force=True)
+                    self._save_index()
 
     def _detail(self, sizing, left, right, published, since, **options):
         def cache_key(state):
-            return (state["revision"], sizing, left, right, since, tuple(sorted(options.items())))
+            row = state["pairs"].get(f"{left}~{right}", {})
+            return (row.get("detailVersion", state["revision"]), sizing, left, right, since, tuple(sorted(options.items())))
 
         key = cache_key(published)
         with self.detail_lock:
@@ -616,9 +652,22 @@ class CombinationObserver:
                 future.set_exception(exc)
         return published, future.result()
 
+    @staticmethod
+    def _detail_response(published, pair, detail, progress):
+        # Monetary detail is cached by the two legs' versions. Observation
+        # span still advances when an unrelated strategy appends a record.
+        end = published["meta"]["lastUs"]
+        def observed(values):
+            days = max(0, (end or 0) - values["observationStartUs"]) / DAY_US
+            return dict(values, observationEndUs=end, lastObservedAtUs=end,
+                observationDays=days, observationSpanDays=days)
+        detail = observed(detail)
+        detail["perLeg"] = [dict(leg, metrics=observed(leg["metrics"])) for leg in detail["perLeg"]]
+        return dict(meta=dict(published["meta"], progress=progress), pair=dict(published["pairs"][pair]), detail=detail)
+
     def query(self, *, sizing="martin11", mode="reverse", sort="offsetRate", search="", rule="", peer="",
               offset=0, limit=30, favorites=None, pair=None, since=0, filters=None, page=None, page_size=None,
-              loss_page=1, loss_page_size=50, market_page=1, market_page_size=50, curve_limit=400):
+              loss_page=1, loss_page_size=50, market_page=1, market_page_size=50, curve_limit=400, defer=False):
         self.demand.set()
         if sizing not in ("fixed", "martin11") or mode not in ("reverse", "exclusive", "all"):
             raise ValueError("不支持的账本或榜单")
@@ -631,12 +680,44 @@ class CombinationObserver:
             pair = f"{left}~{right}"
             if pair not in published["pairs"]:
                 raise ValueError("未知组合")
+            if defer and not self.checkpoint.attempted and self.checkpoint.header is not None:
+                return dict(meta=dict(published["meta"], progress=self.checkpoint.status()),
+                    pair=dict(published["pairs"][pair]), detailPending=True)
+            if defer:
+                options = dict(loss_page=loss_page, loss_page_size=loss_page_size, market_page=market_page,
+                    market_page_size=market_page_size, curve_limit=curve_limit)
+                key = (sizing, pair, since, published["pairs"][pair].get("detailVersion"), tuple(sorted(options.items())))
+                ready, value = self.views.get(key, lambda: self.query(sizing=sizing, pair=pair, since=since, **options),
+                    resource=(sizing, pair, since, key[-1]))
+                if ready:
+                    current = self._read(sizing)
+                    if value["pair"].get("detailVersion") == current["pairs"][pair].get("detailVersion"):
+                        return self._detail_response(current, pair, value["detail"], self.checkpoint.status())
+                    return value
+                return dict(meta=dict(published["meta"], progress=self.checkpoint.status()),
+                    pair=dict(published["pairs"][pair]), detailPending=True)
             published, detail = self._detail(sizing, left, right, published, since,
                 loss_page=loss_page, loss_page_size=loss_page_size, market_page=market_page,
                 market_page_size=market_page_size, curve_limit=curve_limit)
-            return dict(meta=dict(published["meta"]), pair=dict(published["pairs"][pair]), detail=detail)
-        rows = list(published["rows"])
+            return self._detail_response(published, pair, detail, self.checkpoint.status())
         meta = dict(published["meta"])
+        meta["progress"] = self.checkpoint.status()
+        allowed = {"offsetRate", "offsetAmount", "oppositeMarkets", "oppositeRate", "exclusivePnl", "pnl", "maxDrawdown", "currentDrawdown", "maxMarketLoss", "maxNetLoss", "drawdownReduction", "markets", "roiPct", "maxDrawdownPct", "settledTrades", "observationDays", "failures", "maxLossStreak", "balance"}
+        if sort not in allowed:
+            raise ValueError("不支持的排序")
+        if self.checkpoint.header is not None and self.status != "error":
+            # HTTP requests query committed SQLite rows; no history replay or
+            # details calculation runs on the list/filter path.
+            result = self.checkpoint.query_rows(sizing=sizing, mode=mode, sort=sort, search=search,
+                rule=rule, peer=peer, favorites=favorites, filters=parse_filters(filters),
+                page=page, page_size=page_size if page_size is not None else limit, offset=offset,
+                fields=FILTER_FIELDS | allowed | {"exclusiveMarkets", "observationStartUs"}, last_us=meta["lastUs"])
+            committed = result["meta"].get("sourceBytes") == self.offset
+            result["meta"].update(progress=self.checkpoint.status(),
+                status="replaying" if self.status == "ready" and not committed else self.status,
+                complete=self.status == "ready" and committed, error=self.error)
+            return result
+        rows = list(published["rows"])
         if mode == "reverse":
             rows = [r for r in rows if r["oppositeMarkets"]]
         elif mode == "exclusive":
@@ -653,9 +734,6 @@ class CombinationObserver:
             needle = search.casefold()
             rows = [r for r in rows if needle in f'{r["nameA"]} {r["nameB"]} {r["id"]}'.casefold()]
         rows = filter_rows(rows, filters)
-        allowed = {"offsetRate", "offsetAmount", "oppositeMarkets", "oppositeRate", "exclusivePnl", "pnl", "maxDrawdown", "currentDrawdown", "maxMarketLoss", "maxNetLoss", "drawdownReduction", "markets", "roiPct", "maxDrawdownPct", "settledTrades", "observationDays", "failures", "maxLossStreak", "balance"}
-        if sort not in allowed:
-            raise ValueError("不支持的排序")
         ascending = sort in {"maxDrawdown", "currentDrawdown", "maxMarketLoss", "maxNetLoss", "maxDrawdownPct"}
         rows.sort(key=lambda r: (r[sort] is not None, -r[sort] if ascending else r[sort] if r[sort] is not None else -float("inf"), r["markets"], r["id"]), reverse=True)
         limit = min(100, max(1, int(page_size if page_size is not None else limit)))

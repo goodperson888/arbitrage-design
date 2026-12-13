@@ -186,9 +186,8 @@
     const target = node.querySelector("[data-quality-content]");
     try {
       const params = new URLSearchParams({ source: node.dataset.qualitySource, accountId: node.dataset.qualityAccountId, tradePage: node.dataset.qualityTradePage || "1", tradePageSize: "30" });
-      const response = await fetch(`/api/paper-quality?${params}`, { cache: "no-store" });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      const url = `/api/paper-quality?${params}`;
+      const data = root.AnalysisUI ? await root.AnalysisUI.readJSON(url) : await (await fetch(url, { cache: "no-store" })).json();
       if (node.isConnected) { target.querySelectorAll("[data-quality-load-error]").forEach((error) => error.remove()); UI.patch(target, accountMarkup(data)); node.dataset.qualityFetchedAt = Date.now(); }
     } catch (error) {
       if (node.isConnected) {
@@ -277,9 +276,7 @@
     busy = true;
     get("quality-refresh").disabled = true;
     try {
-      const response = await fetch("/api/paper-quality", { cache: "no-store" });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      const data = root.AnalysisUI ? await root.AnalysisUI.readJSON("/api/paper-quality") : await (await fetch("/api/paper-quality", { cache: "no-store" })).json();
       const errors = [...(data.meta?.errors || [])];
       const journal = data.runtime?.journal || {};
       if (journal.lastError) errors.push(`异常日志写入：${journal.lastError}`);

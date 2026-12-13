@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const helpers = require('../../src/arb_research/live/static/inventory.js');
+const analysis = require('../../src/arb_research/live/static/analysis-ui.js');
 
 function combinationView({ fetchResponse, timers = {} } = {}) {
   const nodes = new Map(), calls = [], storage = new Map();
@@ -15,8 +16,8 @@ function combinationView({ fetchResponse, timers = {} } = {}) {
       addEventListener(type, handler) { this.listeners[type] = handler; }, querySelectorAll: () => [], querySelector: () => null, contains: () => false });
     return nodes.get(id);
   };
-  const contexts = [];
-  const window = { addEventListener() {}, InventoryStrategyExport: helpers, InventoryRules: { revision: 1 }, PaperUI: {
+  const contexts = [], signals = [], listeners = {};
+  const window = { addEventListener(type, handler) { listeners[type] = handler; }, InventoryStrategyExport: helpers, InventoryRules: { revision: 1 }, PaperUI: {
     stamp: (value) => String(value || '—'), bindFilters() {}, pagerMarkup: () => '', bindPager: () => () => {},
     readFilters: () => ({}), accountMetrics: (account) => account, updateFilterContext: (_id, rows) => contexts.push(rows),
     patch: (target, markup) => { target.innerHTML = markup; },
@@ -24,15 +25,18 @@ function combinationView({ fetchResponse, timers = {} } = {}) {
   const document = { getElementById: node, querySelectorAll: () => [], activeElement: null };
   const fetch = async (url, options) => {
     calls.push(new URL(url, 'http://localhost'));
+    signals.push(options?.signal);
     if (fetchResponse) return fetchResponse(url, options);
     return { ok: true, json: async () => ({ meta: { status: 'ready' }, rows: [], total: 0 }) };
   };
+  window.AnalysisUI = { ...analysis, createReader: options => analysis.createReader({ ...options, fetch,
+    later: timers.setTimeout || setTimeout, cancel: timers.clearTimeout || clearTimeout }) };
   vm.runInNewContext(readFileSync(new URL('../../src/arb_research/live/static/combinations.js', import.meta.url), 'utf8'), {
     window, document, fetch, URLSearchParams, console, setInterval() {},
     setTimeout: timers.setTimeout || setTimeout, clearTimeout: timers.clearTimeout || clearTimeout,
     localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
   });
-  return { window, node, calls, storage, contexts };
+  return { window, node, calls, storage, contexts, signals, listeners };
 }
 
 const state = {
@@ -73,7 +77,7 @@ test('favorite records retain the original inventory key and are isolated across
 
 const response = (total = 0) => ({ ok: true, json: async () => ({ meta: { status: 'ready' }, rows: [], total }) });
 
-test('rapid filter changes keep one active request and only fetch the latest controls next', async () => {
+test('rapid filter changes abort old requests and only the latest controls can render', async () => {
   const pending = [];
   const view = combinationView({ fetchResponse: () => new Promise((resolve) => pending.push(resolve)) });
   view.window.renderCombinations(state);
@@ -85,17 +89,18 @@ test('rapid filter changes keep one active request and only fetch the latest con
   }
   view.node('combination-sizing').value = 'fixed';
   view.node('combination-sizing').listeners.change();
-  assert.equal(view.calls.length, 1);
-  pending.shift()(response(999));
+  assert.equal(view.calls.length, 6);
+  assert.ok(view.signals.slice(0, -1).every(signal => signal.aborted));
+  assert.equal(view.signals.at(-1).aborted, false);
+  for (const resolve of pending.slice(0, -1)) resolve(response(999));
   await settled();
-  assert.equal(view.calls.length, 2);
-  assert.equal(view.calls[1].searchParams.get('search'), 'ATR10');
-  assert.equal(view.calls[1].searchParams.get('sizing'), 'fixed');
+  assert.equal(view.calls.at(-1).searchParams.get('search'), 'ATR10');
+  assert.equal(view.calls.at(-1).searchParams.get('sizing'), 'fixed');
   assert.doesNotMatch(view.node('combination-count').textContent, /999/);
-  pending.shift()(response(12));
+  pending.at(-1)(response(12));
   await settled();
   assert.match(view.node('combination-count').textContent, /12组/);
-  assert.equal(view.calls.length, 2);
+  assert.equal(view.calls.length, 6);
 });
 
 test('debounced search never piles up requests while the server is busy', async () => {
@@ -103,21 +108,20 @@ test('debounced search never piles up requests while the server is busy', async 
   let nextTimer = 0;
   const view = combinationView({
     fetchResponse: () => new Promise((resolve) => pending.push(resolve)),
-    timers: { setTimeout(fn) { timers.set(++nextTimer, fn); return nextTimer; }, clearTimeout(id) { timers.delete(id); } },
+    timers: { setTimeout(fn, ms) { timers.set(++nextTimer, { fn, ms }); return nextTimer; }, clearTimeout(id) { timers.delete(id); } },
   });
   view.node('panel-combinations').hidden = false;
   for (const search of ['A', 'AT', 'ATR', 'ATR10']) {
     view.node('combination-search').value = search;
     view.node('combination-search').listeners.input();
-    for (const [id, fn] of timers) { timers.delete(id); fn(); }
   }
+  assert.equal(view.calls.length, 0);
+  for (const [id, { fn, ms }] of timers) if (ms === 300) { timers.delete(id); fn(); }
   assert.equal(view.calls.length, 1);
+  assert.equal(view.calls[0].searchParams.get('search'), 'ATR10');
   pending.shift()(response());
   await settled();
-  assert.equal(view.calls.length, 2);
-  assert.equal(view.calls[1].searchParams.get('search'), 'ATR10');
-  pending.shift()(response());
-  await settled();
+  assert.equal(view.calls.length, 1);
 });
 
 test('switching batches while busy skips stale results and fetches the latest source', async () => {
@@ -130,13 +134,13 @@ test('switching batches while busy skips stale results and fetches the latest so
     view.node('combination-source').value = `new-methods-20261206-d${delay}`;
     view.node('combination-source').listeners.change();
   }
-  assert.equal(view.calls.length, 1);
+  assert.equal(view.calls.length, 3);
+  assert.ok(view.signals.slice(0, -1).every(signal => signal.aborted));
   pending.shift()({ ok: false, status: 500, json: async () => ({ error: '旧批次错误' }) });
   await settled();
-  assert.equal(view.calls.length, 2);
-  assert.equal(view.calls[1].searchParams.get('source'), 'new-methods-20261206-d1000');
+  assert.equal(view.calls.at(-1).searchParams.get('source'), 'new-methods-20261206-d1000');
   assert.doesNotMatch(view.node('combination-error').textContent, /旧批次错误/);
-  pending.shift()(response(5));
+  pending.at(-1)(response(5));
   await settled();
   assert.match(view.node('combination-coverage').textContent, /1秒/);
 });
@@ -148,12 +152,14 @@ test('leaving the combination panel prevents queued work and a later change resu
   view.node('combination-sort').listeners.change();
   view.node('combination-sort').listeners.change();
   view.node('panel-combinations').hidden = true;
-  pending.shift()(response());
+  view.listeners['monitor-tab-change']();
+  assert.ok(view.signals.every(signal => signal.aborted));
+  pending.forEach(resolve => resolve(response()));
   await settled();
-  assert.equal(view.calls.length, 1);
+  assert.equal(view.calls.length, 2);
   view.node('panel-combinations').hidden = false;
   view.node('combination-sort').listeners.change();
-  assert.equal(view.calls.length, 2);
-  pending.shift()(response());
+  assert.equal(view.calls.length, 3);
+  pending.at(-1)(response());
   await settled();
 });

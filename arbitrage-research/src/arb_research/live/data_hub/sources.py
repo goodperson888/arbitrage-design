@@ -17,7 +17,7 @@ from .common import MAX_ROW_BYTES, strict_json
 
 MARKET_STREAMS = {"raw", "events", "signals", "paper", "markets", "labels", "features",
                   "venue_snapshots", "lead_lag", "polymarket_snapshots", "polymarket_trades",
-                  "health", "sessions", "quality"}
+                  "health", "sessions", "quality", "execution_metadata"}
 STAT_STREAMS = {"paper", "quality"}
 
 

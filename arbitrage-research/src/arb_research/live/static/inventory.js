@@ -78,9 +78,18 @@
     return (cohort.batches.find((batch) => Number(batch.executionDelayMs) === Number(delay)) || cohort.batches[0])?.batchId || "inventory";
   }
   function isNewMethods(batch = {}, definition = {}) {
-    return Boolean(batch.newFamily || batch.exportSupported === false || batch.family === "new_methods" || definition.family === "new_methods" || /^new-methods-20261206(?:-|$)/.test(batch.batchId || ""));
+    return Boolean(batch.newFamily || batch.family === "new_methods" || definition.family === "new_methods" || definition.mode === "NEW" || /^new-methods-20261206(?:-|$)/.test(batch.batchId || ""));
   }
-  const exportAPI = { exportMount, exportFilename, downloadStrategy, handleExport, batchLabel, observationCohorts, executionLabel, resolveCohortSource, isNewMethods };
+  function executionRows(batch = {}, account = {}) {
+    if (batch.executionProfile !== "v2-fok-v1") return "";
+    const metadata = batch.executionMetadata || {}, order = account.position?.executionOrder || account.pending?.executionOrder;
+    const rules = order?.rules || metadata, rejection = account.lastExecutionRejection;
+    const state = { ready: "已就绪", waiting: "等待参数", expired: "参数已过期", failed: "读取失败" }[metadata.status] || "等待参数";
+    return `<tr><th>本批次执行条件</th><td>FOK整单成交或零成交 · 限价内足额深度 · 无额外80%余量 · 无独立最大滑点限制</td></tr>
+      <tr><th>公开执行参数</th><td>${esc(state)} · 费率参数${esc(rules.rate ?? "—")} / 指数${esc(rules.exponent ?? "—")}${order ? ` · 价格步长${esc(rules.tickSize)} · 最小${esc(rules.minShares)}份 · 原编码${esc(order.shares)}份` : ""}${metadata.reason ? ` · ${esc(metadata.reason)}` : ""}</td></tr>
+      <tr><th>最近执行拒绝</th><td>${rejection ? `${esc(rejection.reason)} · 档位${Number(rejection.stepBefore) + 1}→${Number(rejection.stepAfter) + 1}（未推进）` : "暂无执行拒绝"}。未成交不计胜负、不扣本金。</td></tr>`;
+  }
+  const exportAPI = { exportMount, exportFilename, downloadStrategy, handleExport, batchLabel, observationCohorts, executionLabel, resolveCohortSource, isNewMethods, executionRows };
   root.InventoryStrategyExport = exportAPI;
   if (typeof module !== "undefined" && module.exports) module.exports = exportAPI;
   if (typeof document === "undefined" || !$("inventory-rows")) return;
@@ -91,7 +100,7 @@
   let latest, group = "all", sizing = "martin11", source = "inventory", executionDelay = 300, page = 1, pageSize = 30, renderedGroups = "", renderedRows = "";
   const expanded = new Set();
   window.inventoryStateSource = () => source;
-  const labels = { ACCOUNT_STARTED: "账户启用", ATTEMPT: "提交", FILLED: "成交", NO_FILL: "未成交", RESIZE_REJECTED: "金额深度不足", SETTLED: "结算", DATA_GAP: "数据断档", TRIGGER_SEEN: "触发信号", WINDOW_ENDED: "跟随窗口结束", BANKROLL_STOP: "余额停止" };
+  const labels = { ACCOUNT_STARTED: "账户启用", ATTEMPT: "提交", ORDER_ENCODED: "FOK份额编码", FILLED: "成交", NO_FILL: "未成交", RESIZE_REJECTED: "金额深度不足", SETTLED: "结算", DATA_GAP: "数据断档", TRIGGER_SEEN: "触发信号", WINDOW_ENDED: "跟随窗口结束", BANKROLL_STOP: "余额停止" };
 
   function chooseGroup(key, focus = false) {
     group = key;
@@ -152,7 +161,7 @@
     const comparison = peers.length > 1 ? `<details data-fold="${esc(c.executionGroupId + ':' + a.rule + ':' + sizing)}:execution"><summary>同一策略的300毫秒 / 1秒对照</summary><p class="candidate-note">两种执行观察共用信号和行情，分别按延迟后的盘口模拟成交，各有独立账本。收益不可相加；切换展示不会启停账户。</p><div class="table-scroll"><table class="candidate-table"><thead><tr><th>模拟执行观察</th><th>成交 / 胜负</th><th>已结算收益</th><th>最大回撤</th><th>未成交</th></tr></thead><tbody>${peers.map((batch) => { const account = (batch.accounts || batch.comparisonAccounts || []).find((item) => item.rule === selected && item.sizing === sizing); return account ? `<tr><td>${esc(executionLabel(batch.executionDelayMs))}${batch.batchId === source ? "（当前展示）" : ""}</td><td>${num(account.fills, 0)}笔 · ${num(account.wins, 0)}胜 / ${num(account.losses, 0)}负</td><td>${money(account.pnl)}</td><td>${num(account.maxDrawdown, 3)}U</td><td>${num(account.noFills, 0)}</td></tr>` : `<tr><td>${esc(executionLabel(batch.executionDelayMs))}</td><td colspan="4">等待该观察数据</td></tr>`; }).join("")}</tbody></table></div></details>` : "";
     const historical = h.n != null ? `${num(h.n, 0)}笔 · 历史净收益${money(h.netPnl)} · 连续段最长连亏${num(h.maxSegmentLosses, 0)} / 跨断档${num(h.maxLosses, 0)}。仅为历史参数筛选，未计入上表新统计。` : "历史筛选依据保留在本批次冻结规则中；回测结果未写入本页账户。";
     return `<section class="row-detail" aria-label="${esc(d.name)}详情"><h3>${esc(d.name)} · ${sizing === "fixed" ? "固定1U" : "11级倍投"}</h3>
-      ${isNewMethods(c, d) ? '<p class="candidate-note">新方法候选目前用于纸上验证；接入实盘前仍需独立适配并验证执行，暂不提供实盘策略包导出。</p>' : exportMount(source, d.id, sizing)}
+      ${c.executionProfile ? `<p class="candidate-note">${esc(c.exportDisabledReason)} 不发送真实订单，执行结果仍是盘口快照模拟。</p>` : isNewMethods(c, d) ? '<p class="candidate-note">新方法候选目前用于纸上验证；接入实盘前仍需独立适配并验证执行，暂不提供实盘策略包导出。</p>' : exportMount(source, d.id, sizing)}
       ${UI.accountMount(source, a)}
       ${comparison}
       <details data-fold="${esc(source + ':' + a.id)}:rules"><summary>策略规则、成交口径与历史参考</summary>
@@ -162,6 +171,7 @@
       <tr><th>收益核对</th><td>赢单重置 ${money(a.completedPnl)} ＋ 断档 ${money(a.gapPnl)} ＋ 失败轮 ${money(a.failurePnl)} ＋ 余额停止 ${money(a.stopPnl)} ＋ 未完成已结算 ${money(a.unfinishedPnl)} ＝ ${money(a.pnl)}</td></tr>
       <tr><th>轮次</th><td>赢单重置${a.completedRounds}轮，其中整轮仍亏${a.negativeWinCycles}轮；断档中断${a.gapRounds}轮；${sizing === "fixed" ? "固定1U不适用11档失败轮" : `11档失败${a.capLossCycles}轮`}</td></tr>
       <tr><th>资金 / 费用</th><td>可用 ${num(a.cash)}U · 累计投入 ${num(a.spent)}U · 模拟费 ${num(a.fees, 4)}U · 已结算最大回撤 ${num(a.maxDrawdown)}U</td></tr>
+      ${executionRows(c, a)}
       <tr><th>方向拆分</th><td>UP ${num(up.wins, 0)}胜${num(up.losses, 0)}负 ${money(up.pnl)}；DOWN ${num(down.wins, 0)}胜${num(down.losses, 0)}负 ${money(down.pnl)}</td></tr>
       <tr><th>当前持仓</th><td>${p ? `${esc(p.side)} ${num(p.quantity)}份 · 投入${num(p.cost)}U · VWAP ${num(p.vwap, 4)} · 最坏价${num(p.worstPrice, 4)} · 滑点${num(p.slippage, 4)} · 实际延迟${num(p.actualDelayMs)}ms` : a.pending ? "模拟执行等待中" : "无未结算持仓"}</td></tr>
       <tr><th>历史筛选参考</th><td>${historical}</td></tr>
@@ -197,6 +207,7 @@
     const feed = state.candidateFeed || state.candidates?.feed || {}, clock = feed.timeSync || {}, indicator = c.indicators || {};
     const statuses = { live: "已连接", warming: "预热中", reconnecting: "重连中", starting: "连接中", synced: "有效", stale: "过期", pending: "等待" };
     $("inventory-health").textContent = !c.enabled ? "新增模块尚未启用" : `${definitions.length}条参数 / ${accounts.length}本独立账户 · Binance ${statuses[feed.status] || "等待行情"} · ${isNewMethods(c) ? "新方法特征" : "多周期指标"}${statuses[indicator.status] || "等待"} · 校时${statuses[clock.status] || "等待"}${indicator.error ? ` · ${indicator.error}` : ""}`;
+    if (c.executionProfile) $("inventory-health").textContent += ` · FOK执行参数${({ ready: "已就绪", expired: "已过期", failed: "读取失败", waiting: "等待中" })[c.executionMetadata?.status] || "等待中"}`;
     const v = c.coverage || {};
     $("inventory-coverage").textContent = `开始：${stamp(c.firstRecordedUs)} · 截止：${stamp(c.observedAtUs)}（北京时间） · 已记录${num(v.ticks || 0, 0)}秒 · 双边新鲜盘口${num(v.freshBothBookSeconds || 0, 0)}秒 · 漏秒${num(v.missedSeconds || 0, 0)} · 断档${num(v.gaps || 0, 0)}次 · 最近计算及写盘${num(v.lastTickMs)}ms${c.observedAtUs && state.generatedAtUs - c.observedAtUs > 60000000 ? " · 此来源最后记录已超过60秒，请按截止时间理解数据" : ""}`;
     const groups = { all: "全部", ...(c.groups || {}) }, groupsKey = JSON.stringify(groups);

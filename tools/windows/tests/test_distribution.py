@@ -27,6 +27,7 @@ def test_customer_boundary_excludes_current_and_future_research_documents():
         "arbitrage-research/src/arb_research/tests/test_new.py",
         "arbitrage-research/src/arb_research/research/unneeded_research.py",
         "arbitrage-research/src/arb_research/experiments/new_experiment.py",
+        "arbitrage-research/src/arb_research/execution/unneeded_research.py",
         "arbitrage-research/src/arb_research/live/dashboard.py",
         "arbitrage-research/src/arb_research/live/static/monitor.js",
         "arbitrage-live/src/live_trader/cli.py",
@@ -99,6 +100,7 @@ def test_application_copy_from_actual_repository_preserves_sources(tmp_path):
         'import sys; sys.path[:0]=sys.argv[1:]; '
         'from arb_research.live import dashboard, strategy_monitor, cross_market_validation, book_audit; '
         'from arb_research.live.candidates import batches; '
+        'from arb_research.live.candidates import venue_engine, execution_metadata; '
         'from arb_research.live.startup import StartupDashboard',
         str(app / 'arbitrage-research/src'), sysconfig.get_paths()['purelib']],
         cwd=app, check=True)

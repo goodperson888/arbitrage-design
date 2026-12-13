@@ -206,7 +206,7 @@
   }
 
   function analyticsMarkup(data, node) {
-    if (data.meta?.accountPending) return '<p class="paper-detail-error" role="status">正在读取该账户的历史记录；新账户尚无记录时会等待首条账本。页面会自动继续刷新。</p>';
+    if (data.meta?.accountPending) return `<div data-analysis-progress>${root.AnalysisUI?.progressMarkup(data.meta.progress, "账户历史") || ""}</div><p class="paper-detail-error" role="status">${data.meta?.detailPending ? "正在后台整理曲线与连亏明细，其他筛选仍可使用。" : "正在读取该账户的历史记录；新账户尚无记录时会等待首条账本。"}页面会自动继续刷新。</p>`;
     const m = data.metrics || {}, fixed = m.sizing === "fixed" || node.dataset.accountId.endsWith(":fixed");
     const key = `account:${node.dataset.accountSource}:${node.dataset.accountId}`;
     const histogram = Object.entries(data.lossRunSummary?.countsByLength || {}).map(([length, count]) => `${num(length, 0)}连亏 × ${num(count, 0)}段`).join(" · ");
@@ -223,17 +223,33 @@
       <p class="candidate-note">批次 ${esc(m.batchId || "原有账本")} · 规则 ${esc(m.definitionVersion || "原有冻结版本")} · 执行模型 ${esc(m.executionModelVersion || "原有冻结模型")} · 启用 ${stamp(m.enabledAtUs || m.startedUs || m.observationStartUs)} · 费用 ${esc(m.feeModelVersion || "冻结系数0.07")}</p>`;
   }
 
+  const accountRequests = new WeakMap();
   async function loadAccount(node, force = false) {
-    if (!node?.isConnected || node.closest("[hidden], details:not([open])") || node.dataset.busy === "true") return;
+    if (!node?.isConnected || node.closest("[hidden], details:not([open])") || (!force && node.dataset.busy === "true")) return;
     if (!force && Date.now() - finite(node.dataset.fetchedAt) < 5000) return;
+    accountRequests.get(node)?.abort();
+    const request = new AbortController(); accountRequests.set(node, request);
     node.dataset.busy = "true";
-    const params = new URLSearchParams({ source: node.dataset.accountSource, accountId: node.dataset.accountId, lossPage: node.dataset.lossPage || 1, roundPage: node.dataset.roundPage || 1, tradePage: node.dataset.tradePage || 1, lossPageSize: 30, tradePageSize: 30, roundPageSize: 30 });
+    const params = new URLSearchParams({ source: node.dataset.accountSource, accountId: node.dataset.accountId, lossPage: node.dataset.lossPage || 1, roundPage: node.dataset.roundPage || 1, tradePage: node.dataset.tradePage || 1, lossPageSize: 30, tradePageSize: 30, roundPageSize: 30, async: "1" });
     try {
-      const response = await fetch(`/api/paper-analytics?${params}`, { cache: "no-store" });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-      if (!node.isConnected) return;
+      const url = `/api/paper-analytics?${params}`;
+      let data;
+      if (root.AnalysisUI) data = await root.AnalysisUI.readJSON(url, { signal: request.signal });
+      else { const response = await fetch(url, { cache: "no-store", signal: request.signal }); data = await response.json(); if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`); }
+      if (!node.isConnected || accountRequests.get(node) !== request) return;
+      if (data.meta?.detailPending && node.dataset.analysisReady) {
+        const status = node.querySelector(".paper-detail-error");
+        if (status) { status.hidden = false; status.textContent = "后台正在更新；当前保留上次分析结果，请按其截止时间理解。"; }
+        node.dataset.fetchedAt = Date.now() - 3500;
+        return;
+      }
       patch(node, analyticsMarkup(data, node));
+      if (!data.meta?.accountPending) {
+        node.dataset.analysisReady = "true";
+        let progress = node.querySelector("[data-analysis-progress]");
+        if (!progress) { progress = document.createElement("div"); progress.dataset.analysisProgress = ""; node.prepend(progress); }
+        progress.innerHTML = root.AnalysisUI?.progressMarkup(data.meta?.progress, "账户历史") || "";
+      }
       const status = node.querySelector(".paper-detail-error");
       if (status) {
         status.hidden = data.meta?.complete !== false;
@@ -241,15 +257,16 @@
       }
       const chartNode = node.querySelector("[data-chart-key]");
       if (chartNode) renderChart(chartNode, chartNode.dataset.chartKey, data.curve || [], { capital: data.metrics?.initialCapital ?? data.metrics?.capital });
-      node.dataset.fetchedAt = Date.now();
+      node.dataset.fetchedAt = Date.now() - (data.meta?.detailPending ? 3500 : 0);
       root.PaperQuality?.refreshAccounts(node);
     } catch (error) {
+      if (accountRequests.get(node) !== request) return;
       const message = `完整账本分析暂不可用：${error.message}。上方账户状态仍可查看；不会用最近事件冒充全程统计。`;
       const status = node.querySelector(".paper-detail-error");
       if (status) { status.hidden = false; status.textContent = message; }
       else node.innerHTML = `<p role="status">${esc(message)}</p><button type="button" data-account-retry>重新读取</button>`;
       node.dataset.fetchedAt = Date.now();
-    } finally { node.dataset.busy = "false"; }
+    } finally { if (accountRequests.get(node) === request) { node.dataset.busy = "false"; accountRequests.delete(node); } }
   }
 
   function refreshAccounts(container = document) { container.querySelectorAll("[data-account-id]").forEach((node) => loadAccount(node)); }
@@ -260,9 +277,13 @@
       const source = node.dataset.ruleSource;
       node.dataset.busy = "true";
       try {
-        if (!rulebooks.has(source)) rulebooks.set(source, fetch(`/api/inventory-rules?${new URLSearchParams({ source })}`, { cache: "no-store" }).then(async (response) => {
-          const book = await response.json(); if (!response.ok) throw new Error(book.error || `HTTP ${response.status}`); return book;
-        }).catch((error) => { rulebooks.delete(source); throw error; }));
+        if (!rulebooks.has(source)) {
+          const url = `/api/inventory-rules?${new URLSearchParams({ source })}`;
+          const reading = root.AnalysisUI ? root.AnalysisUI.readJSON(url) : fetch(url, { cache: "no-store" }).then(async (response) => {
+            const book = await response.json(); if (!response.ok) throw new Error(book.error || `HTTP ${response.status}`); return book;
+          });
+          rulebooks.set(source, reading.catch((error) => { rulebooks.delete(source); throw error; }));
+        }
         const book = await rulebooks.get(source), rule = book.rules?.[node.dataset.ruleId];
         if (!rule) throw new Error("该批次没有返回此策略的冻结规则");
         const rows = [...(rule.rows || []), ...(book.execution || []), ...(book.sizing?.[node.dataset.ruleSizing] || [])];

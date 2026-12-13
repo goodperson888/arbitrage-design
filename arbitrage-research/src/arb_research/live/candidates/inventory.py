@@ -35,7 +35,7 @@ class InventoryEngine:
     def __init__(self, directory: Path, started_us: int, strategies=None, *,
                  stop_after_failure=False, batch_id="existing-inventory",
                  batch_label="原81候选", definition_version="T087-v1",
-                 account_namespace=None, record_observations=True):
+                 account_namespace=None, record_observations=True, execution_identity=None):
         self.directory = directory
         directory.mkdir(parents=True, exist_ok=True)
         self.writer_lock = exclusive_lock(directory / 'writer.lock')
@@ -48,6 +48,9 @@ class InventoryEngine:
         self.lock = threading.RLock()
         self.specs = {r['id']: r for r in (REGISTRY['strategies'] if strategies is None else strategies)}
         self.fingerprint = FINGERPRINT if strategies is None else hashlib.sha256(json.dumps(strategies, sort_keys=True).encode()).hexdigest()
+        if execution_identity is not None:
+            self.fingerprint = hashlib.sha256(json.dumps(dict(strategies=list(self.specs.values()),
+                execution=execution_identity), sort_keys=True).encode()).hexdigest()
         self.accounts, self.recent, self.buffer = {}, deque(maxlen=80), []
         self.probes, self.labels, self.reasons = {}, {}, {}
         self.last_market = None

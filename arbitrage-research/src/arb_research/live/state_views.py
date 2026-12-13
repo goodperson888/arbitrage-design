@@ -6,7 +6,8 @@ from pathlib import Path
 VIEWS = {"overview", "inventory", "candidates", "full"}
 BATCH_METADATA = ("batchId", "label", "executionDelayMs", "executionGroupId", "definitionVersion",
                   "fingerprint", "version", "enabled", "failure", "runtimeError", "observedAtUs",
-                  "comparisonAccounts")
+                  "comparisonAccounts", "executionProfile", "executionPolicy", "executionMetadata",
+                  "executionModelVersion", "exportSupported", "exportDisabledReason")
 
 
 def project_state(state, view="overview", source="inventory"):

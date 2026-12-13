@@ -44,6 +44,7 @@ class PaperQualityObserver:
         self.lock = threading.RLock()
         self.refresh_lock = threading.Lock()
         self.offsets = {}
+        self.read_progress = dict(phase="waiting", readBytes=0, totalBytes=0, filesDone=0, filesTotal=0)
         self.incidents = OrderedDict()
         self.alerts = deque(maxlen=200)
         self.clock_samples = deque(maxlen=500)
@@ -134,7 +135,12 @@ class PaperQualityObserver:
                         lastError="会话证据状态文件无法读取"))
         with self.lock:
             self.session_statuses = statuses
-        paths = sorted(root.glob("date=*/*.ndjson")) if root.exists() else []
+        paths = sorted(path for path in root.glob("date=*/*.ndjson") if not path.is_symlink() and path.is_file()) if root.exists() else []
+        sizes = {path: path.stat().st_size for path in paths}
+        total_bytes = sum(sizes.values())
+        read_bytes = sum(item[1] for item in self.offsets.values())
+        self.read_progress = dict(phase="reading", readBytes=read_bytes, totalBytes=total_bytes,
+            filesDone=sum(path in self.offsets and self.offsets[path][1] == sizes[path] for path in paths), filesTotal=len(paths))
         budget = 4 * 1024 * 1024
         deadline = time.perf_counter() + HISTORY_SLICE_SECONDS
         complete = True
@@ -170,9 +176,11 @@ class PaperQualityObserver:
                     if time.perf_counter() >= deadline:
                         break
             self.offsets[path] = identity, offset
+            self.read_progress = dict(self.read_progress, readBytes=sum(item[1] for item in self.offsets.values()))
             if offset < stat.st_size:
                 complete = False
         self.status = "ready" if complete else "replaying"
+        self.read_progress = dict(self.read_progress, phase="ready" if complete else "reading")
 
     def _refresh_reports(self):
         if not self.reports_dir or not self.reports_dir.exists():
@@ -453,6 +461,12 @@ class PaperQualityObserver:
             self.job_thread.start()
             return dict(self.job)
 
+    def progress(self):
+        result = dict(self.read_progress, status=self.status)
+        total = result["totalBytes"]
+        result["percent"] = min(100, result["readBytes"] / total * 100) if total else None
+        return result
+
     def query(self, runtime=None, account=None):
         self.demand.set()
         with self.lock:
@@ -470,7 +484,7 @@ class PaperQualityObserver:
                 queueDropped=_int(journal.get("dropped") or journal.get("queueDropped")),
                 writeErrors=_int(journal.get("writeErrors")),
                 incidentDetailEvictions=counts.get("incidentDetailEvictions", 0))
-            data = dict(meta=dict(status=self.status, complete=self.status == "ready", readOnly=True,
+            data = dict(meta=dict(status=self.status, complete=self.status == "ready", readOnly=True, progress=self.progress(),
                 message="已记录证据的观察结果；无异常记录不等于已证明无影响。",
                 errors=list(self.errors), recentIncidentLimit=100, retainedIncidentLimit=2000),
                 runtime=runtime, summary=summary, incidents=incidents,

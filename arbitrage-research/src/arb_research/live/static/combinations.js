@@ -10,7 +10,8 @@
   const pnl = (v) => `<span class="${v < 0 ? "research-negative" : "research-positive"}">${money(v)}</span>`;
   const storageKey = "arb.combinations.v1.favorites";
   let favorites = {}, source = "inventory", latestState, mode = "reverse", page = 1, pageSize = 30, selected = null, scope = "all", lossPage = 1;
-  let request = 0, busy = false, queued = false, renderedRows = "", optionsKey = "", lastFetch = 0, debounce;
+  let renderedRows = "", optionsKey = "", lastFetch = 0, debounce, lastData, detailTimer;
+  const Analysis = window.AnalysisUI;
   const detailVersions = new WeakMap();
   UI.bindFilters("combination", changeFilter);
   $("combination-pagination").innerHTML = UI.pagerMarkup("combination");
@@ -52,6 +53,7 @@
     $("combination-health").textContent = `${meta.definitions || 0}条策略 · ${num(meta.totalPairs || 0, 0)}组自动比较 · 有反向${num(meta.reversePairs || 0, 0)}组 / 有独有订单${num(meta.exclusivePairs || 0, 0)}组 · ${statuses[meta.status] || "等待"}`;
     $("combination-coverage").textContent = `纸上记录：${stamp(meta.firstUs)} 至 ${stamp(meta.lastUs)}（北京时间） · 成交${meta.fills || 0} / 结算${meta.settlements || 0}条（含两种账本） · 最近后台汇总${num(meta.updateMs)}ms · ${sourceLabel()}内组合，不包含研究回测收益，不跨批次或执行延迟混算`;
     showError(meta.error);
+    if ($("combination-progress")) $("combination-progress").innerHTML = Analysis.progressMarkup(meta.progress, "组合历史");
     const titles = { reverse: "反向对冲榜", exclusive: "机会互补榜", all: "全部组合" };
     $("combination-count").textContent = `${titles[mode]} · ${num(data.total || 0, 0)}组`;
     page = data.page || page;
@@ -60,7 +62,7 @@
     const fixed = $("combination-sizing").value === "fixed";
     $("combination-failures").disabled = fixed;
     $("combination-filter-status").textContent = fixed ? "固定1U没有11档失败概念，最长连亏仍可筛选。所有条件由后台在完整组合集中同时筛选后分页。" : `默认观察中、无11档失败；全量组合中${num(meta.failedPairs ?? meta.failurePairs, 0)}组含历史失败${meta.failedPairs == null && meta.failurePairs == null ? "（待汇总）" : ""}。可“清空条件 · 查看全部”恢复所有样本。筛选先覆盖完整组合集，再分页。`;
-    const rows = (data.rows || []).map((r) => {
+    let rows = (data.rows || []).map((r) => {
       const open = selected === r.id, detailId = `combination-detail-${r.id}`;
       return `<tr class="${open ? "is-expanded" : ""}"><th scope="row"><button type="button" class="combination-rule" data-pair="${esc(r.id)}" aria-expanded="${open}" aria-controls="${esc(detailId)}"><span class="row-chevron" aria-hidden="true">›</span>A ${esc(r.nameA)}<br>B ${esc(r.nameB)}</button><span class="inventory-sub">${esc(r.ruleA)}<br>${esc(r.ruleB)}</span></th>
         <td>${r.markets} / ${r.legAMarkets} / ${r.legBMarkets}</td><td>${r.oppositeMarkets} / ${r.sameSideMarkets}<span class="inventory-sub">反向覆盖${pct(r.oppositeRate)}</span></td><td>${r.onlyAMarkets} / ${r.onlyBMarkets}</td>
@@ -71,6 +73,7 @@
         <td>${badges(r)}</td><td><button class="research-favorite" type="button" data-favorite="${esc(r.id)}" aria-pressed="${Boolean(favorites[r.id])}" aria-label="${favorites[r.id] ? "取消收藏" : "收藏"} ${esc(r.nameA)} 与 ${esc(r.nameB)}">${favorites[r.id] ? "已收藏" : "收藏"}</button></td></tr>
         <tr id="${esc(detailId)}" class="detail-row" ${open ? "" : "hidden"}><td colspan="12">${open ? `<section class="row-detail" data-persist-key="pair:${esc(source + ':' + r.id)}"><p role="status">正在读取组合详情…</p></section>` : ""}</td></tr>`;
     }).join("") || `<tr><td colspan="12">${mode === "reverse" ? "当前筛选下尚无实际反向持仓。可切换“机会互补榜”或“全部组合”，不会把没有反向记录的组隐藏在全部列表之外。" : "暂无匹配组合，请调整筛选或等待新的纸上交易记录。"}</td></tr>`;
+    if (!(data.rows || []).length && meta.status !== "ready") rows = '<tr><td colspan="12" role="status">历史统计尚未完整，当前条件下暂未读到匹配组合；页面会继续更新。</td></tr>';
     if (rows !== renderedRows) {
       const focus = $("combination-rows").contains(document.activeElement) ? document.activeElement : null;
       const focusPair = focus?.dataset.pair, focusFavorite = focus?.dataset.favorite;
@@ -125,61 +128,63 @@
       <div class="table-scroll"><table class="candidate-table"><thead><tr><th>入场（北京时间）/ 市场</th><th>关系</th><th>A</th><th>B</th><th>已结算合计</th></tr></thead><tbody>${d.markets.map((m) => `<tr><td>${stamp(m.atUs)}<br>${esc(m.marketId)}</td><td>${esc(m.kind)}</td><td>${tradeText(m.a)}</td><td>${tradeText(m.b)}</td><td>${pnl(m.pnl)}${m.pending ? "<br>还有待结算" : ""}</td></tr>`).join("") || '<tr><td colspan="5">当前范围暂无成交。</td></tr>'}</tbody></table></div></details>`;
   }
 
-  async function loadDetail(token) {
-    if (!selected) return;
-    const pair = selected, q = params();
-    q.set("pair", pair);
-    q.set("lossPage", lossPage); q.set("lossPageSize", 30);
-    if (scope === "new" && favorites[pair]) q.set("since", favorites[pair]);
-    const response = await fetch(`/api/combinations?${q}`, { cache: "no-store" });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-    if (token !== request || pair !== selected) return;
-    const row = document.getElementById(`combination-detail-${pair}`);
-    if (row && !row.hidden) {
-      const container = row.querySelector("[data-persist-key]"), version = JSON.stringify([data.pair, data.detail, scope, favorites[pair], window.InventoryRules.revision]);
-      if (!container) return;
-      if (detailVersions.get(container) === version) return;
-      const focusedScope = row.contains(document.activeElement) ? document.activeElement.dataset.scope : null;
-      const focusedSummary = row.contains(document.activeElement) ? document.activeElement.dataset.rulesSummary : null;
-      UI.patch(container, detailMarkup(data));
-      UI.refreshRules(container);
-      const chartNode = container.querySelector("[data-chart-key]");
-      UI.renderChart(chartNode, chartNode.dataset.chartKey, data.detail.curve, { pair: true, capital: data.detail.capital });
-      detailVersions.set(container, version);
-      if (focusedScope) [...row.querySelectorAll("button[data-scope]")].find((b) => b.dataset.scope === focusedScope)?.focus({ preventScroll: true });
-      if (focusedSummary) [...row.querySelectorAll("summary[data-rules-summary]")].find((s) => s.dataset.rulesSummary === focusedSummary)?.focus({ preventScroll: true });
-    }
-  }
-
-  async function refresh(force = false) {
-    if ($("panel-combinations").hidden) return;
-    if (busy) {
-      // Finish the one active request, then read the latest controls once.
-      // Invalidating its token also prevents an obsolete list starting detail work.
-      if (force) { queued = true; ++request; }
+  function renderDetail(data, context) {
+    if (context.pair !== selected || context.source !== source) return;
+    const row = document.getElementById(`combination-detail-${context.pair}`);
+    if (!row || row.hidden) return;
+    const container = row.querySelector("[data-persist-key]");
+    if (!container) return;
+    if (data.detailPending) {
+      container.querySelector("[data-detail-updating]")?.remove();
+      if (container.dataset.detailReady) container.insertAdjacentHTML("afterbegin", '<p role="status" data-detail-updating>正在更新详情；下方保留上次计算结果，请留意统计截止时间。列表筛选仍可使用。</p>');
+      if (!container.dataset.detailReady) container.innerHTML = `<p role="status">正在后台计算这两条策略的曲线与连亏明细，列表筛选仍可使用。</p>${Analysis.progressMarkup(data.meta?.progress, "组合历史")}`;
+      clearTimeout(detailTimer); detailTimer = setTimeout(() => loadDetail(), 1500);
       return;
     }
-    const token = ++request;
-    busy = true;
-    queued = false;
-    lastFetch = Date.now();
-    try {
-      const response = await fetch(`/api/combinations?${params()}`, { cache: "no-store" });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-      if (token !== request) return;
-      renderRows(data);
-      await loadDetail(token);
-    } catch (error) {
-      if (token === request) showError(`组合读取失败：${error.message}。保留上次结果，稍后自动重试。`);
-    } finally {
-      busy = false;
-      if (queued) { queued = false; refresh(true); }
-    }
+    const version = JSON.stringify([data.pair, data.detail, scope, favorites[context.pair], window.InventoryRules.revision]);
+    if (detailVersions.get(container) === version) { container.querySelector("[data-detail-updating]")?.remove(); return; }
+    const focusedScope = row.contains(document.activeElement) ? document.activeElement.dataset.scope : null;
+    UI.patch(container, detailMarkup(data)); UI.refreshRules(container);
+    const chartNode = container.querySelector("[data-chart-key]");
+    UI.renderChart(chartNode, chartNode.dataset.chartKey, data.detail.curve, { pair: true, capital: data.detail.capital });
+    container.dataset.detailReady = "true"; detailVersions.set(container, version);
+    if (focusedScope) [...row.querySelectorAll("button[data-scope]")].find((button) => button.dataset.scope === focusedScope)?.focus({ preventScroll: true });
   }
-
-  function changeFilter() { page = 1; selected = null; scope = "all"; lossPage = 1; refresh(true); }
+  const detailReader = Analysis.createReader({ render: renderDetail, error(error, context) {
+    if (context?.pair === selected && context.source === source) showError(`组合详情暂不可用：${error.message}。列表仍可筛选，稍后自动重试。`);
+  } });
+  const listReader = Analysis.createReader({
+    render(data) {
+      lastData = data; renderRows(data); loadDetail();
+      if ($("combination-request-status")) $("combination-request-status").textContent = "当前筛选已应用。统计范围以历史同步进度与截止时间为准。";
+    },
+    state(loading) {
+      if (loading && $("combination-request-status")) $("combination-request-status").textContent = lastData
+        ? "正在应用当前筛选，表格暂时保留上次条件的结果…" : "正在读取组合汇总…";
+    },
+    error(error) {
+      showError(`组合读取失败：${error.message}。保留上次结果，稍后自动重试。`);
+      if ($("combination-request-status")) $("combination-request-status").textContent = "本次筛选尚未完成；表格仍是上次条件的结果。";
+    },
+  });
+  function loadDetail() {
+    clearTimeout(detailTimer);
+    if (!selected || $("panel-combinations").hidden || document.hidden) return;
+    const pair = selected, q = params();
+    q.set("pair", pair); q.set("async", "1");
+    q.set("lossPage", lossPage); q.set("lossPageSize", 30);
+    if (scope === "new" && favorites[pair]) q.set("since", favorites[pair]);
+    return detailReader.read(`/api/combinations?${q}`, { pair, source });
+  }
+  function refresh(force = false) {
+    if ($("panel-combinations").hidden || document.hidden || (listReader.busy && !force)) return;
+    lastFetch = Date.now();
+    return listReader.read(`/api/combinations?${params()}`);
+  }
+  function changeFilter() {
+    page = 1; selected = null; scope = "all"; lossPage = 1;
+    detailReader.cancel(); clearTimeout(detailTimer); refresh(true);
+  }
   document.querySelectorAll("[data-combination-mode]").forEach((button) => button.addEventListener("click", () => {
     mode = button.dataset.combinationMode;
     document.querySelectorAll("[data-combination-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b === button)));
@@ -194,7 +199,9 @@
     if (button.dataset.pair) {
       selected = selected === button.dataset.pair ? null : button.dataset.pair;
       scope = "all"; lossPage = 1;
-      refresh(true);
+      detailReader.cancel(); clearTimeout(detailTimer);
+      if (lastData) renderRows(lastData);
+      loadDetail();
     } else if (button.dataset.favorite) {
       const id = button.dataset.favorite;
       if (favorites[id]) delete favorites[id]; else favorites[id] = Date.now() * 1000;
@@ -204,14 +211,15 @@
       refresh(true);
     } else if (button.dataset.scope) {
       scope = button.dataset.scope; lossPage = 1;
-      refresh(true);
+      loadDetail();
     } else if (button.dataset.combinationLossPage) {
       lossPage = Number(button.dataset.combinationLossPage);
-      refresh(true);
+      loadDetail();
     }
   });
   $("combination-source")?.addEventListener("change", () => {
     source = $("combination-source").value; readFavorites(); optionsKey = ""; renderedRows = "";
+    listReader.cancel(); detailReader.cancel(); clearTimeout(detailTimer); lastData = null;
     $("combination-rule").value = ""; $("combination-peer").value = "";
     UI.patch($("combination-rows"), '<tr><td colspan="12" role="status">正在读取所选批次组合…</td></tr>');
     if (latestState) window.renderCombinations(latestState);
@@ -238,7 +246,15 @@
     }
     if (Date.now() - lastFetch > 5000) refresh();
   };
-  window.addEventListener("monitor-tab-change", () => refresh(true));
+  window.addEventListener("monitor-tab-change", () => {
+    if ($("panel-combinations").hidden) { listReader.cancel(); detailReader.cancel(); clearTimeout(detailTimer); }
+    else refresh(true);
+  });
+  window.addEventListener("analysis-progress", (event) => {
+    if ($("panel-combinations").hidden) return;
+    const value = event.detail.combinations?.[source];
+    if (value && $("combination-progress")) $("combination-progress").innerHTML = Analysis.progressMarkup(value, "组合历史");
+  });
   window.addEventListener("inventory-rules-updated", () => refresh(true));
   setInterval(() => refresh(), 5000);
 })();

@@ -85,14 +85,23 @@ def test_lazy_detail_waits_for_account_history_and_then_returns_exact_metrics(tm
         observer.query("unregistered")
 
 
-def test_complete_ledger_metrics_and_run_pages_do_not_use_recent_forty_or_chart_sample(tmp_path):
+@pytest.mark.parametrize("slice_seconds", [None, 0])
+def test_complete_ledger_metrics_and_run_pages_do_not_use_recent_forty_or_chart_sample(tmp_path, monkeypatch, slice_seconds):
+    if slice_seconds is not None:
+        monkeypatch.setattr("arb_research.live.paper_analytics.HISTORY_SLICE_SECONDS", slice_seconds)
     outcomes = [-2, -3, 10] + [-1] * 45 + [50, -4, 8, -5]
     rows = ledger(outcomes, gaps=(12, 30))
     path = tmp_path / "accounts.ndjson"
     write_rows(path, rows)
     before = path.read_bytes()
     observer = PaperAnalyticsObserver(path, "inventory")
-    observer.refresh()
+    # Refresh is deliberately time-sliced. Complete this finite fixture before
+    # comparing whole-ledger results, including when every slice reads one row.
+    for _ in range(len(rows) + 1):
+        observer.refresh()
+        if observer.status != "replaying":
+            break
+    assert observer.status == "ready", observer.error
     key = rows[0]["accountId"]
     first = observer.query(key, loss_page_size=2, trade_page_size=3, curve_limit=20)
     second = observer.query(key, loss_page=2, loss_page_size=2, trade_page=2, trade_page_size=3, curve_limit=100)

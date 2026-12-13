@@ -20,6 +20,8 @@ def export_strategy(state: dict, source: str, strategy_id: str, sizing: str) -> 
                       if row.get("batchId") == source and row.get("enabled") is True), None)
         if batch is None:
             raise LookupError("未找到已启用的纸上批次")
+        if batch.get('executionProfile'):
+            raise BundleValidationError('V2成交对照不改变信号；请从原策略批次导出相同策略，执行对照账本不导入实盘')
         definitions = batch.get("definitions", [])
         fingerprint, version = batch.get("fingerprint"), batch.get("definitionVersion")
         actual = hashlib.sha256(json.dumps(definitions, sort_keys=True).encode()).hexdigest()

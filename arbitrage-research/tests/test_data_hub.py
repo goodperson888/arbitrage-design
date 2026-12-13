@@ -68,6 +68,18 @@ def import_file(registry, path):
     return preview, result
 
 
+def test_public_execution_parameters_travel_with_market_package(data, tmp_path):
+    _, paper, _, at = data
+    write_rows(paper/'execution_metadata/2026-12-01/00.ndjson',
+               [dict(type='EXECUTION_METADATA', atUs=at, marketId='five', rate='.05',
+                     exponent='1', books=dict(UP=dict(tickSize='.01', minShares='5')))])
+    _, rows = rows_in(export(data, tmp_path, kind='market')['path'])
+    metadata = [r for e, _, r in rows if '/execution_metadata/' in e['stream']]
+    assert len(metadata) == 1 and metadata[0]['books']['UP']['minShares'] == '5'
+    _, rows = rows_in(export(data, tmp_path)['path'])
+    assert not any('/execution_metadata/' in e['stream'] for e, _, _ in rows)
+
+
 def test_statistics_market_roundtrip_and_no_live_mutation(data, tmp_path):
     root, paper, journal, at = data
     original = journal.read_bytes()

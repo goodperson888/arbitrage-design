@@ -100,7 +100,7 @@ def entry_rows(spec):
     return [dict(label=label, text=text) for label, text in rows]
 
 
-def build_rulebook(definitions=None):
+def build_rulebook(definitions=None, *, execution_profile=None):
     from .inventory import FINGERPRINT, MODEL, REGISTRY
 
     m = MODEL
@@ -139,6 +139,18 @@ def build_rulebook(definitions=None):
         execution[2] = ('机会与深度', '连续局序列在开场1秒冻结方向，符合账户按当前完整注额等待第一个足额可成交的秒级机会；'
                         '概率、现货响应和成交流类只在固定检查点判断一次，不因后来深度改善补找。'
                         '不同虚拟账户独立使用所见深度，不联合扣减流动性。')
+    if execution_profile == 'v2-fok-v1':
+        execution[1] = ('FOK执行对照', '按本批次延迟后的盘口检查V2完整含费预算，再按原编码订单的完整份额逐档成交。'
+                        '限价向下映射到平台合法价格步长；不足整单则零成交，不自动追价、不补单。')
+        execution[3] = ('实时执行参数', '公开CLOB读取本场费率及指数、价格步长和最小份额，最多允许30秒。'
+                        '本金及份额按V2固定SDK 0.22.0向下取整；低于最小份额拒绝，不自动提高1U首档。'
+                        '按各价位模拟手续费取整；实际平台拆分成交产生的尾数可能不同。')
+        execution.extend([
+            ('余量与滑点', '只要求限价内足额深度，不加80%余量，也没有独立最大滑点限制；每份价格仍须在策略限价以内。'),
+            ('未成交与档位', '拒单、深度不足和零成交不计胜负、不扣本金、不推进倍投档位；断档重置仍遵循本策略原规则。'),
+            ('模拟边界', '使用公开盘口快照模拟，不发送真实订单；不模拟平台撮合竞争、未知回执或链上确认。'
+                         '各策略独立使用所见深度。新旧批次收益分别统计，不追写旧账本。'),
+        ])
     return dict(version='inventory-rulebook-v1', fingerprint=FINGERPRINT,
                 rules={s['id']: dict(name=s['name'], rows=entry_rows(s))
                        for s in specs},

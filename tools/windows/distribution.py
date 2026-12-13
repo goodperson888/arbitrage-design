@@ -37,6 +37,7 @@ for module in (
     '__init__', 'backtest', 'clock_diagnostics', 'fees', 'io', 'market_clock',
     'models', 'orderbook', 'platform_io', 'runtime_control', 'strategy',
     'cross_market/__init__', 'cross_market/collectors', 'cross_market/state',
+    'execution/__init__', 'execution/venue_fok',
     'experiments/__init__', 'experiments/candidate_stress',
     'experiments/experiment_config', 'experiments/experiment_manager',
     'experiments/experiment_result', 'experiments/orderbook_depth', 'experiments/parameter_sweep',

@@ -10,6 +10,23 @@
       "executionDelaysMs": [300, 1000]
     },
     {
+      "id": "v2-execution-inventory-20261213",
+      "label": "V2成交对照 · 原81条候选",
+      "enabled": true,
+      "definitionVersion": "v2-fok-v1",
+      "catalog": "inventory-paper-v1",
+      "executionProfile": "v2-fok-v1"
+    },
+    {
+      "id": "v2-execution-new-methods-20261213",
+      "label": "V2成交对照 · 新方法63条",
+      "enabled": true,
+      "definitionVersion": "v2-fok-v1",
+      "catalog": "new-methods-v1",
+      "executionProfile": "v2-fok-v1",
+      "executionDelaysMs": [300]
+    },
+    {
       "id": "example-new-batch",
       "label": "新增批次示例（默认关闭）",
       "enabled": false,

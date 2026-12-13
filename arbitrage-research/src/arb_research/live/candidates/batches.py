@@ -43,7 +43,7 @@ def load_definitions(path: Path | None) -> list[dict]:
     templates = {spec["id"]: spec for spec in REGISTRY["strategies"]}
     result, seen = [], set()
     for batch in payload["batches"]:
-        if not isinstance(batch, dict) or set(batch) - {"id", "label", "enabled", "definitionVersion", "strategies", "catalog", "executionDelaysMs"}:
+        if not isinstance(batch, dict) or set(batch) - {"id", "label", "enabled", "definitionVersion", "strategies", "catalog", "executionDelaysMs", "executionProfile"}:
             raise ValueError("纸上批次含未知字段")
         key = identifier(batch.get("id"), "批次ID")
         if key in seen or key in {"existing-inventory", "existing-legacy", "inventory", "legacy"}:
@@ -57,6 +57,16 @@ def load_definitions(path: Path | None) -> list[dict]:
         label = batch.get("label", key)
         if not isinstance(label, str) or not 1 <= len(label) <= 120:
             raise ValueError("批次名称需要1至120个字符")
+        profile = batch.get('executionProfile')
+        if profile not in (None, 'v2-fok-v1'):
+            raise ValueError('未知纸上成交条件版本')
+        if batch.get('catalog') == REGISTRY['version']:
+            if profile != 'v2-fok-v1' or 'strategies' in batch or 'executionDelaysMs' in batch:
+                raise ValueError('原候选全集只支持独立V2成交对照批次')
+            result.append(dict(batchId=key, label=label, definitionVersion=version,
+                executionProfile=profile, executionDelayMs=300, executionModelVersion='v2-fok-v1-delay300',
+                strategies=deepcopy(REGISTRY['strategies'])))
+            continue
         if batch.get("catalog") is not None:
             from .new_methods_registry import REGISTRY as NEW_REGISTRY
             from .new_methods_engine import execution_model_version
@@ -73,10 +83,13 @@ def load_definitions(path: Path | None) -> list[dict]:
                 specs = deepcopy(NEW_REGISTRY["strategies"])
                 for spec in specs:
                     spec["executionDelayMs"] = delay
-                result.append(dict(batchId=variant, executionGroupId=key, label=label,
+                definition = dict(batchId=variant, executionGroupId=key, label=label,
                                    definitionVersion=version, executionDelayMs=delay,
                                    catalog=NEW_REGISTRY["version"],
-                                   executionModelVersion=execution_model_version(delay), strategies=specs))
+                                   executionModelVersion=execution_model_version(delay), strategies=specs)
+                if profile:
+                    definition.update(executionProfile=profile, executionModelVersion=f'{profile}-delay{delay}')
+                result.append(definition)
             continue
         if "executionDelaysMs" in batch:
             raise ValueError("原模板批次不可静默改变执行延迟")
@@ -113,8 +126,12 @@ def load_definitions(path: Path | None) -> list[dict]:
                         classification="prospective_new_batch")
             _validate_parameters(spec)
             specs.append(spec)
-        result.append(dict(batchId=key, label=label, definitionVersion=version,
-                           executionModelVersion=EXECUTION_MODEL, strategies=specs))
+        definition = dict(batchId=key, label=label, definitionVersion=version,
+                          executionModelVersion=EXECUTION_MODEL, strategies=specs)
+        if profile:
+            definition.update(executionProfile=profile, executionDelayMs=300,
+                              executionModelVersion=f'{profile}-delay300')
+        result.append(definition)
     return result
 
 
@@ -172,6 +189,10 @@ class PaperBatchManager:
                         self.features = NewMethodFeatures()
                     extra = dict(execution_delay_ms=definition["executionDelayMs"],
                                  execution_group_id=definition["executionGroupId"])
+                if definition.get('executionProfile') == 'v2-fok-v1':
+                    from .venue_engine import VenueInventoryEngine, VenueNewMethodEngine
+                    engine_class = VenueNewMethodEngine if definition.get('catalog') == 'new-methods-v1' else VenueInventoryEngine
+                    extra['execution_delay_ms'] = definition['executionDelayMs']
                 self.engines[key] = engine_class(
                     path, started_us, definition["strategies"], stop_after_failure=True,
                     batch_id=key, batch_label=definition["label"],
@@ -254,6 +275,10 @@ class PaperBatchManager:
                         engine.tick(market, books, feed, data, labels, now)
                 except Exception as exc:
                     self.errors[key] = f"{type(exc).__name__}: {exc}"
+
+    @property
+    def needs_execution_metadata(self):
+        return any(d.get('executionProfile') == 'v2-fok-v1' for d in self.definitions)
 
     def open_markets(self):
         return [market for engine in self.engines.values() for market in engine.open_markets()]

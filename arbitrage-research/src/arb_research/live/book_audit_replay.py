@@ -10,6 +10,7 @@ from .candidates.engine import buy_budget, fresh, FINGERPRINT, LEGACY_FINGERPRIN
 from .candidates.inventory import FINGERPRINT as INVENTORY_FINGERPRINT
 from .candidates.governance import EXECUTION_MODEL, FEE_MODEL
 from .book_update_policy import decide_book_update, source_timestamp_us
+from ..execution import venue_fok
 
 
 REASON_DESCRIPTIONS = {
@@ -26,6 +27,8 @@ REASON_DESCRIPTIONS = {
     "token_to_outcome_mapping_missing": "缺少方向到token的映射，无法指定执行盘口。",
     "unsupported_account_rule_fingerprint": "账户规则指纹与支持的原冻结模型不符，禁止猜测执行规则。",
     "batch_execution_model_or_manifest_unverified": "新批次清单、定义哈希或执行/费用模型无法核验。",
+    "fok_order_or_metadata_evidence_missing": "缺少FOK原编码份额、动态参数或执行时参数时间，不能用旧固定费率替代。",
+    "fok_order_or_metadata_evidence_invalid": "FOK编码、限价、预算或动态参数证据不一致，禁止猜测成交。",
     "missing_order_budget_or_price_cap": "缺少原订单预算或限价，不能重建该笔IOC。",
     "monitor_execution_configuration_missing": "缺少成交当时的监控session执行配置。",
     "monitor_execution_configuration_incomplete": "监控session缺少本次执行所需的费用、价格或新鲜度参数。",
@@ -193,6 +196,15 @@ def _candidate_execution(order: dict, book: Book) -> tuple[dict | None, list[str
     if order["family"].startswith("batches/"):
         metadata = row.get("metadata", {})
         expected = order.get("validatedBatchExecutionFingerprint")
+        if metadata.get("executionProfile") == venue_fok.PROFILE:
+            delay = metadata.get("executionDelayMs")
+            if not expected or type(delay) is not int or delay not in (300, 1000) or (
+                    metadata.get("executionModelVersion") != f"{venue_fok.PROFILE}-delay{delay}" or
+                    metadata.get("feeModelVersion") != "market-rate-exponent-v1"):
+                return None, ["batch_execution_model_or_manifest_unverified"]
+            if order.get("fingerprint") != expected:
+                return None, ["unsupported_account_rule_fingerprint"]
+            return _candidate_fok_execution(order, book)
         if not expected or metadata.get("executionModelVersion") != EXECUTION_MODEL or metadata.get("feeModelVersion") != FEE_MODEL:
             return None, ["batch_execution_model_or_manifest_unverified"]
         allowed = {expected}
@@ -207,6 +219,43 @@ def _candidate_execution(order: dict, book: Book) -> tuple[dict | None, list[str
     return dict(fillable=bool(filled), fresh=freshness,
                 depthAtCap=str(sum((size for (side, price), size in book.levels.items() if side == "ASK" and price <= cap), D(0))),
                 sourceUs=book.source, receivedUs=book.updated, fill=filled), reasons
+
+
+def _candidate_fok_execution(order: dict, book: Book) -> tuple[dict | None, list[str]]:
+    position = order["row"]["account"]["position"]
+    plan = position.get("executionOrder")
+    metadata = position.get("executionMetadata")
+    evidence = position.get("executionEvidence") or {}
+    if not plan or not metadata or not evidence.get("executionMetadataAtUs"):
+        return None, ["fok_order_or_metadata_evidence_missing"]
+    try:
+        rules = venue_fok.constraints(metadata, position["market"], order["outcome"], order["decisionUs"])
+        cap = venue_fok.legal_cap(position["strategyCap"], rules)
+        if plan.get("profile") != venue_fok.PROFILE or plan.get("orderType") != "FOK" or (
+                plan["rules"] != rules or position.get("executionRules") != rules or
+                D(plan["cap"]) != cap or D(position["cap"]) != cap or
+                D(plan["budget"]) != D(position["budget"]) or
+                D(plan["takerAmount"]) != D(plan["shares"]) * 1_000_000 or
+                D(plan["makerAmount"]) != D(plan["principal"]) * 1_000_000 or
+                D(plan["shares"]) < D(rules["minShares"]) or
+                not 0 <= order["executionUs"] - int(evidence["executionMetadataAtUs"]) <= 30_000_000):
+            raise ValueError("inconsistent signed FOK order")
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return None, ["fok_order_or_metadata_evidence_invalid"]
+    clock = int(((evidence.get("timeSync") or {}).get("uncertaintyMs") or 0) * 1000)
+    freshness = fresh(dict(sourceUs=book.source, receivedUs=book.updated, clockUncertaintyUs=clock), order["executionUs"])
+    fill = None
+    if freshness:
+        quote = venue_fok.quote_budget(book.asks(), D(plan["budget"]), cap,
+                                       rate=rules["rate"], exponent=rules["exponent"])
+        if quote:
+            try:
+                fill = venue_fok.fill_fok(book.asks(), plan)
+            except venue_fok.OrderRejected:
+                pass  # The entire signed order is unfilled, never partially retained.
+    return dict(fillable=bool(fill), fresh=freshness,
+                depthAtCap=str(sum((size for (side, price), size in book.levels.items() if side == "ASK" and price <= cap), D(0))),
+                sourceUs=book.source, receivedUs=book.updated, fill=fill), []
 
 
 def _paper_execution(order: dict, book: Book, config: dict | None) -> tuple[dict | None, list[str]]:

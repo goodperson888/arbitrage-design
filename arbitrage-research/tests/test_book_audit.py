@@ -205,6 +205,82 @@ def test_batch_accounts_discovered_and_manifest_validates_frozen_execution_model
     assert batch["status"] == "已验证执行变化"
 
 
+def fok_fixture_logs(root, *, corrupt=None):
+    from arb_research.execution import venue_fok
+    row = fixture_logs(root)
+    position = row["account"]["position"]
+    position["market"].update(conditionId="c")
+    metadata = dict(status="ready", marketId="m", conditionId="c", tokenByOutcome={"UP": "u"},
+        atUs=T-100_000, rate=".05", exponent="1",
+        books=dict(UP=dict(tokenId="u", tickSize=".01", minShares="1")))
+    rules = venue_fok.constraints(metadata, position["market"], "UP", position["decisionUs"])
+    plan = venue_fok.prepare([[".45", "100"]], "1", ".50", rules)
+    fill = venue_fok.fill_fok([[".45", "100"]], plan)
+    position.update(strategyCap=".50", executionOrder=plan, executionRules=rules,
+        executionMetadata=metadata, executionEvidence=dict(executionMetadataAtUs=T+2500,
+            timeSync=dict(status="synced", uncertaintyMs=0)))
+    row.update(fill)
+    definition = dict(batchId="fok1", definitionVersion="v1", executionProfile=venue_fok.PROFILE,
+        executionDelayMs=300, executionModelVersion=f"{venue_fok.PROFILE}-delay300",
+        strategies=[dict(id="s", strictCap=False)])
+    fingerprint = hashlib.sha256(json.dumps(dict(strategies=definition["strategies"],
+        execution=dict(venue_fok.POLICY, delayMs=300)), sort_keys=True).encode()).hexdigest()
+    row.update(accountId="paper-batch-v1:fok1:s:fixed", fingerprint=fingerprint,
+        metadata=dict(executionModelVersion=definition["executionModelVersion"],
+            executionProfile=venue_fok.PROFILE, executionDelayMs=300, feeModelVersion="market-rate-exponent-v1"))
+    if corrupt == "order":
+        position.pop("executionOrder")
+    elif corrupt == "metadata":
+        position.pop("executionMetadata")
+    elif corrupt == "shares":
+        plan["shares"] = "99"
+    elif corrupt == "rules":
+        metadata["rate"] = ".07"
+    elif corrupt == "future":
+        position["executionEvidence"]["executionMetadataAtUs"] = T+5000
+    elif corrupt == "manifest":
+        definition["executionModelVersion"] = "unsupported"
+    folder = root/"candidates"/"batches"/"fok1"
+    write_rows(folder/"accounts.ndjson", [row])
+    canonical = json.dumps(definition, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    (folder/"manifest.json").write_text(json.dumps(dict(definition=definition,
+        definitionSha256=hashlib.sha256(canonical.encode()).hexdigest())))
+    return row
+
+
+def test_fok_batch_audit_replays_encoded_quantity_and_dynamic_fee_without_changing_originals(tmp_path):
+    from arb_research.execution import venue_fok
+    root, out = tmp_path/"data", tmp_path/"report"
+    actual = fok_fixture_logs(root)
+    before = hashes(root)
+    audit(root, out, progress=lambda ignored: None)
+    assert hashes(root) == before
+    check = next(c for c in read_rows(out/"execution_checks.ndjson") if c["family"] == "batches/fok1")
+    assert check["status"] == "已验证执行变化" and check["oldReplayMatchesActualFill"]
+    plan = actual["account"]["position"]["executionOrder"]
+    corrected = venue_fok.fill_fok([[".40", "100"]], plan)
+    assert check["observedRawGuardedExecution"]["fill"] == corrected
+    assert D(corrected["quantity"]) == D(plan["shares"]) != D(plan["quote"]["quantity"])
+    assert D(check["conditionalAccountDelta"]["cashDelta"]) == D(actual["cost"])-D(corrected["cost"])
+
+
+@pytest.mark.parametrize("corrupt,reason", [
+    ("order", "fok_order_or_metadata_evidence_missing"),
+    ("metadata", "fok_order_or_metadata_evidence_missing"),
+    ("shares", "fok_order_or_metadata_evidence_invalid"),
+    ("rules", "fok_order_or_metadata_evidence_invalid"),
+    ("future", "fok_order_or_metadata_evidence_invalid"),
+    ("manifest", "batch_execution_model_or_manifest_unverified"),
+])
+def test_fok_batch_audit_missing_or_inconsistent_evidence_never_falls_back_to_fixed_fee(tmp_path, corrupt, reason):
+    root, out = tmp_path/"data", tmp_path/"report"
+    fok_fixture_logs(root, corrupt=corrupt)
+    audit(root, out, progress=lambda ignored: None)
+    check = next(c for c in read_rows(out/"execution_checks.ndjson") if c["family"] == "batches/fok1")
+    assert check["status"] == "无法判定" and reason in check["coverageReasons"]
+    assert "conditionalAccountDelta" not in check
+
+
 def test_unknown_connection_boundary_remains_undetermined(tmp_path):
     root, out = tmp_path/"data", tmp_path/"report"
     fixture_logs(root)

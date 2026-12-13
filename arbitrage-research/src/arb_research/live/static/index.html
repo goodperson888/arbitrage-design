@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="/research.css">
     <link rel="stylesheet" href="/data-hub.css">
     <script src="/vendor/echarts-5.6.0.min.js" defer></script>
+    <script src="/analysis-ui.js" defer></script>
     <script src="/paper-ui.js" defer></script>
     <script src="/data-quality.js" defer></script>
     <script src="/inventory-rules.js" defer></script>
@@ -364,6 +365,8 @@
           <p>自动比较所选批次内的全部两两组合。原81条、新方法63条的300毫秒与1秒观察分别比较，不跨批次或执行延迟混算。反向对冲看同场相反持仓的亏损补偿；机会互补看仅A或仅B成交的收益。各策略沿用自己的下注与倍投进度。</p>
           <p id="combination-health" role="status">打开页面后读取完整纸上账本</p>
           <p id="combination-coverage" class="candidate-note">历史研究回测不混入本页。已有纸上记录会完整回读；新记录在后台增量汇总。</p>
+          <div id="combination-progress"></div>
+          <p id="combination-request-status" class="candidate-note" role="status"></p>
           <div id="combination-error" class="error-banner" role="alert" hidden></div>
         </article>
         <div class="monitor-tabs" role="group" aria-label="组合榜单">
@@ -402,6 +405,7 @@
           <p>这里检查共享行情与模拟成交证据。它帮助判断哪些数据或订单需要复查，不代表每一局、所有策略都已被证明准确。校对结果不会修改原交易胜负和收益。</p>
           <div class="quality-scope"><div><h3>先看共享行情</h3><p>下方统计盘口乱序、时效、校时与日志缺口；多个策略共用这些行情，同一条提示可能涉及UP和DOWN两个Token。</p></div><div><h3>再按日期校对</h3><p>后台扫描已保存记录，核对异常与订单执行时间窗是否重叠。缺失的历史盘口不能补造；停止后部分报告不算校对通过。</p></div><div><h3>最后查看具体策略</h3><p>展开候选策略的“数据与模拟成交校验”，查看该账户每笔订单的关联证据。没有完整证据的订单显示“无法判定”。</p></div></div>
           <p id="quality-status" role="status">打开后读取异常与历史校对记录</p>
+          <div id="quality-progress"></div>
           <p id="quality-error" class="paper-detail-error" role="alert" hidden></p>
           <div id="quality-summary"></div>
         </article>
