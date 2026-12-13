@@ -249,7 +249,8 @@ class DashboardServer:
                         if batch is None or not batch.get("definitions"):
                             self._send(json.dumps({"error": "该账本未配置规则说明"}, ensure_ascii=False).encode(), "application/json", 404)
                             return
-                        book = build_rulebook(batch["definitions"], execution_profile=batch.get('executionProfile'))
+                        book = build_rulebook(batch["definitions"], execution_profile=batch.get('executionProfile'),
+                                              retry_policy=batch.get('retryPolicy'))
                         book.update(batchId=source, definitionVersion=batch.get("definitionVersion"),
                                     fingerprint=batch.get("fingerprint", book["fingerprint"]))
                         payload = json.dumps(book, ensure_ascii=False).encode()

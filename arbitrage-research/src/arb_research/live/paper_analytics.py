@@ -296,6 +296,8 @@ class PaperLedgerIndex:
                 decisionUs=position.get("decisionUs"),
                 executionEvidence=row.get("executionEvidence") or position.get("executionEvidence"),
                 releaseUs=None, sequence=self.events)
+            if position.get('retry'):
+                trade['retry'] = position['retry']
             if market in trades and any(trades[market].get(k) != trade[k]
                                        for k in ("executionUs", "side", "cost", "quantity")):
                 raise ValueError("同账户同场存在冲突成交，分析已暂停")

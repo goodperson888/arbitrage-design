@@ -103,6 +103,9 @@ def _ingest(db, inputs, start, end, problems):
                     if type(delay) is not int or delay not in (300, 1000) or definition.get("executionModelVersion") != f"{PROFILE}-delay{delay}":
                         raise ValueError("unsupported FOK batch execution model")
                     fingerprint_input = dict(strategies=definition["strategies"], execution=dict(POLICY, delayMs=delay))
+                    if definition.get('retryPolicy'):
+                        from .candidates.retry_policy import identity
+                        fingerprint_input['execution']['retry'] = identity(definition['retryPolicy'])
                 elif definition.get("executionModelVersion") == EXECUTION_MODEL and not definition.get("executionProfile"):
                     fingerprint_input = definition["strategies"]
                 else:

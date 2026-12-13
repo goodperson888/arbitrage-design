@@ -100,7 +100,7 @@ def entry_rows(spec):
     return [dict(label=label, text=text) for label, text in rows]
 
 
-def build_rulebook(definitions=None, *, execution_profile=None):
+def build_rulebook(definitions=None, *, execution_profile=None, retry_policy=None):
     from .inventory import FINGERPRINT, MODEL, REGISTRY
 
     m = MODEL
@@ -151,8 +151,36 @@ def build_rulebook(definitions=None, *, execution_profile=None):
             ('模拟边界', '使用公开盘口快照模拟，不发送真实订单；不模拟平台撮合竞争、未知回执或链上确认。'
                          '各策略独立使用所见深度。新旧批次收益分别统计，不追写旧账本。'),
         ])
+    rules = {s['id']: dict(name=s['name'], rows=entry_rows(s)) for s in specs}
+    if retry_policy:
+        from .retry_policy import POLICIES, identity
+        identity(retry_policy)
+        retry_text = ('首次有效信号一旦失效，本场停止重试。' if retry_policy == 'continuous' else
+                      '条件失效暂停；本场首次方向重新满足全部条件后恢复。方向改变不追另一边。')
+        explanation = ('每秒重算当前信号、EMA与价格，深度不足或明确零成交后保留原档位；'
+                       '至少间隔1秒且对应方向有新盘口才再次报价。同账户本场最多成交一单。'+retry_text)
+        for s in specs:
+            rows = rules[s['id']]['rows']
+            rows[:] = [row for row in rows if row['label'] not in
+                       ('机会选择', 'EMA额外过滤', '决策时点', '机会与深度',
+                        '信号冻结', '固定决策时间', '执行观察')]
+            rows.append(dict(label='本批次机会规则', text=explanation))
+            for row in rows:
+                if row['label'] == '价格条件':
+                    row['text'] = row['text'].replace('价格下限用于决策卖一检查，延迟执行时重验价格上限和深度。',
+                        '价格下限与上限在决策和延迟执行时均重新检查，同时重验完整深度。')
+            if s['mode'] == 'NEW':
+                rows.insert(0, dict(label='连续观察变体', text='从原检查点起逐秒重新计算本时刻信号、剩余时间和价格，'
+                    '概率模型参数不变；这与原固定检查点策略是独立版本，不沿用旧概率追单，允许晚启动后观察当前机会。'))
+            elif s.get('emaMinutes'):
+                rows.append(dict(label='EMA实时重验', text=f'{s["emaMinutes"]}分钟EMA20已收盘方向须与入场方向一致；每次重试重新判断。'))
+        execution[1] = ('FOK执行与重验', '编码后等待本批次延迟，再重验当前信号、价格、校时、市场、参数及足额深度；'
+                        '按本次编码的完整份额模拟FOK。失效时取消本次，零成交不扣本金、不升档。')
+        execution[2] = (POLICIES[retry_policy], explanation)
+        execution[0] = ('校时与盘口', '每秒重算当前信号；决策和执行均须校时有效，来源与接收时间在2秒以内。新方法拒绝未来盘口。')
+        execution.append(('停止与恢复', '超过入场截止、账户停止、余额不足、最小份额或编码不支持时本场停止。'
+                          '检查与拒绝次数只聚合，实际编码、零成交、成交及条件暂停/恢复保留事件证据。'))
     return dict(version='inventory-rulebook-v1', fingerprint=FINGERPRINT,
-                rules={s['id']: dict(name=s['name'], rows=entry_rows(s))
-                       for s in specs},
+                rules=rules,
                 execution=[dict(label=k, text=v) for k, v in execution],
                 sizing={key: [dict(label=k, text=v) for k, v in rows] for key, rows in sizing.items()})

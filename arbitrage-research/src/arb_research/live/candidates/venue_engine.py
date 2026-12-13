@@ -1,6 +1,8 @@
 """Append-only paper execution cohorts with V2's FOK and exchange constraints."""
 from copy import deepcopy
 from decimal import Decimal as D
+import hashlib
+import json
 
 from ...execution import venue_fok as orders
 from ...portable_strategy.runtime import probe, decide
@@ -13,14 +15,21 @@ from .new_methods_engine import NewMethodEngine
 class VenueExecution:
     new_methods = False
 
-    def __init__(self, *args, execution_delay_ms=300, **kwargs):
+    def __init__(self, *args, execution_delay_ms=300, execution_identity_extra=None, **kwargs):
         if execution_delay_ms not in (300, 1000):
             raise ValueError('执行对照只支持300毫秒或1秒')
         self.execution_delay_ms = execution_delay_ms
         self.venue_model = f'{orders.PROFILE}-delay{execution_delay_ms}'
         self.execution_context = ({}, None, 0)
         self.quote_error = None
+        specs = args[2] if len(args) > 2 else kwargs.get('strategies')
+        if specs is None:
+            from .inventory import REGISTRY
+            specs = REGISTRY['strategies']
+        comparable = [{k: v for k, v in spec.items() if k != 'executionDelayMs'} for spec in specs]
+        self.opportunity_group = hashlib.sha256(json.dumps(comparable, sort_keys=True).encode()).hexdigest()
         identity = dict(orders.POLICY, delayMs=execution_delay_ms)
+        identity.update(execution_identity_extra or {})
         kwargs['execution_identity'] = identity
         if self.new_methods:
             kwargs['execution_delay_ms'] = execution_delay_ms
@@ -64,6 +73,10 @@ class VenueExecution:
         pending = a['pending']
         if not pending or pending is before:
             return str(self.quote_error) if self.quote_error else reason
+        return self._encode_pending(a, market, books, feed, now)
+
+    def _encode_pending(self, a, market, books, feed, now):
+        pending = a['pending']
         metadata, _, _ = self.execution_context
         try:
             rules = orders.constraints(metadata, market, pending['side'], pending['decisionUs'])
@@ -171,6 +184,7 @@ class VenueExecution:
         result = super().state()
         metadata, _, _ = self.execution_context
         result.update(executionProfile=orders.PROFILE, executionPolicy=dict(orders.POLICY),
+            opportunityGroup=self.opportunity_group,
             executionModelVersion=self.venue_model, executionDelayMs=self.execution_delay_ms,
             executionMetadata={k: v for k, v in metadata.items() if k != 'books'},
             exportSupported=False, exportDisabledReason='本批次是V2成交条件对照；导出相同信号请在原策略批次选择。')

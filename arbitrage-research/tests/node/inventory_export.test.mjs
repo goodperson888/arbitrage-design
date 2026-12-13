@@ -5,7 +5,44 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
-const { exportMount, exportFilename, downloadStrategy, handleExport, batchLabel, observationCohorts, resolveCohortSource, executionLabel, executionRows, isNewMethods } = require('../../src/arb_research/live/static/inventory.js');
+const { exportMount, exportFilename, downloadStrategy, handleExport, batchLabel, observationCohorts, resolveCohortSource, executionLabel, executionRows, isNewMethods, retryRows, opportunityComparison } = require('../../src/arb_research/live/static/inventory.js');
+
+test('retry detail distinguishes checks, encoded submissions, zero fills and resumed results in Chinese', () => {
+  assert.equal(retryRows({}, {}), '');
+  const html = retryRows({ batchId: 'retry', retryPolicy: 'resume', retryPolicyLabel: '条件恢复后重试' }, {
+    id: 'a', retryStats: { checks: 100, submissions: 3, zeroFills: 2, rejectedChecks: 97, filledMarkets: 1 },
+    retry: { phase: 'filled', marketId: '<market>', side: 'UP', segment: 2, attempts: 3,
+      firstOpportunityUs: Date.UTC(2026, 11, 6, 0, 0)*1000, filledUs: Date.UTC(2026, 11, 6, 0, 0, 5)*1000,
+      firstAsk: '.4', lastAsk: '.42', filledVwap: '.42', lastReason: '<invalid>' },
+    retryAttribution: { resumed: { fills: 1, wins: 1, losses: 0, pnl: '1.2', maxDrawdown: '0', maxLossStreak: 0 } },
+  });
+  assert.match(html, /有效条件检查100次/);
+  assert.match(html, /已编码提交3次/);
+  assert.match(html, /明确零成交2次/);
+  assert.match(html, /被拒97次/);
+  assert.match(html, /条件失效恢复后成交/);
+  assert.match(html, /100%/);
+  assert.match(html, /等待5秒/);
+  assert.match(html, /08:00:05/);
+  assert.match(html, /&lt;market&gt;/);
+  assert.doesNotMatch(html, /<invalid>|<market>|undefined|NaN/);
+});
+
+test('opportunity comparison uses only compatible cohort metrics and preserves independent returns', () => {
+  const metrics = { rule: 's', sizing: 'martin11', fills: 2, wins: 1, losses: 1, pnl: '-.2', maxDrawdown: '1', maxLossStreak: 1 };
+  const batches = [
+    { batchId: 'first', opportunityGroup: 'inventory', executionDelayMs: 300, comparisonAccounts: [metrics] },
+    { batchId: 'retry', opportunityGroup: 'inventory', retryPolicyLabel: '连续满足时重试', executionDelayMs: 300, comparisonAccounts: [metrics] },
+    { batchId: 'other', opportunityGroup: 'methods', retryPolicyLabel: '不可混合', comparisonAccounts: [metrics] },
+  ];
+  const html = opportunityComparison(batches[0], batches, 's', 'martin11');
+  assert.match(html, /首次机会，不补单/);
+  assert.match(html, /连续满足时重试/);
+  assert.match(html, /50%/);
+  assert.match(html, /-0.2U/);
+  assert.doesNotMatch(html, /不可混合|NaN/);
+  assert.equal(opportunityComparison({}, batches, 's', 'martin11'), '');
+});
 
 test('V2 execution cohort explains fees and zero-fill stake without classifying old signals as new methods', () => {
   const batch = { executionProfile: 'v2-fok-v1', exportSupported: false,

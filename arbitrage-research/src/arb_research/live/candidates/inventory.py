@@ -85,6 +85,7 @@ class InventoryEngine:
                         self.probes = row['probes']
                         self.labels = row['labels']
                         self.coverage = row['coverage']
+                        self._restore_checkpoint(row)
                     self.first_us = min(self.first_us, row['atUs'])
                     if row['type'] != 'CHECKPOINT':
                         self.recent.append({k: v for k, v in row.items() if k != 'account'})
@@ -146,7 +147,13 @@ class InventoryEngine:
 
     def _checkpoint(self, now):
         self._event('CHECKPOINT', now, market=self.last_market, probes=self.probes,
-                    labels=self.labels, coverage=self.coverage)
+                    labels=self.labels, coverage=self.coverage, **self._checkpoint_extra())
+
+    def _checkpoint_extra(self):
+        return {}
+
+    def _restore_checkpoint(self, row):
+        pass
 
     def _finish_chain(self, a, kind):
         key = dict(win='completedPnl', gap='gapPnl', failure='failurePnl', stop='stopPnl')[kind]

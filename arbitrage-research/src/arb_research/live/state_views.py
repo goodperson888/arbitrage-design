@@ -7,7 +7,8 @@ VIEWS = {"overview", "inventory", "candidates", "full"}
 BATCH_METADATA = ("batchId", "label", "executionDelayMs", "executionGroupId", "definitionVersion",
                   "fingerprint", "version", "enabled", "failure", "runtimeError", "observedAtUs",
                   "comparisonAccounts", "executionProfile", "executionPolicy", "executionMetadata",
-                  "executionModelVersion", "exportSupported", "exportDisabledReason")
+                  "executionModelVersion", "exportSupported", "exportDisabledReason",
+                  "retryPolicy", "retryPolicyLabel", "retryIdentity", "opportunityGroup")
 
 
 def project_state(state, view="overview", source="inventory"):

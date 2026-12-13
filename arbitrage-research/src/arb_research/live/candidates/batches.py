@@ -43,7 +43,7 @@ def load_definitions(path: Path | None) -> list[dict]:
     templates = {spec["id"]: spec for spec in REGISTRY["strategies"]}
     result, seen = [], set()
     for batch in payload["batches"]:
-        if not isinstance(batch, dict) or set(batch) - {"id", "label", "enabled", "definitionVersion", "strategies", "catalog", "executionDelaysMs", "executionProfile"}:
+        if not isinstance(batch, dict) or set(batch) - {"id", "label", "enabled", "definitionVersion", "strategies", "catalog", "executionDelaysMs", "executionProfile", "retryPolicy"}:
             raise ValueError("纸上批次含未知字段")
         key = identifier(batch.get("id"), "批次ID")
         if key in seen or key in {"existing-inventory", "existing-legacy", "inventory", "legacy"}:
@@ -60,12 +60,21 @@ def load_definitions(path: Path | None) -> list[dict]:
         profile = batch.get('executionProfile')
         if profile not in (None, 'v2-fok-v1'):
             raise ValueError('未知纸上成交条件版本')
+        retry = batch.get('retryPolicy')
+        if retry is not None:
+            from .retry_policy import identity
+            identity(retry)
+            if profile != 'v2-fok-v1' or batch.get('executionDelaysMs', [300]) != [300]:
+                raise ValueError('重试观察须使用独立FOK批次及300毫秒延迟')
         if batch.get('catalog') == REGISTRY['version']:
             if profile != 'v2-fok-v1' or 'strategies' in batch or 'executionDelaysMs' in batch:
                 raise ValueError('原候选全集只支持独立V2成交对照批次')
-            result.append(dict(batchId=key, label=label, definitionVersion=version,
+            definition = dict(batchId=key, label=label, definitionVersion=version,
                 executionProfile=profile, executionDelayMs=300, executionModelVersion='v2-fok-v1-delay300',
-                strategies=deepcopy(REGISTRY['strategies'])))
+                strategies=deepcopy(REGISTRY['strategies']))
+            if retry:
+                definition['retryPolicy'] = retry
+            result.append(definition)
             continue
         if batch.get("catalog") is not None:
             from .new_methods_registry import REGISTRY as NEW_REGISTRY
@@ -89,6 +98,8 @@ def load_definitions(path: Path | None) -> list[dict]:
                                    executionModelVersion=execution_model_version(delay), strategies=specs)
                 if profile:
                     definition.update(executionProfile=profile, executionModelVersion=f'{profile}-delay{delay}')
+                if retry:
+                    definition['retryPolicy'] = retry
                 result.append(definition)
             continue
         if "executionDelaysMs" in batch:
@@ -131,6 +142,8 @@ def load_definitions(path: Path | None) -> list[dict]:
         if profile:
             definition.update(executionProfile=profile, executionDelayMs=300,
                               executionModelVersion=f'{profile}-delay300')
+        if retry:
+            definition['retryPolicy'] = retry
         result.append(definition)
     return result
 
@@ -168,6 +181,8 @@ class PaperBatchManager:
         self.directory, self.config_path = directory, config_path
         self.feature_lock = threading.RLock()
         self.features, self.feature_snapshot, self.feature_grid = None, {}, None
+        from .retry_policy import SignalCache
+        self.retry_signals = SignalCache()
         try:
             self.definitions = load_definitions(config_path)
         except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -193,6 +208,10 @@ class PaperBatchManager:
                     from .venue_engine import VenueInventoryEngine, VenueNewMethodEngine
                     engine_class = VenueNewMethodEngine if definition.get('catalog') == 'new-methods-v1' else VenueInventoryEngine
                     extra['execution_delay_ms'] = definition['executionDelayMs']
+                if definition.get('retryPolicy'):
+                    from .retry_engine import RetryInventoryEngine, RetryNewMethodEngine
+                    engine_class = RetryNewMethodEngine if definition.get('catalog') == 'new-methods-v1' else RetryInventoryEngine
+                    extra.update(retry_policy=definition['retryPolicy'], signal_cache=self.retry_signals)
                 self.engines[key] = engine_class(
                     path, started_us, definition["strategies"], stop_after_failure=True,
                     batch_id=key, batch_label=definition["label"],
@@ -295,12 +314,14 @@ class PaperBatchManager:
     def state(self, view="full", source="inventory"):
         selected = self.engines.get(source)
         group = selected.public_state.get("executionGroupId") if selected is not None else None
+        opportunity = selected.public_state.get('opportunityGroup') if selected is not None else None
         def metadata(engine):
             state = engine.public_state
             result = {field: value for field, value in state.items() if field in BATCH_METADATA}
-            if view == "inventory" and group and state.get("executionGroupId") == group:
+            if view == "inventory" and ((group and state.get("executionGroupId") == group) or
+                                       (opportunity and state.get('opportunityGroup') == opportunity)):
                 result["comparisonAccounts"] = [{field: account.get(field) for field in
-                    ("rule", "sizing", "fills", "wins", "losses", "pnl", "maxDrawdown", "noFills")}
+                    ("rule", "sizing", "startedUs", "fills", "wins", "losses", "pnl", "maxDrawdown", "maxLossStreak", "noFills")}
                     for account in state.get("accounts", [])]
             return result
         return dict(batches=[deepcopy(engine.public_state) if view == "full" or (

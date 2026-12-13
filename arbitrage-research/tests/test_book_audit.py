@@ -205,7 +205,7 @@ def test_batch_accounts_discovered_and_manifest_validates_frozen_execution_model
     assert batch["status"] == "已验证执行变化"
 
 
-def fok_fixture_logs(root, *, corrupt=None):
+def fok_fixture_logs(root, *, corrupt=None, retry=None):
     from arb_research.execution import venue_fok
     row = fixture_logs(root)
     position = row["account"]["position"]
@@ -223,8 +223,13 @@ def fok_fixture_logs(root, *, corrupt=None):
     definition = dict(batchId="fok1", definitionVersion="v1", executionProfile=venue_fok.PROFILE,
         executionDelayMs=300, executionModelVersion=f"{venue_fok.PROFILE}-delay300",
         strategies=[dict(id="s", strictCap=False)])
+    execution = dict(venue_fok.POLICY, delayMs=300)
+    if retry:
+        from arb_research.live.candidates.retry_policy import identity
+        definition['retryPolicy'] = retry
+        execution['retry'] = identity(retry)
     fingerprint = hashlib.sha256(json.dumps(dict(strategies=definition["strategies"],
-        execution=dict(venue_fok.POLICY, delayMs=300)), sort_keys=True).encode()).hexdigest()
+        execution=execution), sort_keys=True).encode()).hexdigest()
     row.update(accountId="paper-batch-v1:fok1:s:fixed", fingerprint=fingerprint,
         metadata=dict(executionModelVersion=definition["executionModelVersion"],
             executionProfile=venue_fok.PROFILE, executionDelayMs=300, feeModelVersion="market-rate-exponent-v1"))
@@ -248,10 +253,11 @@ def fok_fixture_logs(root, *, corrupt=None):
     return row
 
 
-def test_fok_batch_audit_replays_encoded_quantity_and_dynamic_fee_without_changing_originals(tmp_path):
+@pytest.mark.parametrize('retry', [None, 'continuous', 'resume'])
+def test_fok_batch_audit_replays_encoded_quantity_and_dynamic_fee_without_changing_originals(tmp_path, retry):
     from arb_research.execution import venue_fok
     root, out = tmp_path/"data", tmp_path/"report"
-    actual = fok_fixture_logs(root)
+    actual = fok_fixture_logs(root, retry=retry)
     before = hashes(root)
     audit(root, out, progress=lambda ignored: None)
     assert hashes(root) == before

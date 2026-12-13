@@ -45,6 +45,40 @@ def setup_distance(spec_id='H093-01'):
     return features, spec, at
 
 
+def test_continuous_probability_variant_uses_current_distance_time_and_books():
+    features, spec, checkpoint = setup_distance()
+    at = checkpoint+SECOND
+    features.accept_spot(100.02, at, at)
+    features.accept_books(MARKET, pair(at, .3, .7), at)
+    # A future packet may be in the history, but cannot influence this point.
+    features.accept_spot(90, at+100_000, at+100_000)
+    data = features.snapshot(at+100_000)
+    assert evaluate_signal(spec, MARKET, {}, {}, data, at)[1] == 'checkpoint_requires_exact_timestamp'
+    side, _, evidence = evaluate_signal(spec, MARKET, {}, {}, data, at, continuous=True)
+    assert side == 'UP'
+    assert evidence['signalUs'] == evidence['point']['atUs'] == at
+    assert evidence['checkpointUs'] == checkpoint
+    assert evidence['point']['remaining'] == (MARKET['endUs']-at)/SECOND
+    assert evidence['point']['spot'] == 100.02
+    assert evaluate_signal(spec, MARKET, {}, {}, data, checkpoint-1, continuous=True)[0] is None
+
+
+def test_shared_flow_point_keeps_each_rules_own_direction(monkeypatch):
+    from arb_research.live.candidates import new_methods
+    calls = []
+    def point(*args):
+        calls.append(args[-1])
+        return dict(flowCount=2, flowTotal=20, flowImbalance=-.7,
+                    quoteMove=.01, thinImbalance=0), 'common'
+    monkeypatch.setattr(new_methods, '_flow_point', point)
+    spec = deepcopy(SPECS['H095-01'])
+    at = checkpoint_us(spec, MARKET)+SECOND
+    cache = {}
+    quote = evaluate_signal(spec, MARKET, {}, {}, {}, at, continuous=True, cache=cache)
+    flow = evaluate_signal(dict(spec, rule='flow_follow'), MARKET, {}, {}, {}, at, continuous=True, cache=cache)
+    assert quote[0] == 'UP' and flow[0] == 'DOWN' and len(calls) == 1
+
+
 def test_registry_frozen_versions_and_complete_parameter_metadata():
     assert len(SPECS) == 63
     assert Counter(row['family'] for row in SPECS.values()) == dict(T092=6, T093=3, T094=16, T095=38)

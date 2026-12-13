@@ -184,7 +184,7 @@ def test_default_config_starts_separate_81_and_63_signal_cohorts_and_keeps_old_m
     manager = PaperBatchManager(tmp_path/'batches', path, START+SECOND)
     try:
         assert not manager.errors and manager.needs_execution_metadata
-        aligned = [e for e in manager.engines.values() if e.public_state.get('executionProfile')]
+        aligned = [e for e in manager.engines.values() if e.public_state.get('executionProfile') and not e.public_state.get('retryPolicy')]
         assert [len(e.specs) for e in aligned] == [81, 63]
         assert sum(len(e.accounts) for e in aligned) == 288
         for key, content in manifests.items():

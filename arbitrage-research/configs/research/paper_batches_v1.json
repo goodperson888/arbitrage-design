@@ -27,6 +27,44 @@
       "executionDelaysMs": [300]
     },
     {
+      "id": "fok-continuous-inventory-20261213",
+      "label": "连续满足时重试 · 原81条",
+      "enabled": true,
+      "definitionVersion": "paper-retry-v1",
+      "catalog": "inventory-paper-v1",
+      "executionProfile": "v2-fok-v1",
+      "retryPolicy": "continuous"
+    },
+    {
+      "id": "fok-resume-inventory-20261213",
+      "label": "条件恢复后重试 · 原81条",
+      "enabled": true,
+      "definitionVersion": "paper-retry-v1",
+      "catalog": "inventory-paper-v1",
+      "executionProfile": "v2-fok-v1",
+      "retryPolicy": "resume"
+    },
+    {
+      "id": "fok-continuous-methods-20261213",
+      "label": "连续满足时重试 · 新方法63条",
+      "enabled": true,
+      "definitionVersion": "paper-retry-v1",
+      "catalog": "new-methods-v1",
+      "executionProfile": "v2-fok-v1",
+      "executionDelaysMs": [300],
+      "retryPolicy": "continuous"
+    },
+    {
+      "id": "fok-resume-methods-20261213",
+      "label": "条件恢复后重试 · 新方法63条",
+      "enabled": true,
+      "definitionVersion": "paper-retry-v1",
+      "catalog": "new-methods-v1",
+      "executionProfile": "v2-fok-v1",
+      "executionDelaysMs": [300],
+      "retryPolicy": "resume"
+    },
+    {
       "id": "example-new-batch",
       "label": "新增批次示例（默认关闭）",
       "enabled": false,

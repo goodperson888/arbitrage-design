@@ -342,26 +342,39 @@ def select_flow_signal(rule, point):
     return None
 
 
-def evaluate_signal(spec, market, books, feed, data, at_us):
+def evaluate_signal(spec, market, books, feed, data, at_us, *, continuous=False, cache=None):
     """Use snapshot history only; current host books never backfill a checkpoint."""
     checkpoint = checkpoint_us(spec, market)
-    evidence = dict(signalUs=checkpoint, checkpointUs=checkpoint, priceCap=STRICT_CAP,
+    evidence = dict(signalUs=at_us if continuous else checkpoint, checkpointUs=checkpoint, priceCap=STRICT_CAP,
                     definitionVersion=REGISTRY['version'], family=spec['family'], point=None)
+    if continuous:
+        evidence['observationMode'] = 'continuous-from-checkpoint-v1'
     if at_us < checkpoint or at_us >= int(market['endUs'])-60*SECOND:
         return None, 'outside_decision_window', evidence
-    if spec['family'] != 'T092' and at_us != checkpoint:
+    if not continuous and spec['family'] != 'T092' and at_us != checkpoint:
         return None, 'checkpoint_requires_exact_timestamp', evidence
+    # This cache belongs to one shared, causal snapshot only. Frozen callers
+    # do not provide it; retry cohorts reuse expensive rolling calculations.
+    def memo(key, calculate):
+        if cache is None:
+            return calculate()
+        if key not in cache:
+            cache[key] = calculate()
+        return cache[key]
     if spec['family'] == 'T092':
         side, reason, point = _sequence(spec, market, data)
     elif spec['family'] == 'T093':
-        side, reason, point, cap = _probability(spec, market, data, at_us)
+        side, reason, point, cap = memo(('probability', spec['rule']),
+            lambda: _probability(spec, market, data, at_us))
         evidence['priceCap'] = cap
         if point and 'chosenProbability' in point:
             evidence['probability'] = point['chosenProbability']
     elif spec['family'] == 'T094':
-        side, reason, point = _lag(spec, market, data, at_us)
+        side, reason, point = memo(('lag', spec['window']), lambda: _lag(spec, market, data, at_us))
+        if point and 'moveBps' in point:
+            side = select_lag_signal(spec['rule'], point)
     elif spec['family'] == 'T095':
-        point, reason = _flow_point(spec, market, data, at_us)
+        point, reason = memo(('flow', spec['window']), lambda: _flow_point(spec, market, data, at_us))
         side = select_flow_signal(spec['rule'], point)
     else:
         return None, 'unsupported_new_method_family', evidence

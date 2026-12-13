@@ -89,7 +89,34 @@
       <tr><th>公开执行参数</th><td>${esc(state)} · 费率参数${esc(rules.rate ?? "—")} / 指数${esc(rules.exponent ?? "—")}${order ? ` · 价格步长${esc(rules.tickSize)} · 最小${esc(rules.minShares)}份 · 原编码${esc(order.shares)}份` : ""}${metadata.reason ? ` · ${esc(metadata.reason)}` : ""}</td></tr>
       <tr><th>最近执行拒绝</th><td>${rejection ? `${esc(rejection.reason)} · 档位${Number(rejection.stepBefore) + 1}→${Number(rejection.stepAfter) + 1}（未推进）` : "暂无执行拒绝"}。未成交不计胜负、不扣本金。</td></tr>`;
   }
-  const exportAPI = { exportMount, exportFilename, downloadStrategy, handleExport, batchLabel, observationCohorts, executionLabel, resolveCohortSource, isNewMethods, executionRows };
+  function retryRows(batch = {}, account = {}) {
+    if (!batch.retryPolicy) return "";
+    const s = account.retryStats || {}, r = account.retry, groups = account.retryAttribution || {};
+    const n = (v, d = 0) => v == null ? "—" : Number(v).toLocaleString("zh-CN", { maximumFractionDigits: d });
+    const at = (us) => us ? new Date(Number(us) / 1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "—";
+    const phase = { active: "等待新盘口或执行", paused: "条件失效，等待恢复", ended: "本场重试结束", filled: "本场已成交" }[r?.phase] || "等待本场首次信号";
+    return `<p class="candidate-note">${esc(batch.retryPolicyLabel)} · ${esc(phase)} · 有效条件检查${n(s.checks)}次 · 已编码提交${n(s.submissions)}次 · 明确零成交${n(s.zeroFills)}次 · 成交${n(s.filledMarkets)}场</p>
+      <details data-fold="${esc(batch.batchId + ':' + account.id)}:retry"><summary>重试进度与成交归因</summary><p class="candidate-note">同方向重新验证全部条件，至少间隔1秒且有新盘口才再次尝试。未成交不计胜负、不升档；本场最多成交一单。深度或编码检查被拒${n(s.rejectedChecks)}次，与提交后零成交分开统计。</p>
+      <div class="table-scroll"><table class="candidate-table"><tbody>
+      <tr><th>本次机会</th><td>${r ? `${esc(r.marketId)} · ${esc(r.side)} · 第${n(r.segment)}段 · 已提交${n(r.attempts)}次${r.lastReason ? ` · ${esc(r.lastReason)}` : ""}` : "尚未出现有效机会"}</td></tr>
+      <tr><th>首机会 → 成交</th><td>${at(r?.firstOpportunityUs)} → ${at(r?.filledUs)}${r?.filledUs ? ` · 等待${n((r.filledUs-r.firstOpportunityUs)/1000000, 3)}秒` : ""}</td></tr>
+      <tr><th>价格变化</th><td>首机会卖一${esc(r?.firstAsk ?? "—")} → 最近检查卖一${esc(r?.lastAsk ?? "—")} · 成交VWAP ${esc(r?.filledVwap ?? "—")}</td></tr></tbody></table></div>
+      <div class="table-scroll"><table class="candidate-table"><thead><tr><th>成交来源</th><th>成交 / 胜负</th><th>胜率</th><th>已结算净收益</th><th>最长连亏</th><th>最大回撤</th></tr></thead><tbody>${[["first", "首次即成交"], ["continuous", "连续满足时重试成交"], ["resumed", "条件失效恢复后成交"]].map(([key, label]) => { const g = groups[key] || {}, settled = Number(g.wins || 0)+Number(g.losses || 0); return `<tr><td>${label}</td><td>${n(g.fills)}场 · ${n(g.wins)}胜 / ${n(g.losses)}负</td><td>${settled ? `${n(100*Number(g.wins)/settled, 2)}%` : "—"}</td><td>${n(g.pnl, 3)}U</td><td>${n(g.maxLossStreak)}</td><td>${n(g.maxDrawdown, 3)}U</td></tr>`; }).join("")}</tbody></table></div><p class="candidate-note">归因按成交来源拆分，使用共享账户当时的实际下注金额。分组回撤和连亏只统计该组已结算交易；账户整体指标见上方。</p></details>`;
+  }
+  function opportunityComparison(batch, batches, rule, sizing) {
+    if (!batch.opportunityGroup) return "";
+    const peers = batches.filter((b) => b.opportunityGroup === batch.opportunityGroup);
+    if (peers.length < 2) return "";
+    const n = (v, d = 0) => v == null ? "—" : Number(v).toLocaleString("zh-CN", { maximumFractionDigits: d });
+    const rows = peers.map((b) => {
+      const a = (b.accounts || b.comparisonAccounts || []).find((a) => a.rule === rule && a.sizing === sizing);
+      const settled = Number(a?.wins || 0)+Number(a?.losses || 0);
+      const started = a?.startedUs ? `<br>启用：${esc(new Date(Number(a.startedUs)/1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }))}` : "";
+      return `<tr><td>${esc(b.retryPolicyLabel || "首次机会，不补单")} · ${esc(executionLabel(b.executionDelayMs))}${started}</td>${a ? `<td>${n(a.fills)}场 · ${n(a.wins)}胜 / ${n(a.losses)}负</td><td>${settled ? `${n(100*Number(a.wins)/settled, 2)}%` : "—"}</td><td>${n(a.pnl, 3)}U</td><td>${n(a.maxLossStreak)}</td><td>${n(a.maxDrawdown, 3)}U</td>` : '<td colspan="5">等待该观察数据</td>'}</tr>`;
+    }).join("");
+    return `<details data-fold="${esc(batch.opportunityGroup + ':' + rule + ':' + sizing)}:opportunities"><summary>首次机会 / 连续重试 / 条件恢复对照</summary><p class="candidate-note">各批次独立记账，从各自启用时开始观察；启用时间不同会影响样本数。新方法重试版从检查点起逐秒重新计算，是独立规则。</p><div class="table-scroll"><table class="candidate-table"><thead><tr><th>机会规则</th><th>成交 / 胜负</th><th>胜率</th><th>已结算净收益</th><th>最长连亏</th><th>最大回撤</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+  }
+  const exportAPI = { exportMount, exportFilename, downloadStrategy, handleExport, batchLabel, observationCohorts, executionLabel, resolveCohortSource, isNewMethods, executionRows, retryRows, opportunityComparison };
   root.InventoryStrategyExport = exportAPI;
   if (typeof module !== "undefined" && module.exports) module.exports = exportAPI;
   if (typeof document === "undefined" || !$("inventory-rows")) return;
@@ -100,7 +127,7 @@
   let latest, group = "all", sizing = "martin11", source = "inventory", executionDelay = 300, page = 1, pageSize = 30, renderedGroups = "", renderedRows = "";
   const expanded = new Set();
   window.inventoryStateSource = () => source;
-  const labels = { ACCOUNT_STARTED: "账户启用", ATTEMPT: "提交", ORDER_ENCODED: "FOK份额编码", FILLED: "成交", NO_FILL: "未成交", RESIZE_REJECTED: "金额深度不足", SETTLED: "结算", DATA_GAP: "数据断档", TRIGGER_SEEN: "触发信号", WINDOW_ENDED: "跟随窗口结束", BANKROLL_STOP: "余额停止" };
+  const labels = { ACCOUNT_STARTED: "账户启用", ATTEMPT: "生成订单意图", ORDER_ENCODED: "FOK份额编码", FILLED: "成交", NO_FILL: "未成交", RESIZE_REJECTED: "金额深度不足", SETTLED: "结算", DATA_GAP: "数据断档", TRIGGER_SEEN: "触发信号", WINDOW_ENDED: "跟随窗口结束", BANKROLL_STOP: "余额停止", RETRY_STARTED: "本场重试观察开始", RETRY_PAUSED: "条件失效暂停", RETRY_RESUMED: "条件恢复", RETRY_ENDED: "本场重试结束" };
 
   function chooseGroup(key, focus = false) {
     group = key;
@@ -164,6 +191,8 @@
       ${c.executionProfile ? `<p class="candidate-note">${esc(c.exportDisabledReason)} 不发送真实订单，执行结果仍是盘口快照模拟。</p>` : isNewMethods(c, d) ? '<p class="candidate-note">新方法候选目前用于纸上验证；接入实盘前仍需独立适配并验证执行，暂不提供实盘策略包导出。</p>' : exportMount(source, d.id, sizing)}
       ${UI.accountMount(source, a)}
       ${comparison}
+      ${retryRows(c, a)}
+      ${opportunityComparison(c, latest?.paperBatches?.batches || [], selected, sizing)}
       <details data-fold="${esc(source + ':' + a.id)}:rules"><summary>策略规则、成交口径与历史参考</summary>
       ${source === "inventory" ? window.InventoryRules.rule(d.id, c.fingerprint) + window.InventoryRules.shared(sizing, c.fingerprint, `inventory:${d.id}`) : `<div data-persist-key="rules:${esc(source + ':' + a.id)}" data-rule-source="${esc(source)}" data-rule-id="${esc(d.id)}" data-rule-sizing="${esc(sizing)}"><p role="status">正在读取该批次冻结规则…</p></div>`}
       <p>UP / DOWN共享本账户；账户启用：${stamp(a.startedUs)}。</p>
@@ -177,7 +206,7 @@
       <tr><th>历史筛选参考</th><td>${historical}</td></tr>
       </tbody></table></div>
       <p>当前原因：${esc(a.reason)}</p></details><details data-fold="${esc(source + ':' + a.id)}:events"><summary>最近账户事件（完整成交记录见上方账本明细）</summary>
-      <div class="table-scroll"><table class="candidate-table"><thead><tr><th>北京时间</th><th>最近事件</th><th>方向 / 市场</th><th>数值 / 原因</th></tr></thead><tbody>${events.length ? events.map((e) => `<tr><td>${stamp(e.atUs)}</td><td>${esc(labels[e.type] || e.type)}</td><td>${esc(e.side || "—")}<br>${esc(e.marketId || "—")}</td><td>${e.pnl != null ? money(e.pnl) : e.vwap != null ? `VWAP ${num(e.vwap, 4)} · 滑点${num(e.slippage, 4)}` : esc(e.reason || (e.budget ? `${e.budget}U` : "—"))}</td></tr>`).join("") : '<tr><td colspan="4">暂无本账户最近事件；完整记录保存在独立账本。</td></tr>'}</tbody></table></div></details></section>`;
+      <div class="table-scroll"><table class="candidate-table"><thead><tr><th>北京时间</th><th>最近事件</th><th>方向 / 市场</th><th>数值 / 原因</th></tr></thead><tbody>${events.length ? events.map((e) => `<tr><td>${stamp(e.atUs)}</td><td>${esc(labels[e.type] || e.type)}</td><td>${esc(e.side || "—")}<br>${esc(e.marketId || "—")}</td><td>${e.pnl != null ? money(e.pnl) : e.vwap != null ? `VWAP ${num(e.vwap, 4)} · 滑点${num(e.slippage, 4)}` : esc(e.reason || (e.budget ? `${e.budget}U` : "—"))}${e.retry ? `<br>第${num(e.retry.attemptNo, 0)}次提交 · 第${num(e.retry.segment, 0)}段条件` : ""}</td></tr>`).join("") : '<tr><td colspan="4">暂无本账户最近事件；完整记录保存在独立账本。</td></tr>'}</tbody></table></div></details></section>`;
   }
 
   function render(state) {
@@ -200,7 +229,7 @@
     }
     const definitions = c.definitions || [], accounts = c.accounts || [];
     const sourceName = source === "inventory" ? "原81条保留参数" : cohort.label;
-    $("inventory-source-description").textContent = source === "inventory" ? "原81条保留参数（80条严格筛选＋4／2条件候选）沿用原账本；从各自启用时开始统计，历史回测收益未写入账户。" : `${sourceName} · 当前展示${executionLabel(c.executionDelayMs)}执行观察，${definitions.length}条冻结参数，每条分别设固定1U和11级倍投账户。各执行观察与原81条旧账户独立统计，历史收益不写入新账户。`;
+    $("inventory-source-description").textContent = source === "inventory" ? "原81条保留参数（80条严格筛选＋4／2条件候选）沿用原账本；从各自启用时开始统计，历史回测收益未写入账户。" : `${sourceName} · 当前展示${executionLabel(c.executionDelayMs)}执行观察，${definitions.length}条冻结参数，每条分别设固定1U和11级倍投账户。各执行观察与原81条旧账户独立统计，历史收益不写入新账户。${c.retryPolicy ? '本批次每秒重验当前条件，同方向新盘口上最多每秒尝试一次，每账户本场最多成交一单；新方法从原检查点起连续观察。' : ''}`;
     const error = c.runtimeError || c.failure;
     $("inventory-error").hidden = !error;
     $("inventory-error").textContent = error || "";
