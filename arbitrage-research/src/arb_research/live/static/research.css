@@ -84,6 +84,11 @@
 .paper-pagination > span { margin-right: auto; font-size: 13px; color: var(--color-secondary-text); font-variant-numeric: tabular-nums; }
 .paper-pagination label { display: flex; align-items: center; gap: 8px; color: var(--color-secondary-text); font-size: 13px; }
 .paper-pagination :is(input, select) { width: 76px; }
+.execution-diagnostics > summary, .execution-diagnostics details > summary { min-height: 44px; padding-block: 10px; cursor: pointer; }
+.execution-diagnostics :is(summary,.table-scroll):focus-visible { outline: 3px solid var(--color-accent); outline-offset: 3px; }
+.entry-event { border-top: 1px solid var(--color-border); overflow-wrap: anywhere; }
+.entry-event summary span { display:inline-block; margin-inline-start: 18px; font-size: 13px; }
+.entry-event p { margin: 6px 0 10px; font-size: 13px; }
 .paper-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-block: 18px; font-variant-numeric: tabular-nums; }
 .paper-summary > div { min-width: 0; padding: 14px; background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 8px; }
 .paper-summary dt { color: var(--color-secondary-text); font-size: 12px; line-height: 1.6; }

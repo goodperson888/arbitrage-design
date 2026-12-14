@@ -162,6 +162,11 @@
     const options = '<option value="">全部实例</option>' + (data.instances || []).map((instance) => `<option value="${esc(instance.instanceId)}">${esc(instance.strategyName || instance.strategyId || "策略")} · ${esc(instance.instanceId)}${instance.sizing ? ` · ${esc(instance.sizing === "martin11" ? "11档倍投" : instance.sizing === "fixed" ? "固定金额" : instance.sizing)}` : ""}</option>`).join("");
     if (options !== instanceOptions) { const selected = get("lc-instance").value; get("lc-instance").innerHTML = options; get("lc-instance").value = selected; instanceOptions = options; }
     UI.patch(get("lc-summary"), linked ? summaryMarkup(data) : '<p class="candidate-note">请先连接本机V2数据。没有关联记录不等于收益为0或没有差异。</p>');
+    const diagnosticMount = get('lc-execution-diagnostics');
+    if (diagnosticMount) {
+      const instance = get('lc-instance').value;
+      UI.patch(diagnosticMount, linked && instance ? root.ExecutionDiagnostics?.mount('v2', instance, 'live') || '' : '<p class="candidate-note">选择一个实盘策略实例后，可展开执行质量诊断。</p>');
+    }
     UI.patch(get("lc-rows"), linked ? (data.rows || []).length ? rowsMarkup(data.rows, expanded) : '<tr><td colspan="10">当前范围没有可显示的对照记录。已连接不代表已有实盘成交；请核对策略实例、筛选日期和V2保存情况。缺少记录不能按0收益或判输处理。</td></tr>' : '<tr><td colspan="10">请先连接本机V2数据。尚未读取实盘订单，不能判断收益和差异。</td></tr>');
     page = data.page || 1;
     get("lc-count").textContent = linked ? `${number(data.total, 0)}条记录 · 只读对照` : "尚未关联 · 等待数据";

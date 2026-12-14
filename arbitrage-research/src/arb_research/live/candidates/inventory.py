@@ -121,6 +121,9 @@ class InventoryEngine:
         if account is not None:
             row.update(accountId=account['id'], account=deepcopy(account))
         self.buffer.append(row)
+        diagnostics = getattr(self, 'execution_diagnostics', None)
+        if diagnostics is not None:
+            diagnostics.event(self, row)
         if kind != 'CHECKPOINT':
             self.recent.append({k: v for k, v in row.items() if k != 'account'})
 
@@ -327,6 +330,9 @@ class InventoryEngine:
                                 self._probe(spec, market, books, feed, data, now)
                     for a in self.accounts.values():
                         self.reasons[a['id']] = self._decision(a, self.specs[a['rule']], market, books, feed, data, now)
+                        diagnostics = getattr(self, 'execution_diagnostics', None)
+                        if diagnostics is not None:
+                            diagnostics.check(self, a, now, self.reasons[a['id']])
                     # At most one shared compressed snapshot per second, never
                     # one copy per account. Account journals reference atUs.
                     if market and self.record_observations:

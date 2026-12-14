@@ -41,6 +41,9 @@ def test_monitor_entrypoint_passes_data_root_to_dashboard_only(tmp_path, monkeyp
         def get_health(self):
             return {"runtime": captured["runtime"].snapshot()}
 
+        def get_execution_health(self):
+            return {"status": "disabled"}
+
         def request_stop(self):
             pass
 
@@ -75,6 +78,7 @@ def test_monitor_entrypoint_passes_data_root_to_dashboard_only(tmp_path, monkeyp
     assert captured["config"].data_dir == paper
     assert captured["dashboard"]["data_dir"] == paper
     assert captured["dashboard"]["data_root"] == (shared or root / "data")
+    assert captured["dashboard"]["execution_health_provider"]()["status"] == "disabled"
     assert captured["ran"] and captured["stopped"]
 
 

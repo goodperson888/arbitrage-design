@@ -96,10 +96,12 @@ class DashboardServer:
         data_root: Path | None = None,
         view_provider=None,
         health_provider=None,
+        execution_health_provider=None,
     ) -> None:
         self.state_provider = state_provider
         self.view_provider = view_provider
         self.health_provider = health_provider
+        self.execution_health_provider = execution_health_provider
         self._gate_cache = None
         self._gate_loaded_at = 0
         self._gate_lock = threading.Lock()
@@ -135,6 +137,7 @@ class DashboardServer:
         self.paper_analytics = {source: PaperAnalyticsObserver(path, source) for source, path in sources.items()}
         self.paper_quality = PaperQualityObserver(data_dir, audit_reports_dir)
         self.live_comparison = LiveComparisonObserver(data_dir, sources)
+        self.execution_diagnostics_path = Path(data_dir) / 'execution_diagnostics/diagnostics.sqlite3' if data_dir else None
         from .candidates import inventory as inventory_definitions, engine as legacy_definitions
         self.data_hub = DataHub(data_dir, data_root, contexts=[dict(
             kind="strategy-definitions", scope="current-at-export; match historical fingerprints before reuse",
@@ -171,6 +174,68 @@ class DashboardServer:
                     self._send(b'{"ready":true}', 'application/json')
                     return
                 url = urlsplit(self.path)
+                if url.path == '/api/paper-entries':
+                    if not self._local_request():
+                        return
+                    try:
+                        from .entry_records import query_entries
+                        args = parse_qs(url.query, max_num_fields=7, keep_blank_values=True)
+                        if set(args) - {'source', 'account', 'date', 'minute', 'status', 'group', 'page'} or any(len(v) != 1 for v in args.values()):
+                            raise ValueError('入场记录参数无效')
+                        path = dashboard.execution_diagnostics_path
+                        if path and (path.is_symlink() or path.parent.is_symlink()):
+                            raise ValueError('诊断路径不能是符号链接')
+                        params = {k: v[0] for k, v in args.items()}
+                        params['page'] = int(params.get('page', 1))
+                        if not {'source', 'account'} <= params.keys():
+                            raise ValueError('请选择本机纸上账户')
+                        payload = query_entries(path, **params)
+                        if dashboard.execution_health_provider is not None:
+                            payload['health'] = dashboard.execution_health_provider()
+                        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
+                    except (ValueError, TypeError) as exc:
+                        self._send(json.dumps(dict(error=str(exc))).encode(), 'application/json', 400)
+                        return
+                    except Exception:
+                        self._send(b'{"error":"Entry index unavailable"}', 'application/json', 503)
+                        return
+                    self._send(body, 'application/json')
+                    return
+                if url.path == '/api/execution-diagnostics':
+                    if not self._local_request():
+                        return
+                    try:
+                        from ..execution_telemetry.storage import query
+                        args = parse_qs(url.query, keep_blank_values=True, max_num_fields=5)
+                        if set(args) - {'target', 'source', 'account', 'page', 'pageSize'} or any(len(v) != 1 for v in args.values()):
+                            raise ValueError('执行诊断仅接受来源、账户和分页')
+                        value = lambda key, default='': args.get(key, [default])[0]
+                        target = value('target', 'paper')
+                        if target not in ('paper', 'live'):
+                            raise ValueError('未知诊断来源')
+                        if target == 'live':
+                            with comparison.lock:
+                                linked = comparison.path
+                            path = linked.parent / 'execution_diagnostics/diagnostics.sqlite3' if linked else None
+                        else:
+                            path = dashboard.execution_diagnostics_path
+                        if path is not None and (path.is_symlink() or path.parent.is_symlink()):
+                            raise ValueError('诊断路径不能是符号链接')
+                        if not value('account') or len(value('account')) > 512 or len(value('source')) > 128:
+                            raise ValueError('请先选择一个策略账户或实盘实例')
+                        payload = query(path, source=value('source'), account=value('account'),
+                            page=int(value('page', '1')), page_size=int(value('pageSize', '20'))) if path else dict(
+                                status='not_started', groups=[], items=[], total=0, page=1, totalPages=1)
+                        if target == 'paper' and dashboard.execution_health_provider is not None:
+                            payload['runtimeHealth'] = dashboard.execution_health_provider()
+                    except (ValueError, KeyError, TypeError) as exc:
+                        self._send(json.dumps(dict(error=str(exc)), ensure_ascii=False).encode(), 'application/json', 400)
+                        return
+                    except Exception:
+                        self._send(json.dumps(dict(error='诊断索引暂不可读，请稍后重试；交易账本不受影响'), ensure_ascii=False).encode(), 'application/json', 503)
+                        return
+                    self._send(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(), 'application/json')
+                    return
                 if url.path == "/api/analysis-status":
                     # This endpoint never acquires an observer's history lock.
                     payload = dict(combinations={key: item.progress() for key, item in combination_observers.items()},
@@ -362,7 +427,7 @@ class DashboardServer:
                     self._send(json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode(), "application/json")
                     return
                 name = "index.html" if self.path in {"/", "/index.html"} else self.path.lstrip("/")
-                if name not in {"index.html", "monitor.css", "monitor.js", "analysis-ui.js", "state-poller.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js", "paper-ui.js", "data-quality.js", "live-comparison.js", "data-hub.js", "data-hub.css", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
+                if name not in {"index.html", "monitor.css", "monitor.js", "analysis-ui.js", "state-poller.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js", "paper-ui.js", "data-quality.js", "live-comparison.js", "execution-diagnostics.js", "paper-entries.js", "data-hub.js", "data-hub.css", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
                     self.send_error(404)
                     return
                 path = STATIC_DIR / name

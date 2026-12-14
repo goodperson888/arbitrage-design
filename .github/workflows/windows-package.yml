@@ -73,7 +73,10 @@ jobs:
           arbitrage-research/tests/test_paper_governance_batches.py
           arbitrage-research/tests/test_venue_fok.py
           arbitrage-research/tests/test_venue_paper.py
+          arbitrage-research/tests/test_execution_telemetry.py
+          arbitrage-research/tests/test_dashboard_execution_diagnostics.py
           arbitrage-research/tests/test_retry_paper.py
+          arbitrage-research/tests/test_paper_entries.py
           arbitrage-research/tests/test_paper_quality.py
           arbitrage-research/tests/test_paper_audit_cancel.py
           arbitrage-research/tests/test_new_methods_runtime.py

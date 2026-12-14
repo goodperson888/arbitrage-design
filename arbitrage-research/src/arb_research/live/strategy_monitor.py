@@ -445,6 +445,7 @@ class ResearchPaperMonitor:
         self._cross_market_cache_read_us = 0
         self._state_lock = threading.RLock()
         self.book_source_us: dict[str, int] = {}
+        self.diagnostic_side_times = {}
         # A separate watermark survives timestamp-less messages.  Such messages
         # must not make an older, timestamped update look new again.
         self._book_source_high_water_us: dict[str, int] = {}
@@ -456,6 +457,8 @@ class ResearchPaperMonitor:
         self.inventory_engine = None
         self.inventory_indicators = None
         self.paper_batches = None
+        self.execution_diagnostics = None
+        self.execution_diagnostics_error = None
         self.execution_metadata = None
         self.inventory_error: str | None = None
         self.inventory_settlements: dict[str, dict[str, Any]] = {}
@@ -485,6 +488,15 @@ class ResearchPaperMonitor:
                     from .candidates.batches import PaperBatchManager
                     self.paper_batches = PaperBatchManager(
                         config.data_dir / "candidates" / "batches", config.paper_batches_path, self.started_us)
+                    try:
+                        from .execution_diagnostics import PaperExecutionDiagnostics
+                        self.execution_diagnostics = PaperExecutionDiagnostics(config.data_dir / 'execution_diagnostics')
+                        self.execution_diagnostics.attach(self.inventory_engine, 'inventory')
+                        self.execution_diagnostics.attach(self.candidate_engine, 'legacy')
+                        for key, engine in self.paper_batches.engines.items():
+                            self.execution_diagnostics.attach(engine, key)
+                    except Exception as exc:
+                        self.execution_diagnostics_error = f'执行诊断暂不可用：{type(exc).__name__}'
                     if self.paper_batches.needs_execution_metadata:
                         from .candidates.execution_metadata import ExecutionMetadata
                         self.execution_metadata = ExecutionMetadata(lambda value: self.store.append(
@@ -568,6 +580,8 @@ class ResearchPaperMonitor:
             except Exception as exc:
                 self.inventory_error = f"新增批次关闭失败：{type(exc).__name__}: {exc}"
         self.quality.close(now_us())
+        if self.execution_diagnostics is not None:
+            self.execution_diagnostics.close()
         self.session.close()
         self.store.close()
 
@@ -670,7 +684,7 @@ class ResearchPaperMonitor:
                     "startUs": market.start_us, "endUs": market.end_us,
                     "tokenByOutcome": dict(market.token_by_outcome),
                 }
-                books = {}
+                books, diagnostic_books = {}, {}
                 if market is not None and self.connection_status == "live":
                     for side, token in market.token_by_outcome.items():
                         if token not in self.candidate_books_initialized:
@@ -686,9 +700,15 @@ class ResearchPaperMonitor:
                             "clockUncertaintyUs": int((market_clock.snapshot()["uncertaintyMs"] or 0) * 1000),
                             "quality": self._book_quality_metadata(token),
                         }
+                        diagnostic_books[side] = dict(books[side],
+                            asks=[[str(x.price), str(x.size)] for x in asks],
+                            bids=[[str(x.price), str(x.size)] for x in self._levels(token, 'BID')])
+                        self._diagnostic_times(diagnostic_books[side], token)
                 settlements = dict(self.candidate_settlements)
                 feed = self.candidate_feed.snapshot()
             try:
+                if self.execution_diagnostics is not None:
+                    self.execution_diagnostics.context([self.candidate_engine], definition, diagnostic_books, feed, current_us)
                 await asyncio.to_thread(self.candidate_engine.tick, definition, books, feed, settlements, current_us)
                 with self._state_lock:
                     for key, label in settlements.items():
@@ -712,7 +732,7 @@ class ResearchPaperMonitor:
                     "startUs": market.start_us, "endUs": market.end_us,
                     "tokenByOutcome": dict(market.token_by_outcome),
                 }
-                books, full_books = {}, {}
+                books, full_books, diagnostic_books = {}, {}, {}
                 if market is not None and self.connection_status == "live":
                     for side, token in market.token_by_outcome.items():
                         if token in self.candidate_books_initialized:
@@ -725,12 +745,19 @@ class ResearchPaperMonitor:
                                                quality=self._book_quality_metadata(token))
                             full_books[side] = dict(books[side],
                                 asks=[[str(x.price), str(x.size)] for x in asks])
+                            diagnostic_books[side] = dict(full_books[side],
+                                bids=[[str(x.price), str(x.size)] for x in self._levels(token, 'BID')])
+                            self._diagnostic_times(diagnostic_books[side], token)
                 labels = dict(self.inventory_settlements)
                 feed = self.candidate_feed.snapshot()
             try:
                 if self.candidate_feed.observer_error:
                     raise RuntimeError(self.candidate_feed.observer_error)
                 data = self.inventory_indicators.snapshot()
+                if self.execution_diagnostics is not None:
+                    self.execution_diagnostics.snapshot(definition, diagnostic_books, feed, labels, current_us)
+                    engines = [self.inventory_engine, *(self.paper_batches.engines.values() if self.paper_batches else [])]
+                    self.execution_diagnostics.context(engines, definition, diagnostic_books, feed, current_us)
                 await asyncio.to_thread(self.inventory_engine.tick, definition, books, feed, data, labels, current_us)
                 if self.paper_batches is not None:
                     batch_feed = feed if self.execution_metadata is None else {
@@ -819,6 +846,7 @@ class ResearchPaperMonitor:
         self.book_updated_us = {}
         self.book_receive_sequence = {}
         self.book_source_us = {}
+        self.diagnostic_side_times = {}
         self._book_source_high_water_us = {}
         self.candidate_books_initialized = set()
         self.book_executable_since_us = {}
@@ -934,6 +962,9 @@ class ResearchPaperMonitor:
                 self.book_updated_us[asset_id] = received_us
                 self.book_receive_sequence[asset_id] = self.counters["receivedMessages"]
                 self.book_source_us[asset_id] = source_timestamp_us(message)
+                self.diagnostic_side_times[asset_id] = {
+                    'ASK': (source_timestamp_us(message), received_us),
+                    'BID': (source_timestamp_us(message), received_us)}
                 self.candidate_books_initialized.add(asset_id)
                 self._record_price_observation(asset_id, source_us)
                 self._update_executable_stability(asset_id, received_us)
@@ -969,6 +1000,7 @@ class ResearchPaperMonitor:
                     self.book_updated_us[asset_id] = received_us
                     self.book_receive_sequence[asset_id] = self.counters["receivedMessages"]
                     self.book_source_us[asset_id] = source_timestamp_us(message)
+                    self.diagnostic_side_times.setdefault(asset_id, {})[side] = (source_timestamp_us(message), received_us)
                     self._record_price_observation(asset_id, source_us)
                     self._update_executable_stability(asset_id, received_us)
                 if not accepted:
@@ -1013,6 +1045,17 @@ class ResearchPaperMonitor:
         if decision.high_water_us:
             self._book_source_high_water_us[token] = decision.high_water_us
         return False
+
+    def get_execution_health(self):
+        if self.execution_diagnostics is not None:
+            return self.execution_diagnostics.observer.status()
+        return dict(status='error' if self.execution_diagnostics_error else 'disabled',
+                    error=self.execution_diagnostics_error, complete=not bool(self.execution_diagnostics_error))
+
+    def _diagnostic_times(self, book, token):
+        sides = self.diagnostic_side_times.get(token, {})
+        book['sourceUs'], book['receivedUs'] = sides.get('ASK', (0, 0))
+        book['bidSourceUs'], book['bidReceivedUs'] = sides.get('BID', (0, 0))
 
     def _book_quality_metadata(self, token: str) -> dict[str, Any]:
         return self.quality.metadata(token, self.book_source_us.get(token, 0),

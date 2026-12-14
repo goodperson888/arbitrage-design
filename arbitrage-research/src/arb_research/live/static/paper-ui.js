@@ -198,7 +198,7 @@
 
   function accountMount(source, a) {
     const key = `${source}:${a.id}`;
-    return `<section class="paper-account-detail" data-persist-key="${esc(key)}" data-account-source="${esc(source)}" data-account-id="${esc(a.id)}" aria-label="完整纸上账本分析"><p role="status">正在读取完整账本分析…</p></section>`;
+    return `<section class="paper-account-detail" data-persist-key="${esc(key)}" data-account-source="${esc(source)}" data-account-id="${esc(a.id)}" aria-label="完整纸上账本分析"><p role="status">正在读取完整账本分析…</p></section>${root.PaperEntries?.mount(source, a.id) || ''}${root.ExecutionDiagnostics?.mount(source, a.id) || ''}`;
   }
 
   function table(headers, rows, empty) {

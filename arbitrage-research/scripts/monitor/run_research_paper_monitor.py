@@ -106,6 +106,7 @@ async def run(args: argparse.Namespace) -> None:
             audit_reports_dir=args.audit_reports_dir,
             view_provider=monitor.get_state,
             health_provider=monitor.get_health,
+            execution_health_provider=monitor.get_execution_health,
         )
         dashboard.start(startup=startup)
         monitor.dashboard_url = f"http://{args.host}:{dashboard.port}/"

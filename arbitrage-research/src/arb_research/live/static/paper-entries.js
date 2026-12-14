@@ -1,0 +1,91 @@
+"use strict";
+((root) => {
+  const esc = v => String(v ?? '—').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+  const groups = { depth:'盘口深度', price:'价格限制', book:'盘口状态', market:'交易规则', feed:'行情或指标数据', clock:'时钟校验', system:'系统异常', account:'账户限制', strategy:'策略条件', retry:'重试限制', filled:'已成交' };
+  const states = { filled:'已成交', rejected:'提交前拒绝', no_fill:'未成交', blocked:'有信号未提交', idle:'未触发或受限', anomaly:'数据异常', unknown:'无法判定', ongoing:'本场进行中' };
+  const time = (us, ms=false) => !us ? '—' : new Date(Number(us)/1000 + 28800000).toISOString().slice(11, ms ? 23 : 16);
+  const unit = (v, suffix='') => v == null ? '—' : esc(v) + suffix;
+  const options = obj => Object.entries(obj).map(([k,v]) => `<option value="${k}">${v}</option>`).join('');
+  const rate = (n, d) => d ? `${(n*100/d).toFixed(1)}%` : '—';
+  function mount(source, account) {
+    return `<details class="panel execution-diagnostics" data-paper-entries data-persist-key="entries:${esc(source)}:${esc(account)}" data-source="${esc(source)}" data-account="${esc(account)}">
+      <summary>入场与未成交记录</summary>
+      <form class="paper-filter-grid"><label>日期（北京时间）<input type="date" name="date"></label>
+      <label>场内时间（留空看全天）<input type="time" name="minute"></label>
+      <label>状态<select name="status">${options({recent:'机会与异常',all:'全部场次',filled:'已成交',unfilled:'有机会未成交',idle:'未触发或受限',anomaly:'数据异常',unknown:'无法判定',ongoing:'本场进行中'})}</select></label>
+      <label>主要原因<select name="group"><option value="">全部原因</option>${options(Object.fromEntries(Object.entries(groups).filter(([k])=>k!=='filled')))}</select></label>
+      <button type="submit">查询 / 刷新</button></form>
+      <p class="candidate-note">按本机策略账户和五分钟市场统计。输入场内任意一分钟即可定位该场。普通检查按原因合并，每分钟保存变化，换场时补存。</p>
+      <p role="status" data-message></p><div data-results></div>
+      <div class="paper-detail-pages paper-pagination"><span data-count></span><button type="button" data-move="prev">上一页</button><button type="button" data-move="next">下一页</button>
+      <label>页码<input type="number" min="1" value="1" data-jump></label><button type="button" data-move="go">跳转</button></div></details>`;
+  }
+  function table(head, rows) {
+    return `<div class="table-scroll" tabindex="0"><table class="candidate-table"><thead><tr>${head.map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+  }
+  function detail(r) {
+    const checks = Object.values(r.checks || {}).sort((a,b)=>a[0]-b[0]);
+    const signal = r.signal;
+    const attempts = r.attempts.map((a,i)=>`<tr><td>${i+1} · ${time(a.decisionUs,true)} · ${esc(a.side)}</td><td>${unit(a.ask)} / ${unit(a.priceCap ?? a.cap)}</td><td>${unit(a.depthAtCapShares,'份')}</td><td>${unit(a.sourceAgeMs,'ms')} / ${unit(a.actualDelayMs,'ms')}</td><td>${a.synced === false ? '未校准' : unit(a.localAheadMs,'ms')}</td><td>${a.status === 'filled' ? `成交均价 ${unit(a.vwap)}` : esc(a.reason || (a.status==='no_fill' ? '未成交' : '等待确认'))}</td></tr>`);
+    return `<p>${esc(r.marketId)} · ${r.step == null ? '档位未知' : `第${Number(r.step)+1}档`} · ${r.firstUs ? `首个机会 ${time(r.firstUs,true)}` : '未记录明确机会'} · 市场结果 ${esc(r.winner || '待确认')}</p>
+      ${signal ? `<p>信号时卖一 ${unit(signal.ask)} · 盘口年龄 ${unit(signal.sourceAgeMs,'ms')} · 本机时差 ${unit(signal.localAheadMs,'ms')} · 校时${signal.synced ? '正常' : '未确认'}</p>` : ''}
+      ${r.attempts[0]?.score != null ? `<p>首次下单时策略分数 ${unit(r.attempts[0].score)}</p>` : ''}
+      ${checks.length ? `<p>各类条件首次出现的时间</p>${checks.map(([us,text,side])=>`<p>${time(us,true)}　${esc(side || '')} ${esc(text)}</p>`).join('')}` : ''}
+      ${attempts.length ? table(['尝试 / 决策时间','决策卖一 / 限价','执行时限价内深度','盘口年龄 / 执行延迟','本机时差','结果'],attempts) : '<p>没有已保存的下单尝试。</p>'}`;
+  }
+  function markup(data) {
+    const c = data.counts || {}, fill=c.filled||0, missed=c.unfilled||0;
+    const h = data.health || {};
+    const warning = h.complete===false || h.invalid || h.dropped || h.errors ? '<p class="paper-detail-error">诊断有缺口，部分场次可能缺少记录。</p>' : '';
+    const breakdown = Object.entries(data.breakdown || {}).map(([k,v])=>`<tr><td>${esc(groups[k]||k)}</td><td>${v.total}</td><td>${v.known}</td><td>${v.wins}</td><td>${rate(v.wins,v.known)}</td></tr>`);
+    return warning + `<p>所选时段 · 已成交 ${fill} 场　有机会未成交 ${missed} 场　成交率 ${rate(fill,fill+missed)}　数据异常 ${c.anomaly||0} 场　无法判定 ${c.unknown||0} 场</p>
+      ${breakdown.length ? `<details><summary>按主要原因看方向正确率</summary>${table(['成交或未成交原因','场次','已有结果','方向正确','正确率'],breakdown)}<p>每场只计一次，重试成功归入成交。未成交只比较方向，不计收益或连亏。状态和原因筛选只影响下方明细。</p></details>` : ''}
+      ${data.items.length ? data.items.map(r=>`<details class="entry-event"><summary><strong>${time(r.startUs)}　${esc(states[r.status])}</strong><span>${esc(r.side)} · ${unit(r.budget,'U')} · 尝试 ${r.attempts.length} 次</span><span>${esc(r.reason)}</span><span>${r.won==null?'—':r.won?'方向正确':'方向错误'}</span></summary>${detail(r)}</details>`).join('') : '<p>未找到匹配记录。可选择「全部场次」查看普通检查。升级前或采集中断的场次可能无法判定。</p>'}`;
+  }
+  root.PaperEntries = {mount, markup};
+  if (typeof module !== 'undefined') module.exports = root.PaperEntries;
+  if (typeof document === 'undefined') return;
+  const active = new WeakMap();
+  async function load(node, page=1) {
+    active.get(node)?.abort();
+    const controller = new AbortController(); active.set(node,controller);
+    const timer = setTimeout(()=>controller.abort(),15000);
+    const get = selector => node.querySelector(selector), msg = get('[data-message]');
+    const params = new URLSearchParams(new FormData(get('form')));
+    params.set('source', node.dataset.source); params.set('account', node.dataset.account); params.set('page',page);
+    msg.textContent = '正在读取本机记录…';
+    get('[data-results]').replaceChildren(); get('[data-count]').textContent = '';
+    try {
+      const response = await fetch(`/api/paper-entries?${params}`, {cache:'no-store',signal:controller.signal});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error);
+      if (active.get(node)!==controller || !node.open || !node.isConnected) return;
+      get('[name=date]').value = data.date;
+      get('[data-results]').innerHTML = markup(data);
+      get('[data-count]').textContent = `第 ${data.page} / ${data.totalPages} 页 · 共 ${data.total} 场`;
+      node.dataset.page = get('[data-jump]').value = data.page;
+      get('[data-jump]').max = data.totalPages;
+      get('[data-move=prev]').disabled = data.page <= 1;
+      get('[data-move=next]').disabled = data.page >= data.totalPages;
+      msg.textContent = '';
+    } catch (e) {
+      if (active.get(node)===controller && node.open) msg.textContent = `暂时无法读取本机记录，请刷新重试。${esc(e.message)}`;
+    } finally { clearTimeout(timer); }
+  }
+  document.addEventListener('toggle', e=>{
+    const node=e.target;
+    if (!node.matches?.('[data-paper-entries]')) return;
+    if (node.open) load(node); else active.get(node)?.abort();
+  },true);
+  document.addEventListener('submit', e=>{
+    const node=e.target.closest('[data-paper-entries]');
+    if (node) { e.preventDefault(); load(node); }
+  });
+  document.addEventListener('click', e=>{
+    const button=e.target.closest?.('[data-paper-entries] [data-move]');
+    if (!button) return;
+    const node=button.closest('[data-paper-entries]'), move=button.dataset.move;
+    const page=move==='go' ? Math.trunc(Number(node.querySelector('[data-jump]').value)) : Number(node.dataset.page)+(move==='prev'?-1:1);
+    load(node, Math.max(1,page||1));
+  });
+})(globalThis);

@@ -187,6 +187,9 @@ class CandidateEngine:
                 os.fsync(target.fileno())
         self._resume.note(row, offset, encoded)
         self._resume.save()
+        diagnostics = getattr(self, 'execution_diagnostics', None)
+        if diagnostics is not None:
+            diagnostics.event(self, row)
         if account is not None:
             self.accounts[account["id"]] = account
         if kind != "OBSERVATION":
@@ -410,6 +413,8 @@ class CandidateEngine:
                 reason = "等待Polymarket市场"
             if reason:
                 self.reasons[a["id"]] = reason
+                if getattr(self, 'execution_diagnostics', None) is not None:
+                    self.execution_diagnostics.check(self, a, now, reason)
                 continue
             side, reason, features = self._signal(a, market, feed, now)
             if side:
@@ -439,6 +444,8 @@ class CandidateEngine:
                                  budget=str(budget), round=a["step"] + 1)
                     reason = "条件满足，已提交模拟订单"
             self.reasons[a["id"]] = reason
+            if getattr(self, 'execution_diagnostics', None) is not None:
+                self.execution_diagnostics.check(self, a, now, reason, side)
 
     def state(self):
         with self.lock:
