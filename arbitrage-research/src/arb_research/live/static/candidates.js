@@ -247,7 +247,7 @@
         ${sizing === "martin11" ? `<p class="candidate-note">11连亏周期 ${a.capLossCycles}次 · 赢单后周期仍亏 ${a.negativeWinCycles}次</p>` : ""}
       `;
       const analysis = card.querySelector(".candidate-account-analysis");
-      UI.patch(analysis, UI.accountMount("legacy", a));
+      UI.patch(analysis, UI.accountMount("legacy", a, c.recentEvents));
     });
     if (!accounts.length) { hideHelp(); cards.innerHTML = '<article class="panel">当前条件没有匹配账户；可清空条件查看全部，原始账本保留。</article>'; }
     UI.refreshAccounts(cards);

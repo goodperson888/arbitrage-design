@@ -97,6 +97,8 @@
 .paper-chart { height: 390px; width: 100%; min-width: 0; margin-top: 10px; border: 1px solid var(--color-border); border-radius: 8px; }
 .paper-chart-unavailable { display: flex; align-items: center; padding: 20px; height: 150px; color: var(--color-warning); line-height: 1.8; }
 .paper-account-detail { min-width: 0; }
+.paper-preview:has(+ .paper-account-detail[data-analysis-ready="true"]),
+.paper-preview:has(.paper-live-events table) + .paper-account-detail .paper-tail-events { display: none; }
 .paper-account-detail details, .row-detail > details, .paper-candidate-expansion { margin-top: 12px; border-top: 1px solid var(--color-border); }
 .paper-detail-pages { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; margin-block: 12px; }
 .paper-detail-pages > span { margin-right: auto; color: var(--color-secondary-text); font-size: 13px; }

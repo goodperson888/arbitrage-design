@@ -7,6 +7,7 @@ the entire history on restart. Only the original NDJSON journal is authoritative
 from collections import Counter, OrderedDict
 from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -155,6 +156,7 @@ class AnalysisIndex:
         self.ready, self.header, self.saved = False, None, False
         self.pending, self.hot = {}, OrderedDict()
         self.pending_lock = threading.RLock()
+        self.reader = threading.local()
         self.progress_lock = threading.Lock()
         self.progress = dict(phase="waiting", readBytes=0, totalBytes=0, events=0)
         self.started = self.base_offset = None
@@ -164,6 +166,16 @@ class AnalysisIndex:
         # contextlib.closing matters: sqlite's own context manager does not close.
         from contextlib import closing
         return closing(sqlite3.connect(self.path, timeout=.5))
+
+    @contextmanager
+    def replay_reads(self):
+        """Reuse a read connection for cache misses in this thread's slice only."""
+        with self.connection() as db:
+            self.reader.db = db
+            try:
+                yield
+            finally:
+                del self.reader.db
 
     def _anchor(self, handle, offset):
         handle.seek(0)
@@ -284,15 +296,17 @@ class AnalysisIndex:
             if market in self.hot:
                 self.hot.move_to_end(market)
                 return self.hot[market].get(owner)
-        with self.connection() as db:
+        reader = getattr(self.reader, 'db', None)
+        with (nullcontext(reader) if reader is not None else self.connection()) as db:
             values = {row[0]: checked(row[1], row[2]) for row in db.execute(
                 "SELECT owner,body,digest FROM trades WHERE market=?", (market,))}
         with self.pending_lock:
-            values.update({o: value for (o, m), value in self.pending.items() if m == market})
+            # Pending trades are looked up first. Refresh this market on commit
+            # even if it was evicted and loaded again within the same batch.
             self.hot[market] = values
             while len(self.hot) > 64:
                 self.hot.popitem(last=False)
-        return values.get(owner)
+            return self.pending.get(key, values.get(owner))
 
     def stage_trade(self, owner, market, value):
         with self.pending_lock:
@@ -361,6 +375,9 @@ class AnalysisIndex:
         with self.pending_lock:
             for key, value in pending.items():
                 if self.pending.get(key) is value:
+                    owner, market = key
+                    if market in self.hot:
+                        self.hot[market][owner] = value
                     del self.pending[key]
         self.header, self.saved, self.error = header, True, None
         return True
@@ -448,8 +465,10 @@ class AnalysisIndex:
         done = result["readBytes"]
         if result["phase"] == "ready":
             elapsed = 0  # Idle time is not history-processing time.
+            base = done
         speed = max(0, done - base) / elapsed if elapsed > .5 else 0
         result.update(totalBytes=total, percent=min(100, done / total * 100) if total else None,
+            resumedBytes=base, committedBytes=(self.header or {}).get('offset', 0),
             elapsedSeconds=round(elapsed, 1), bytesPerSecond=round(speed),
             remainingSeconds=round(max(0, total - done) / speed) if speed else None,
             indexMode=self.mode, indexError=self.error, indexFormat="sqlite-v2")

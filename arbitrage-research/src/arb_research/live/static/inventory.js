@@ -189,7 +189,7 @@
     const historical = h.n != null ? `${num(h.n, 0)}笔 · 历史净收益${money(h.netPnl)} · 连续段最长连亏${num(h.maxSegmentLosses, 0)} / 跨断档${num(h.maxLosses, 0)}。仅为历史参数筛选，未计入上表新统计。` : "历史筛选依据保留在本批次冻结规则中；回测结果未写入本页账户。";
     return `<section class="row-detail" aria-label="${esc(d.name)}详情"><h3>${esc(d.name)} · ${sizing === "fixed" ? "固定1U" : "11级倍投"}</h3>
       ${c.executionProfile ? `<p class="candidate-note">${esc(c.exportDisabledReason)} 不发送真实订单，执行结果仍是盘口快照模拟。</p>` : isNewMethods(c, d) ? '<p class="candidate-note">新方法候选目前用于纸上验证；接入实盘前仍需独立适配并验证执行，暂不提供实盘策略包导出。</p>' : exportMount(source, d.id, sizing)}
-      ${UI.accountMount(source, a)}
+      ${UI.accountMount(source, a, c.recentEvents)}
       ${comparison}
       ${retryRows(c, a)}
       ${opportunityComparison(c, latest?.paperBatches?.batches || [], selected, sizing)}

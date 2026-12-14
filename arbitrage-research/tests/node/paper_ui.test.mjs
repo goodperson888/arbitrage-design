@@ -5,6 +5,18 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const UI = require('../../src/arb_research/live/static/paper-ui.js');
 
+test('opening a detail shows the live summary and only its own recent fills and settlements', () => {
+  const events = Array.from({ length: 6 }, (_, index) => ({ accountId: 'A', type: 'FILLED', marketId: `m${index}`, cost: 1 }));
+  events.push({ accountId: 'B', type: 'SETTLED', marketId: 'other' },
+    { accountId: 'A', type: 'NO_FILL', marketId: 'rejected' },
+    { accountId: 'A', type: 'SETTLED', marketId: '<last>', pnl: 3 });
+  const html = UI.accountMount('inventory', { id: 'A', pnl: 7, wins: 3, losses: 1 }, events);
+  assert.match(html, /当前账户快照.*\+7U.*3 胜 1 负/);
+  assert.match(html, /&lt;last&gt;.*m5.*m2/);
+  assert.doesNotMatch(html, /other|rejected|m0|m1|<last>/);
+  assert.equal(events[0].marketId, 'm0');
+});
+
 test('batch filters describe old ledgers and execution observations in Chinese without exposing English IDs', () => {
   assert.equal(UI.batchDisplayLabel('existing-inventory'), '原候选81条 · 旧账本');
   assert.equal(UI.batchDisplayLabel('existing-legacy'), '原6条候选 · 旧账本');

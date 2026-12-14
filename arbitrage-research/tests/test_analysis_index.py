@@ -300,3 +300,84 @@ def test_frozen_account_response_keeps_its_cursor_and_finances_together(tmp_path
     assert frozen["metrics"]["pnl"] == 2
     current = observer.query(account)
     assert current["metrics"]["pnl"] == 1 and current["meta"]["sourceBytes"] > old_size
+
+
+@pytest.mark.parametrize('graceful', [False, True])
+def test_batched_replay_resumes_from_last_atomic_commit(tmp_path, monkeypatch, graceful):
+    from arb_research.live import paper_analytics as module
+    rows = ledger([-1, 3, -1, 4], gaps=(1,))
+    path = tmp_path / 'accounts.ndjson'
+    write_rows(path, rows)
+    before = path.read_bytes()
+    positions = [sum(map(len, before.splitlines(keepends=True)[:i])) for i in range(1, 5)]
+    first = PaperAnalyticsObserver(path, 'inventory')
+    with monkeypatch.context() as scoped:
+        scoped.setattr(module, 'HISTORY_SLICE_SECONDS', 0)
+        scoped.setattr(module, 'CHECKPOINT_BYTES', positions[1])
+        scoped.setattr(module, 'CHECKPOINT_SECONDS', 1000)
+        first.refresh()
+        assert not first.checkpoint.header
+        first.refresh()
+        first.refresh()
+        assert first.offset == positions[2] and first.progress()['committedBytes'] == positions[1]
+        if graceful:
+            first.stop()
+    resumed = PaperAnalyticsObserver(path, 'inventory')
+    seen = []
+    consume = PaperLedgerIndex.consume
+    def trace(index, row):
+        seen.append(row)
+        consume(index, row)
+    monkeypatch.setattr(PaperLedgerIndex, 'consume', trace)
+    resumed.refresh()
+    assert resumed.checkpoint.mode == 'indexed'
+    assert seen == rows[3 if graceful else 2:]
+    assert resumed.query(rows[0]['accountId'])['metrics']['pnl'] == 5
+    assert resumed.progress()['committedBytes'] == len(before)
+    assert path.read_bytes() == before
+
+
+def test_uncommitted_market_survives_hot_cache_eviction_and_commit(tmp_path):
+    store, state, view = store_fixture(tmp_path)
+    view.trades['A']['m1'] = {'amount': Decimal('7.5')}
+    for i in range(70):
+        assert view.trades['B'].get(f'other-{i}') is None
+    assert 'm1' not in store.hot
+    assert view.trades['B'].get('m1') is None
+    assert view.trades['A']['m1']['amount'] == Decimal('7.5')
+    store.save(store.journal.stat().st_size, state)
+    assert view.trades['A']['m1']['amount'] == Decimal('7.5')
+
+
+def test_preview_is_shared_bounded_and_excludes_partial_or_foreign_events(tmp_path, monkeypatch):
+    from arb_research.live import paper_analytics as module
+    path = tmp_path / 'accounts.ndjson'
+    rows = ledger([-1, 2, 1, 4])
+    rows.insert(-1, dict(rows[-1], accountId='B', pnl='123'))
+    write_rows(path, rows)
+    with path.open('ab') as stream:
+        stream.write(b'{"type":"FILLED",')
+    observer = PaperAnalyticsObserver(path, 'inventory')
+    key = rows[0]['accountId']
+    monkeypatch.setattr(module, 'perf_counter', lambda: 10)
+    monkeypatch.setattr(module, 'PREVIEW_BYTES', path.stat().st_size - 10)
+    pending = observer.query(key, defer=True)
+    assert pending['meta']['accountPending'] and not pending['curve']
+    observer.views.worker.shutdown(wait=True)
+    preview = observer.query(key, defer=True)
+    assert len(preview['recentEvents']) == 5 and not preview['trades']
+    assert preview['recentEvents'][0]['pnl'] == '4'
+    assert not any(e['pnl'] == '123' or 'account' in e for e in preview['recentEvents'])
+    assert observer.query('B', defer=True)['recentEvents'][0]['pnl'] == '123'
+    assert observer.offset == 0 and not observer.checkpoint.path.exists()
+
+
+def test_staggered_warmup_slows_down_when_live_loop_is_behind(tmp_path):
+    reader = PaperAnalyticsObserver(tmp_path / 'absent.ndjson', 'inventory')
+    called = threading.Event()
+    reader.refresh = called.set
+    reader.start(lazy=True, warm_after=0, health_provider=lambda: {'runtime': {'eventLoopLagMs': 200}})
+    try:
+        assert called.wait(2) and reader.progress()['throttled']
+    finally:
+        reader.stop()

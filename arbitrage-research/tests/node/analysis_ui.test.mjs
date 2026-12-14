@@ -57,3 +57,14 @@ test('progress reports real bytes and stages, escapes warnings and marks incompl
   assert.doesNotMatch(progressMarkup({ phase: 'ready' }), /当前为部分统计|<progress/);
   assert.match(progressMarkup({ phase: 'ready', readBytes: 1, totalBytes: 2 }), /当前为部分统计/);
 });
+
+test('batch synchronization distinguishes initial indexing from resumed work and waits for a useful ETA', () => {
+  const progress = { phase: 'reading', indexFormat: 'sqlite-v2', indexMode: 'full',
+    readBytes: 4 * 1024 ** 2, totalBytes: 787 * 1024 ** 2, elapsedSeconds: 35, remainingSeconds: 6332 };
+  assert.match(progressMarkup(progress), /建立历史索引/);
+  assert.match(progressMarkup(progress), /1 小时 45 分钟/);
+  assert.doesNotMatch(progressMarkup({ ...progress, elapsedSeconds: 1 }), /预计剩余/);
+  const resumed = progressMarkup({ ...progress, resumedBytes: progress.readBytes - 1, throttled: true });
+  assert.match(resumed, /从已保存位置继续.*优先保障行情/);
+  assert.doesNotMatch(resumed, /预计剩余/);
+});

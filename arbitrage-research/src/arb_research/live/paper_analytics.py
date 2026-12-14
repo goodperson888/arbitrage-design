@@ -23,6 +23,13 @@ from .analysis_index import AnalysisIndex, AnalysisViews
 
 
 DAY_US = 86_400_000_000
+# Account lookups should not queue behind a combination matrix publication.
+# Serialize foreground history across sources, and keep preheating on the
+# lower-priority gate shared with other background analyses.
+DETAIL_GATE = threading.Lock()
+CHECKPOINT_BYTES = 16 * 1024 * 1024
+CHECKPOINT_SECONDS = 8
+PREVIEW_BYTES = 1024 * 1024
 FILTER_FIELDS = {
     "pnl", "returnRate", "roiPct", "initialCapital", "balance", "maxDrawdown",
     "maxDrawdownPct", "currentDrawdown", "maxNetLoss", "maxMarketLoss",
@@ -421,6 +428,9 @@ class PaperAnalyticsObserver:
         self.stop_event = threading.Event()
         self.thread = None
         self.demand = threading.Event()
+        self.focus_until = 0
+        self.last_commit = perf_counter()
+        self.throttled = False
         self.checkpoint = AnalysisIndex(journal, "paper", dict(version="paper-index-2", source=source))
         self.views = AnalysisViews()
 
@@ -456,24 +466,29 @@ class PaperAnalyticsObserver:
                     self.status = "ready"
                     self.checkpoint.note("ready", self.offset, self.index.events)
                     return
-                with self.journal.open("rb") as stream:
+                with self.journal.open("rb") as stream, self.checkpoint.replay_reads():
                     self.checkpoint.note("reading", self.offset, self.index.events)
                     stream.seek(self.offset)
                     limit = self.offset + 8 * 1024 * 1024
-                    deadline = perf_counter() + HISTORY_SLICE_SECONDS
-                    while stream.tell() < limit:
+                    deadline = perf_counter() + (HISTORY_SLICE_SECONDS / 4 if self.throttled else HISTORY_SLICE_SECONDS)
+                    while self.offset < limit and not self.stop_event.is_set():
                         line = stream.readline(2 * 1024 * 1024)
                         if len(line) == 2 * 1024 * 1024 and not line.endswith(b"\n"):
                             raise ValueError("账本单行超过2MiB，分析暂停")
                         if not line or not line.endswith(b"\n"):
                             break
                         self.index.consume(json.loads(line))
-                        self.offset = stream.tell()
+                        self.offset += len(line)
                         if perf_counter() >= deadline:
                             break
                 self.status = "replaying" if self.offset < stat.st_size else "ready"
                 self.error = None
-                if self.checkpoint.due(self.status == "ready"):
+                # The original journal is durable. Bound uncommitted deltas by
+                # bytes and time; flush on catch-up and on graceful shutdown.
+                committed = (self.checkpoint.header or {}).get('offset', 0)
+                if self.offset > committed and (self.status == 'ready' or
+                        self.offset - committed >= CHECKPOINT_BYTES or
+                        perf_counter() - self.last_commit >= CHECKPOINT_SECONDS):
                     self.checkpoint.note("saving_index", self.offset, self.index.events)
                     self._save_index()
                 self.checkpoint.note("ready" if self.status == "ready" else "reading", self.offset, self.index.events)
@@ -482,22 +497,51 @@ class PaperAnalyticsObserver:
                 self.checkpoint.note("error", self.offset, self.index.events, error=self.error)
 
     def _save_index(self):
+        if self.offset == (self.checkpoint.header or {}).get('offset', 0):
+            return
         if self.checkpoint.save(self.offset, self._checkpoint_state(), force=True, accounts=self.index.persist_accounts):
             self.index.persist_accounts.clear()
+            self.last_commit = perf_counter()
 
     def progress(self):
-        return dict(self.checkpoint.status(), status=self.status, error=self.error)
+        return dict(self.checkpoint.status(), status=self.status, error=self.error, throttled=self.throttled)
 
-    def start(self, *, lazy=False):
+    def _request(self):
+        self.focus_until = perf_counter() + 10
+        self.demand.set()
+
+    def start(self, *, lazy=False, warm_after=None, health_provider=None):
         if not lazy:
-            self.demand.set()
+            self._request()
         def run():
+            if not self.demand.is_set():
+                warm_at = perf_counter() + warm_after if warm_after is not None else None
+                while not self.demand.wait(.2):
+                    if self.stop_event.is_set():
+                        return
+                    if warm_at is not None and perf_counter() >= warm_at:
+                        break
             while not self.stop_event.is_set():
-                if not self.demand.wait(.2):
+                focused = perf_counter() < self.focus_until
+                runtime = (health_provider() or {}).get('runtime', {}) if health_provider else {}
+                self.throttled = bool(runtime.get('stale') or (runtime.get('eventLoopLagMs') or 0) > 100
+                                      or (runtime.get('heartbeatAgeSeconds') or 0) > 2)
+                previous = self.offset
+                gate = DETAIL_GATE if focused and not self.throttled else HISTORY_GATE
+                if not gate.acquire(timeout=.2):
                     continue
-                with HISTORY_GATE:
+                try:
+                    if self.stop_event.is_set():
+                        break
                     self.refresh()
-                self.stop_event.wait(.1 if self.status == "replaying" else 2)
+                finally:
+                    gate.release()
+                delay = .25 if self.throttled else .02 if focused else .12
+                if self.status != 'replaying':
+                    delay = 2
+                elif previous == self.offset:
+                    delay = .5  # Incomplete final line, wait for the journal writer.
+                self.stop_event.wait(delay)
         self.thread = threading.Thread(target=run, daemon=True, name=f"paper-analytics-{self.index.source}")
         self.thread.start()
 
@@ -513,7 +557,7 @@ class PaperAnalyticsObserver:
 
     def execution_query(self, account_id, *, trade_page=1, trade_page_size=30):
         """Evidence-only view avoids re-sampling the full equity chart."""
-        self.demand.set()
+        self._request()
         with self.lock:
             if account_id not in self.index.accounts and self.status in {"waiting", "replaying"}:
                 return dict(meta=dict(status=self.status, complete=False, error=self.error, accountPending=True),
@@ -559,11 +603,42 @@ class PaperAnalyticsObserver:
             if cached and cached[0] == (self.index.versions[key], self.index.gap_version):
                 self.index.cache[key] = cached
 
+    def _recent_events(self):
+        """One bounded, read-only tail preview shared by accounts in a source."""
+        result = defaultdict(list)
+        with self.journal.open('rb') as stream:
+            start = max(0, stream.seek(0, 2) - PREVIEW_BYTES)
+            stream.seek(start)
+            lines = stream.read(PREVIEW_BYTES).split(b'\n')
+        # Ignore a possibly cut first line and a writer's unfinished last line.
+        for line in reversed(lines[int(start > 0):-1]):
+            if b'FILLED' not in line and b'SETTLED' not in line:
+                continue
+            row = json.loads(line)
+            key = row.get('accountId')
+            if key and row.get('type') in ('FILLED', 'SETTLED') and len(result[key]) < 5:
+                result[key].append({name: row.get(name) for name in
+                                    ('type', 'atUs', 'marketId', 'side', 'cost', 'pnl')})
+        return dict(result)
+
     def query(self, account_id="", *, page=1, page_size=30, filters=None, sizing="", defer=False,
               loss_page=1, loss_page_size=50, trade_page=1, trade_page_size=50,
               round_page=1, round_page_size=50, curve_limit=400, display_accounts=None, _frozen=None):
-        self.demand.set()
+        self._request()
         if defer:
+            if account_id and self.status in {'waiting', 'replaying'}:
+                # Don't keep computing curves from an obsolete prefix. Show
+                # current account state and recent events until caught up.
+                progress = self.progress()
+                recent, pending = {}, False
+                if progress['totalBytes']:
+                    done, recent = self.views.get(('preview', int(perf_counter() // 30)),
+                                                   self._recent_events, resource='preview')
+                    pending = not done
+                return dict(meta=dict(status=progress['status'], complete=False, accountPending=True,
+                                      previewPending=pending, progress=progress),
+                            metrics=dict(accountId=account_id), recentEvents=(recent or {}).get(account_id, []),
+                            curve=[], trades=[], rounds=[], lossRuns=[])
             options = dict(page=page, page_size=page_size, filters=filters, sizing=sizing,
                 loss_page=loss_page, loss_page_size=loss_page_size, trade_page=trade_page, trade_page_size=trade_page_size,
                 round_page=round_page, round_page_size=round_page_size, curve_limit=curve_limit, display_accounts=display_accounts)

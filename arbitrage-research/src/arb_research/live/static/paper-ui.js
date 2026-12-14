@@ -196,9 +196,17 @@
     return `<dl class="paper-summary"><div><dt>已结算净收益</dt><dd>${money(metrics.pnl)}</dd></div><div><dt>本金收益率</dt><dd>${pct(metrics.roiPct ?? finite(metrics.returnRate) * 100)}</dd></div><div><dt>最大回撤 / 本金</dt><dd>${num(metrics.maxDrawdown, 3)}U / ${pct(metrics.maxDrawdownPct)}</dd></div><div><dt>已结算样本 / 观察跨度</dt><dd>${num(metrics.settledTrades, 0)} / ${num(metrics.observationSpanDays ?? metrics.observationDays, 2)}天</dd></div><div><dt>${esc(metrics.lossStreakLabel || "最长连亏")}</dt><dd>${num(metrics.maxLossStreak, 0)}笔</dd></div><div><dt>${fixed ? "固定预算" : "11档失败 / 状态"}</dt><dd>${fixed ? "1U · 失败轮不适用" : `${num(metrics.failures, 0)}轮 / ${esc({ active: "观察中", historical_failure: "旧账曾失败仍观察", insufficient_balance: "余额停止", depleted: "余额耗尽", failure_stopped: "失败停止" }[metrics.balanceStatus] || metrics.balanceStatus || "—")}`}</dd></div></dl>`;
   }
 
-  function accountMount(source, a) {
+  function recentMarkup(events) {
+    if (!events?.length) return '';
+    const rows = events.slice(0, 5).map(e => `<tr><td>${stamp(e.atUs)}</td><td>${e.type === 'FILLED' ? '成交' : '结算'}</td><td>${esc(e.marketId)} · ${esc(e.side)}</td><td>${e.type === 'FILLED' ? `成本 ${num(e.cost, 3)}U` : `净收益 ${money(e.pnl)}`}</td></tr>`);
+    return `<p class="candidate-note">近期成交与结算预览 · 仅显示最近记录中的本账户事件，同一订单可能有两条记录。</p>${table(['北京时间', '事件', '市场与方向', '金额'], rows, '')}`;
+  }
+
+  function accountMount(source, a, events = []) {
     const key = `${source}:${a.id}`;
-    return `<section class="paper-account-detail" data-persist-key="${esc(key)}" data-account-source="${esc(source)}" data-account-id="${esc(a.id)}" aria-label="完整纸上账本分析"><p role="status">正在读取完整账本分析…</p></section>${root.PaperEntries?.mount(source, a.id) || ''}${root.ExecutionDiagnostics?.mount(source, a.id) || ''}`;
+    const recent = events.filter(e => e.accountId === a.id && ['FILLED','SETTLED'].includes(e.type)).reverse();
+    const snapshot = `<div class="paper-preview"><p class="candidate-note">当前账户快照 · 已结算 ${money(a.pnl)} · ${num(a.wins, 0)} 胜 ${num(a.losses, 0)} 负 · 最大回撤 ${num(a.maxDrawdown, 3)}U · 可用 ${num(a.cash, 3)}U</p><div class="paper-live-events">${recentMarkup(recent)}</div></div>`;
+    return `${snapshot}<section class="paper-account-detail" data-persist-key="${esc(key)}" data-account-source="${esc(source)}" data-account-id="${esc(a.id)}" aria-label="完整纸上账本分析"><p role="status">正在读取完整账本分析…</p></section>${root.PaperEntries?.mount(source, a.id) || ''}${root.ExecutionDiagnostics?.mount(source, a.id) || ''}`;
   }
 
   function table(headers, rows, empty) {
@@ -206,7 +214,10 @@
   }
 
   function analyticsMarkup(data, node) {
-    if (data.meta?.accountPending) return `<div data-analysis-progress>${root.AnalysisUI?.progressMarkup(data.meta.progress, "账户历史") || ""}</div><p class="paper-detail-error" role="status">${data.meta?.detailPending ? "正在后台整理曲线与连亏明细，其他筛选仍可使用。" : "正在读取该账户的历史记录；新账户尚无记录时会等待首条账本。"}页面会自动继续刷新。</p>`;
+    if (data.meta?.accountPending) {
+      const notice = data.meta.detailPending ? '正在整理曲线与连亏明细。' : data.meta.status === 'ready' ? '等待该账户的首条账本记录。' : '下方进度覆盖本批次所有账户。同步完成后将自动显示完整曲线与连亏明细。';
+      return `<div class="paper-tail-events">${recentMarkup(data.recentEvents)}</div><p class="paper-detail-error" role="status">${notice}</p><div data-analysis-progress>${root.AnalysisUI?.progressMarkup(data.meta.progress, "本批次历史同步") || ""}</div>`;
+    }
     const m = data.metrics || {}, fixed = m.sizing === "fixed" || node.dataset.accountId.endsWith(":fixed");
     const key = `account:${node.dataset.accountSource}:${node.dataset.accountId}`;
     const histogram = Object.entries(data.lossRunSummary?.countsByLength || {}).map(([length, count]) => `${num(length, 0)}连亏 × ${num(count, 0)}段`).join(" · ");
@@ -224,9 +235,17 @@
   }
 
   const accountRequests = new WeakMap();
+  const accountTimers = new WeakMap();
+  function retryAccount(node, delay) {
+    clearTimeout(accountTimers.get(node));
+    accountTimers.set(node, setTimeout(() => {
+      if (!document.hidden && node.isConnected && node.dataset.busy !== 'true') loadAccount(node, true);
+    }, delay));
+  }
   async function loadAccount(node, force = false) {
     if (!node?.isConnected || node.closest("[hidden], details:not([open])") || (!force && node.dataset.busy === "true")) return;
     if (!force && Date.now() - finite(node.dataset.fetchedAt) < 5000) return;
+    clearTimeout(accountTimers.get(node));
     accountRequests.get(node)?.abort();
     const request = new AbortController(); accountRequests.set(node, request);
     node.dataset.busy = "true";
@@ -237,10 +256,10 @@
       if (root.AnalysisUI) data = await root.AnalysisUI.readJSON(url, { signal: request.signal });
       else { const response = await fetch(url, { cache: "no-store", signal: request.signal }); data = await response.json(); if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`); }
       if (!node.isConnected || accountRequests.get(node) !== request) return;
-      if (data.meta?.detailPending && node.dataset.analysisReady) {
+      if (data.meta?.accountPending && node.dataset.analysisReady) {
         const status = node.querySelector(".paper-detail-error");
         if (status) { status.hidden = false; status.textContent = "后台正在更新；当前保留上次分析结果，请按其截止时间理解。"; }
-        node.dataset.fetchedAt = Date.now() - 3500;
+        retryAccount(node, 1000);
         return;
       }
       patch(node, analyticsMarkup(data, node));
@@ -248,7 +267,7 @@
         node.dataset.analysisReady = "true";
         let progress = node.querySelector("[data-analysis-progress]");
         if (!progress) { progress = document.createElement("div"); progress.dataset.analysisProgress = ""; node.prepend(progress); }
-        progress.innerHTML = root.AnalysisUI?.progressMarkup(data.meta?.progress, "账户历史") || "";
+        progress.innerHTML = root.AnalysisUI?.progressMarkup(data.meta?.progress, "本批次历史同步") || "";
       }
       const status = node.querySelector(".paper-detail-error");
       if (status) {
@@ -257,7 +276,13 @@
       }
       const chartNode = node.querySelector("[data-chart-key]");
       if (chartNode) renderChart(chartNode, chartNode.dataset.chartKey, data.curve || [], { capital: data.metrics?.initialCapital ?? data.metrics?.capital });
-      node.dataset.fetchedAt = Date.now() - (data.meta?.detailPending ? 3500 : 0);
+      node.dataset.fetchedAt = Date.now();
+      if (data.meta?.accountPending) {
+        const fast = data.meta.detailPending || data.meta.previewPending;
+        const count = fast ? finite(node.dataset.pollCount) + 1 : 0;
+        node.dataset.pollCount = count;
+        retryAccount(node, fast && count <= 2 ? 200 : 2000);
+      } else delete node.dataset.pollCount;
       root.PaperQuality?.refreshAccounts(node);
     } catch (error) {
       if (accountRequests.get(node) !== request) return;

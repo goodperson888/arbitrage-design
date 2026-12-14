@@ -63,6 +63,11 @@
     const labels = { waiting: "等待读取", restoring_index: "恢复独立索引", reading: "读取新增记录", summarizing: "更新统计汇总", saving_index: "提交独立索引", ready: "已同步", error: "统计暂停" };
     const behind = progress.totalBytes > (progress.readBytes || 0);
     const phase = progress.phase === "ready" && behind ? "reading" : progress.phase;
+    let stage = labels[phase] || "准备读取";
+    if (phase === "reading" && progress.indexFormat === "sqlite-v2") {
+      stage = progress.indexMode === "indexed" || progress.resumedBytes > 0 ? "从已保存位置继续" : "建立历史索引";
+      if (progress.throttled) stage += "（优先保障行情）";
+    }
     const percent = progress.percent == null ? null : Math.max(0, Math.min(100, Number(progress.percent)));
     const parts = [];
     if (progress.totalBytes > 0) parts.push(`${bytes(progress.readBytes || 0)} / ${bytes(progress.totalBytes)}`);
@@ -70,9 +75,16 @@
     if (progress.events != null) parts.push(`已处理 ${Number(progress.events).toLocaleString("zh-CN")} 条`);
     if (progress.bytesPerSecond > 0 && phase !== "ready") parts.push(`${bytes(progress.bytesPerSecond)}/秒`);
     if (progress.elapsedSeconds > 0 && phase !== "ready") parts.push(`已用 ${Math.round(progress.elapsedSeconds)} 秒`);
-    if (progress.remainingSeconds > 0 && phase === "reading") parts.push(`预计剩余约 ${progress.remainingSeconds} 秒`);
+    if (progress.remainingSeconds > 0 && phase === "reading" && progress.elapsedSeconds >= 10 &&
+        (progress.readBytes - (progress.resumedBytes || 0)) >= 1024 * 1024) {
+      const seconds = progress.remainingSeconds;
+      const duration = seconds >= 3600 ? `${Math.floor(seconds / 3600)} 小时 ${Math.floor(seconds % 3600 / 60)} 分钟` :
+        seconds >= 60 ? `${Math.ceil(seconds / 60)} 分钟` : `${seconds} 秒`;
+      parts.push(`预计剩余约 ${duration}`);
+    }
     const complete = phase === "ready";
-    return `<div class="analysis-progress" role="status" aria-live="polite"><div><strong>${esc(label)} · ${esc(labels[phase] || "准备读取")}</strong><span>${esc(parts.join(" · "))}</span></div>${complete ? "" : `<progress max="100" ${percent == null ? "" : `value="${percent}"`} aria-label="${esc(label)}读取进度"></progress>`}${progress.indexError ? `<small>${esc(progress.indexError)}</small>` : ""}${complete ? "" : '<small>当前为部分统计；没有匹配项可能是历史尚未读完。采集和纸上策略继续运行。</small>'}</div>`;
+    const warning = progress.error || progress.indexError;
+    return `<div class="analysis-progress" role="status" aria-live="polite"><div><strong>${esc(label)} · ${esc(stage)}</strong><span>${esc(parts.join(" · "))}</span></div>${complete ? "" : `<progress max="100" ${percent == null ? "" : `value="${percent}"`} aria-label="${esc(label)}读取进度"></progress>`}${warning ? `<small>${esc(warning)}</small>` : ""}${complete || phase === 'error' ? "" : '<small>当前为部分统计，历史同步期间仍可查看实时账户。</small>'}</div>`;
   }
 
   const api = { readJSON, createReader, progressMarkup };
@@ -92,7 +104,7 @@
         for (const node of details) {
           const status = last.accounts?.[node.dataset.accountSource];
           const target = node.querySelector("[data-analysis-progress]");
-          if (target && status) target.innerHTML = progressMarkup(status, "账户历史");
+          if (target && status) target.innerHTML = progressMarkup(status, "本批次历史同步");
         }
         const quality = document.getElementById("quality-progress");
         if (quality && visible("panel-quality")) quality.innerHTML = progressMarkup(last.quality, "异常证据");

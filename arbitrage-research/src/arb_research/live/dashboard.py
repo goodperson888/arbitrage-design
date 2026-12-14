@@ -537,8 +537,15 @@ class DashboardServer:
             self._thread.start()
         for index, observer in enumerate(combination_observers.values()):
             observer.start(lazy=True, warm_after=8 + index * 30)
-        for reader in analytics.values():
-            reader.start(lazy=True)
+        # Stagger the main ledger and previously used sources. Avoid creating
+        # databases for every experiment on machines that never open them.
+        warm_after = 5
+        for source in sorted(analytics, key=lambda key: key != 'inventory'):
+            reader = analytics[source]
+            warm = source == 'inventory' or reader.checkpoint.path.is_file()
+            reader.start(lazy=True, warm_after=warm_after if warm else None, health_provider=health_provider)
+            if warm:
+                warm_after += 30
         quality.start(lazy=True)
         comparison.start()
 
