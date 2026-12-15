@@ -59,11 +59,34 @@
     };
   }
 
-  function progressMarkup(progress = {}, label = "历史统计") {
-    const labels = { waiting: "等待读取", restoring_index: "恢复独立索引", reading: "读取新增记录", summarizing: "更新统计汇总", saving_index: "提交独立索引", ready: "已同步", error: "统计暂停" };
+  const labels = { idle: '按需休眠', paused: '已暂停', waiting: "等待读取", restoring_index: "恢复独立索引", reading: "读取新增记录", summarizing: "更新统计汇总", saving_index: "提交独立索引", ready: "已同步", error: "统计暂停" };
+  function phaseOf(progress) {
+    if (progress.error || progress.threadAlive === false) return 'error';
+    if (progress.policy === 'paused') return 'paused';
+    if (progress.active === false) return 'idle';
     const behind = progress.totalBytes > (progress.readBytes || 0);
-    const phase = progress.phase === "ready" && behind ? "reading" : progress.phase;
+    return progress.phase === 'ready' && behind ? 'reading' : progress.phase;
+  }
+  function diagnostics(data) {
+    const rows = [];
+    for (const [group, title] of [['accounts', '账户'], ['combinations', '组合']]) {
+      for (const [key, p] of Object.entries(data[group] || {})) {
+        const phase = phaseOf(p), reading = phase === 'reading';
+        const note = p.error || p.indexError || (p.threadAlive === false ? '统计线程已退出' :
+          reading && p.lastProgressSeconds >= 30 ? `${Math.floor(p.lastProgressSeconds)} 秒未读取新记录` :
+          p.indexMode === 'indexed' ? '已复用索引' : p.phase === 'idle' ? '尚未启动' : '—');
+        const cells = [`${title} · ${data.labels?.[key] || key}`, labels[phase] || '等待', p.pid || '—',
+          `${bytes(p.readBytes)} / ${bytes(p.totalBytes)}`, bytes(p.backlogBytes),
+          reading && p.bytesPerSecond ? `${bytes(p.bytesPerSecond)}/秒` : '—', bytes(p.committedBytes), bytes(p.indexBytes), note];
+        rows.push(`<tr>${cells.map(value => `<td>${esc(value)}</td>`).join('')}</tr>`);
+      }
+    }
+    return rows.join('');
+  }
+  function progressMarkup(progress = {}, label = "历史统计") {
+    const phase = phaseOf(progress);
     let stage = labels[phase] || "准备读取";
+    if (phase === 'idle' || phase === 'paused') return `<p class="candidate-note">${esc(label)} · ${stage}，仅展示已有结果，请留意统计截止时间。</p>`;
     if (phase === "reading" && progress.indexFormat === "sqlite-v2") {
       stage = progress.indexMode === "indexed" || progress.resumedBytes > 0 ? "从已保存位置继续" : "建立历史索引";
       if (progress.throttled) stage += "（优先保障行情）";
@@ -87,7 +110,7 @@
     return `<div class="analysis-progress" role="status" aria-live="polite"><div><strong>${esc(label)} · ${esc(stage)}</strong><span>${esc(parts.join(" · "))}</span></div>${complete ? "" : `<progress max="100" ${percent == null ? "" : `value="${percent}"`} aria-label="${esc(label)}读取进度"></progress>`}${warning ? `<small>${esc(warning)}</small>` : ""}${complete || phase === 'error' ? "" : '<small>当前为部分统计，历史同步期间仍可查看实时账户。</small>'}</div>`;
   }
 
-  const api = { readJSON, createReader, progressMarkup };
+  const api = { readJSON, createReader, progressMarkup, diagnostics };
   root.AnalysisUI = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 
@@ -96,10 +119,16 @@
     const visible = id => document.getElementById(id) && !document.getElementById(id).hidden;
     async function refresh() {
       const details = [...document.querySelectorAll("[data-account-source]")].filter(node => !node.closest("[hidden], details:not([open])"));
-      if (busy || document.hidden || !(visible("panel-combinations") || visible("panel-quality") || details.length)) return;
+      const open = document.getElementById('analysis-diagnostics')?.open;
+      if (busy || document.hidden || !(open || visible("panel-combinations") || visible("panel-quality") || details.length)) return;
       busy = true;
       try {
         last = await readJSON("/api/analysis-status", { timeoutMs: 4000 });
+        if (open) {
+          const rt = last.runtime || {};
+          document.getElementById('analysis-runtime').textContent = `主循环延迟 ${rt.eventLoopLagMs ?? '—'} ms · 心跳距今 ${rt.heartbeatAgeSeconds ?? '—'} 秒 · ${rt.stale ? '主循环响应延迟' : '刷新于 ' + new Date().toLocaleTimeString('zh-CN')}`;
+          document.getElementById('analysis-workers').innerHTML = diagnostics(last);
+        }
         root.dispatchEvent(new CustomEvent("analysis-progress", { detail: last }));
         for (const node of details) {
           const status = last.accounts?.[node.dataset.accountSource];
@@ -108,7 +137,7 @@
         }
         const quality = document.getElementById("quality-progress");
         if (quality && visible("panel-quality")) quality.innerHTML = progressMarkup(last.quality, "异常证据");
-      } catch (_) { /* The owning view reports request errors; retain its last progress. */ }
+      } catch (_) { if (open) document.getElementById('analysis-runtime').textContent = '诊断暂时不可用，保留上次结果，稍后自动重试。'; }
       finally { busy = false; }
     }
     root.addEventListener("monitor-tab-change", refresh);

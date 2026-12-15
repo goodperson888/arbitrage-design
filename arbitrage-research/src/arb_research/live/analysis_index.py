@@ -4,7 +4,7 @@ Cursor, affected state, trades and published rows commit in one transaction.
 Trades stay on disk and are read by account/market, rather than deserializing
 the entire history on restart. Only the original NDJSON journal is authoritative.
 """
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
@@ -160,6 +160,8 @@ class AnalysisIndex:
         self.progress_lock = threading.Lock()
         self.progress = dict(phase="waiting", readBytes=0, totalBytes=0, events=0)
         self.started = self.base_offset = None
+        self.samples = deque(maxlen=125)
+        self.advanced = None
 
     def connection(self):
         # A fresh connection per operation is safe across the HTTP/reader threads.
@@ -189,6 +191,12 @@ class AnalysisIndex:
             CREATE TABLE IF NOT EXISTS state (section TEXT, key TEXT, body TEXT, digest TEXT, PRIMARY KEY(section,key));
             CREATE TABLE IF NOT EXISTS trades (owner TEXT, market TEXT, body TEXT, digest TEXT, PRIMARY KEY(owner,market));
             CREATE INDEX IF NOT EXISTS trades_market ON trades(market);
+            CREATE TABLE IF NOT EXISTS trade_order (owner TEXT, market TEXT, execution INTEGER, seq INTEGER,
+                PRIMARY KEY(owner,market)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS trade_page ON trade_order(owner,execution DESC,market);
+            CREATE INDEX IF NOT EXISTS trade_delta ON trade_order(owner,seq);
+            CREATE TRIGGER IF NOT EXISTS invalidate_trade_order AFTER INSERT ON trades
+                BEGIN DELETE FROM trade_order WHERE owner=NEW.owner AND market=NEW.market; END;
             CREATE TABLE IF NOT EXISTS summaries (sizing TEXT, id TEXT, body TEXT, digest TEXT, search TEXT, PRIMARY KEY(sizing,id));
             CREATE INDEX IF NOT EXISTS summary_pnl ON summaries(sizing,json_extract(body,'$.pnl') DESC);
             CREATE INDEX IF NOT EXISTS summary_drawdown ON summaries(sizing,json_extract(body,'$.maxDrawdown'));
@@ -219,7 +227,7 @@ class AnalysisIndex:
                         self.error = "分析模型或账本来源已变化，正在重建独立索引"
                 if header is None:
                     with db:
-                        for table in ("metadata", "state", "trades", "summaries"):
+                        for table in ("metadata", "state", "trades", "trade_order", "summaries"):
                             db.execute(f"DELETE FROM {table}")
                 self.header, self.ready = header, True
                 if header:
@@ -317,10 +325,55 @@ class AnalysisIndex:
     def attach(self, index):
         index.trades = DiskTrades(self)
 
+    def ensure_trade_order(self, owner):
+        """Upgrade only the selected account's old v2 trades, outside the writer transaction."""
+        with self.connection() as db:
+            missing = db.execute('''SELECT t.market,t.body,t.digest FROM trades t
+                LEFT JOIN trade_order o USING(owner,market) WHERE t.owner=? AND o.market IS NULL''', (owner,))
+            rows = []
+            for market, body, digest in missing:
+                t = checked(body, digest)
+                rows.append((t['executionUs'], t['sequence'], owner, market, digest))
+            # A settlement may have replaced the old fill since the read.
+            # Only install a sort key for the exact revision we checked.
+            for start in range(0, len(rows), 256):
+                with db:
+                    db.executemany('''INSERT OR IGNORE INTO trade_order
+                        SELECT owner,market,?,? FROM trades WHERE owner=? AND market=? AND digest=?''',
+                        rows[start:start + 256])
+
+    @contextmanager
+    def account_snapshot(self, key):
+        """One read transaction includes the cursor, account, totals and paged trades."""
+        owner = encode(key)
+        with self.connection() as db:
+            db.execute('BEGIN')
+            header = checked(*db.execute('SELECT body,digest FROM metadata WHERE id=1').fetchone())
+            state = {}
+            for section, kind in header['layout'].items():
+                scalar = kind == 'value'
+                row = db.execute('SELECT body,digest FROM state WHERE section=? AND key=?',
+                                 (section, encode('value') if scalar else owner)).fetchone()
+                if row:
+                    state[section] = checked(*row) if scalar else {key: checked(*row)}
+            yield db, owner, header['offset'], state
+
+    @staticmethod
+    def trade_rows(db, owner, *, after=None, page=None):
+        query = '''SELECT t.body,t.digest FROM trade_order o JOIN trades t USING(owner,market)
+                   WHERE o.owner=? '''
+        if page is not None:
+            cursor = db.execute(query + 'ORDER BY o.execution DESC,o.market LIMIT ? OFFSET ?',
+                                (owner, page['pageSize'], page['offset']))
+        else:
+            cursor = db.execute(query + 'AND o.seq>? ORDER BY o.seq', (owner, after))
+        for body, digest in cursor:
+            yield checked(body, digest)
+
     def reset(self, reason):
         """Clear only this derived model after a failed state validation."""
         with self.connection() as db, db:
-            for table in ("metadata", "state", "trades", "summaries"):
+            for table in ("metadata", "state", "trades", "trade_order", "summaries"):
                 db.execute(f"DELETE FROM {table}")
         self.header, self.saved, self.mode, self.error = None, False, "full", reason
         with self.pending_lock:
@@ -370,6 +423,10 @@ class AnalysisIndex:
             db.executemany("INSERT OR REPLACE INTO state VALUES(?,?,?,?)", (r for r in entries if r[2] is not None))
             db.executemany("DELETE FROM state WHERE section=? AND key=?", (r[:2] for r in entries if r[2] is None))
             db.executemany("INSERT OR REPLACE INTO trades VALUES(?,?,?,?)", trades)
+            if self.kind == 'paper':
+                db.executemany('INSERT INTO trade_order VALUES(?,?,?,?)', (
+                    (owner, market, trade['executionUs'], trade['sequence'])
+                    for (owner, market), trade in pending.items() if 'sequence' in trade))
             db.executemany("INSERT OR REPLACE INTO summaries VALUES(?,?,?,?,?)", summaries)
             db.execute("INSERT OR REPLACE INTO metadata VALUES(1,?,?)", (body, hashlib.sha256(body.encode()).hexdigest()))
         with self.pending_lock:
@@ -451,13 +508,21 @@ class AnalysisIndex:
         with self.progress_lock:
             if self.started is None or (phase == "reading" and self.progress["phase"] == "ready"):
                 self.started, self.base_offset = now, offset
+                self.samples.clear()
+            if not self.samples or offset != self.progress['readBytes']:
+                self.advanced = now
+            if not self.samples or now - self.samples[-1][0] >= .5:
+                self.samples.append((now, offset))
             self.progress = dict(self.progress, phase=phase, readBytes=offset, events=events, **extra)
 
     def status(self):
         with self.progress_lock:
             result = dict(self.progress)
-            elapsed = time.monotonic() - self.started if self.started else 0
+            now = time.monotonic()
+            elapsed = now - self.started if self.started else 0
             base = self.base_offset or 0
+            sample_time, sample_offset = next((point for point in self.samples if now - point[0] <= 60), (now, 0))
+            age = round(now - self.advanced, 1) if self.advanced is not None else None
         try:
             total = self.journal.stat().st_size
         except OSError:
@@ -466,8 +531,10 @@ class AnalysisIndex:
         if result["phase"] == "ready":
             elapsed = 0  # Idle time is not history-processing time.
             base = done
-        speed = max(0, done - base) / elapsed if elapsed > .5 else 0
+        interval = now - sample_time
+        speed = max(0, done - sample_offset) / interval if interval > .5 and elapsed and age < 30 else 0
         result.update(totalBytes=total, percent=min(100, done / total * 100) if total else None,
+            backlogBytes=max(0, total - done), lastProgressSeconds=age,
             resumedBytes=base, committedBytes=(self.header or {}).get('offset', 0),
             elapsedSeconds=round(elapsed, 1), bytesPerSecond=round(speed),
             remainingSeconds=round(max(0, total - done) / speed) if speed else None,

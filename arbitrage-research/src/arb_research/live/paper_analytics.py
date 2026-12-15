@@ -7,7 +7,7 @@ All metrics are calculated before chart sampling or response pagination.
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict, deque, OrderedDict
 from copy import copy
 from contextlib import nullcontext
 from bisect import bisect_right
@@ -19,7 +19,7 @@ import threading
 from time import perf_counter
 
 from .analysis_checkpoint import HISTORY_GATE, HISTORY_SLICE_SECONDS, restore_fields
-from .analysis_index import AnalysisIndex, AnalysisViews
+from .analysis_index import AnalysisIndex, AnalysisViews, encode
 
 
 DAY_US = 86_400_000_000
@@ -182,7 +182,7 @@ def sample_curve(points, keys=("pnl",), limit=400):
     return [points[i] for i in sorted(selected)]
 
 
-def equity_curve(trades, capital, started_us=None):
+def equity_curve(trades, capital, started_us=None, *, accumulator=None):
     changes = defaultdict(lambda: D(0))
     for trade in trades:
         if trade.get("pnl") is not None:
@@ -191,7 +191,9 @@ def equity_curve(trades, capital, started_us=None):
     peak_at = started_us
     dd_start = dd_end = None
     points = []
-    if started_us is not None:
+    if accumulator:
+        points, pnl, peak, trough, max_dd, peak_at, dd_start, dd_end = accumulator['state']
+    elif started_us is not None:
         points.append(dict(ts=started_us, atUs=started_us, pnl=0.0, equity=float(capital), drawdown=0.0))
     for at, delta in sorted(changes.items()):
         pnl += delta
@@ -205,6 +207,8 @@ def equity_curve(trades, capital, started_us=None):
             points[-1] = point
         else:
             points.append(point)
+    if accumulator is not None:
+        accumulator['state'] = points, pnl, peak, trough, max_dd, peak_at, dd_start, dd_end
     return points, dict(pnl=float(pnl), maxDrawdown=float(max_dd), currentDrawdown=float(peak - pnl),
         maxNetLoss=float(max(D(0), -trough)), peakPnl=float(peak), troughPnl=float(trough),
         maxDrawdownEvent=dict(startTs=dd_start, endTs=dd_end, lossU=float(max_dd)))
@@ -222,6 +226,50 @@ def account_status(account, failures=0):
     if failures:
         return "historical_failure"
     return "active"
+
+
+class AccountHistory:
+    """Small per-open-account projection. Evidence and full orders remain in SQLite."""
+    def __init__(self):
+        self.events = 0
+        self.trades = {}
+        self.accumulator = {}
+        self.basis = self.last_release = self.gaps = None
+        self.samples = {}
+
+    def update(self, rows, events, gaps, capital, started):
+        new = []
+        rebuild = self.basis != (capital, started)
+        for row in rows:
+            trade = {field: row.get(field) for field in ('marketId', 'executionUs', 'releaseUs', 'sequence',
+                                                        'cost', 'won', 'pnl')}
+            old = self.trades.get(row['marketId'])
+            self.trades[row['marketId']] = trade
+            if old and old['pnl'] is not None:
+                rebuild = True
+            if trade['pnl'] is not None:
+                new.append(trade)
+                # Group simultaneous settlements before measuring drawdown.
+                if self.last_release is not None and trade['releaseUs'] <= self.last_release:
+                    rebuild = True
+        if rebuild:
+            self.accumulator.clear()
+            self.basis = capital, started
+        if rebuild or new:
+            self.curve, self.metrics = equity_curve(self.trades.values() if rebuild else new, capital,
+                                                     started, accumulator=self.accumulator)
+            self.last_release = max((t['releaseUs'] for t in self.trades.values() if t['pnl'] is not None), default=None)
+            self.samples.clear()
+        if rebuild or new or self.gaps != gaps:
+            self.gaps = set(gaps)
+            self.runs, self.summary = loss_runs(self.trades.values(), gaps)
+        self.events = events
+
+    def sample(self, limit):
+        if limit not in self.samples:
+            self.samples.clear()
+            self.samples[limit] = list(sample_curve(self.curve, ('pnl',), limit))
+        return self.samples[limit]
 
 
 class PaperLedgerIndex:
@@ -363,8 +411,13 @@ class PaperLedgerIndex:
         capital = D(str(account.get("initialCapital") or ("100" if self.source == "legacy" and account.get("sizing") == "fixed" else "2047")))
         started = int(account.get("startedUs") or self.account_first[key])
         trades = list(self.trades[key].values())
-        curve, metrics = equity_curve(trades, capital, started)
-        runs, run_summary = loss_runs(trades, self.gaps[key])
+        history = getattr(self, 'history', None)
+        if history is not None:
+            curve, metrics = history.curve, dict(history.metrics)
+            runs, run_summary = [dict(r) for r in history.runs], history.summary
+        else:
+            curve, metrics = equity_curve(trades, capital, started)
+            runs, run_summary = loss_runs(trades, self.gaps[key])
         evidence_starts = sorted(evidence["startUs"] for evidence in self.gap_evidence)
         evidence_ends = sorted(evidence["endUs"] for evidence in self.gap_evidence)
         for run in runs:
@@ -410,7 +463,7 @@ class PaperLedgerIndex:
         if key in self.active_round:
             rounds.append(dict(self.active_round[key]))
         derived = dict(metrics=metrics, curve=curve, lossRuns=runs, lossRunSummary=run_summary,
-                       trades=sorted(trades, key=lambda t: t["executionUs"], reverse=True),
+                       trades=[] if history else sorted(trades, key=lambda t: t["executionUs"], reverse=True),
                        rounds=list(reversed(rounds)), failures=list(reversed(self.failures[key])))
         self.cache[key] = version, derived
         return derived
@@ -431,6 +484,9 @@ class PaperAnalyticsObserver:
         self.focus_until = 0
         self.last_commit = perf_counter()
         self.throttled = False
+        self.isolated = False
+        self.histories = OrderedDict()
+        self.history_lock = threading.Lock()
         self.checkpoint = AnalysisIndex(journal, "paper", dict(version="paper-index-2", source=source))
         self.views = AnalysisViews()
 
@@ -471,6 +527,8 @@ class PaperAnalyticsObserver:
                     stream.seek(self.offset)
                     limit = self.offset + 8 * 1024 * 1024
                     deadline = perf_counter() + (HISTORY_SLICE_SECONDS / 4 if self.throttled else HISTORY_SLICE_SECONDS)
+                    if self.isolated:
+                        deadline = perf_counter() + .12
                     while self.offset < limit and not self.stop_event.is_set():
                         line = stream.readline(2 * 1024 * 1024)
                         if len(line) == 2 * 1024 * 1024 and not line.endswith(b"\n"):
@@ -536,7 +594,7 @@ class PaperAnalyticsObserver:
                     self.refresh()
                 finally:
                     gate.release()
-                delay = .25 if self.throttled else .02 if focused else .12
+                delay = .25 if self.throttled else .02 if focused or self.isolated else .12
                 if self.status != 'replaying':
                     delay = 2
                 elif previous == self.offset:
@@ -558,6 +616,11 @@ class PaperAnalyticsObserver:
     def execution_query(self, account_id, *, trade_page=1, trade_page_size=30):
         """Evidence-only view avoids re-sampling the full equity chart."""
         self._request()
+        if self.isolated:
+            if self.checkpoint.header and self.status in ('ready', 'replaying'):
+                return self._committed(account_id, evidence=True, trade_page=trade_page, trade_page_size=trade_page_size)
+            return dict(meta=dict(status=self.status, complete=False, error=self.error, accountPending=True),
+                        metrics=dict(accountId=account_id), trades=[], executionDiagnostics=[], executionCounts={})
         with self.lock:
             if account_id not in self.index.accounts and self.status in {"waiting", "replaying"}:
                 return dict(meta=dict(status=self.status, complete=False, error=self.error, accountPending=True),
@@ -621,12 +684,55 @@ class PaperAnalyticsObserver:
                                     ('type', 'atUs', 'marketId', 'side', 'cost', 'pnl')})
         return dict(result)
 
+    def _committed(self, key, *, evidence=False, **options):
+        """Read just this owner from a stable commit, independently of ongoing replay."""
+        with self.history_lock:
+            if key not in self.histories:
+                self.checkpoint.ensure_trade_order(encode(key))
+            with self.checkpoint.account_snapshot(key) as (db, owner, offset, state):
+                view = PaperLedgerIndex(self.index.source)
+                for field, value in state.items():
+                    current = getattr(view, field)
+                    if isinstance(current, dict):
+                        current.update(value)
+                    else:
+                        setattr(view, field, value)
+                complete = self.status == 'ready' and offset == self.offset == self.journal.stat().st_size
+                view.read_meta = dict(status='ready' if complete else 'replaying', complete=complete,
+                                      sourceBytes=offset, error=self.error, metricScope='complete_ledger' if complete else 'indexed_prefix')
+                if key not in view.accounts:
+                    if complete and key not in (options.get('display_accounts') or {}) and not evidence:
+                        raise ValueError('未知账户，完整原账本中未找到该账户')
+                    return dict(meta=dict(view.read_meta, accountPending=True, complete=False, progress=self.progress()),
+                                metrics=dict(accountId=key), trades=[], executionDiagnostics=[], executionCounts={},
+                                curve=[], lossRuns=[], rounds=[])
+                count = db.execute('SELECT count(*) FROM trade_order WHERE owner=?', (owner,)).fetchone()[0]
+                _, paging = paginate(range(count), options['trade_page'], options['trade_page_size'])
+                view.trade_page = list(self.checkpoint.trade_rows(db, owner, page=paging)), paging
+                if evidence:
+                    return dict(meta=view.read_meta, metrics=dict(accountId=key), trades=view.trade_page[0],
+                                tradesPage=paging, executionDiagnostics=list(reversed(view.execution_diagnostics[key])),
+                                executionCounts=dict(view.execution_counts[key]))
+                history = self.histories.pop(key, None) or AccountHistory()
+                a = view.accounts[key]
+                capital = D(str(a.get('initialCapital') or ('100' if view.source == 'legacy' and a.get('sizing') == 'fixed' else '2047')))
+                history.update(self.checkpoint.trade_rows(db, owner, after=history.events), view.events,
+                               view.gaps[key], capital, int(a.get('startedUs') or view.account_first[key]))
+                if len(history.trades) != count:
+                    raise ValueError('成交索引笔数不符，请重新读取')
+                self.histories[key] = view.history = history
+                while len(self.histories) > 4:
+                    self.histories.popitem(last=False)
+                view.trades[key] = history.trades
+            return self.query(key, _frozen=view, **options)
+
     def query(self, account_id="", *, page=1, page_size=30, filters=None, sizing="", defer=False,
               loss_page=1, loss_page_size=50, trade_page=1, trade_page_size=50,
               round_page=1, round_page_size=50, curve_limit=400, display_accounts=None, _frozen=None):
         self._request()
         if defer:
-            if account_id and self.status in {'waiting', 'replaying'}:
+            committed = self.isolated and account_id and self.checkpoint.header and self.status in ('ready', 'replaying')
+            if account_id and self.status in {'waiting', 'replaying'} and not committed:
                 # Don't keep computing curves from an obsolete prefix. Show
                 # current account state and recent events until caught up.
                 progress = self.progress()
@@ -645,15 +751,24 @@ class PaperAnalyticsObserver:
             display = (display_accounts or {}).get(account_id, {})
             labels = {key: display.get(key) for key in ("batchId", "batchLabel", "name", "definitionVersion",
                 "executionModelVersion", "feeModelVersion", "executionPolicyVersion", "enabledAtUs")}
-            key = (account_id, self.index.versions[account_id], self.index.gap_version, self.status,
+            revision = self.checkpoint.header['offset'] if committed else self.index.versions[account_id]
+            key = (account_id, revision, self.index.gap_version if not committed else 0, self.status,
                    json.dumps({**options, "display_accounts": labels}, sort_keys=True, default=str))
             ready, value = self.views.get(key, lambda: self.query(account_id, **options), resource=(account_id, key[-1]))
             if ready:
+                if self.isolated and value['meta'].get('complete') and self.progress()['totalBytes'] > value['meta']['sourceBytes']:
+                    return dict(value, meta=dict(value['meta'], complete=False, status='replaying',
+                                metricScope='indexed_prefix', progress=self.progress()),
+                                metrics=dict(value['metrics'], metricScope='indexed_prefix'))
                 return value
             return dict(meta=dict(status=self.status, complete=False, accountPending=True,
                 detailPending=True, progress=dict(self.checkpoint.status(), detailPhase="calculating")),
                 metrics=dict(accountId=account_id), curve=[], trades=[], rounds=[], lossRuns=[])
         if account_id and _frozen is None:
+            if self.isolated and self.checkpoint.header and self.status in ('ready', 'replaying'):
+                return self._committed(account_id, loss_page=loss_page, loss_page_size=loss_page_size,
+                    trade_page=trade_page, trade_page_size=trade_page_size, round_page=round_page,
+                    round_page_size=round_page_size, curve_limit=curve_limit, display_accounts=display_accounts)
             with self.lock:
                 frozen = self._freeze(account_id)
             result = self.query(account_id, page=page, page_size=page_size, filters=filters, sizing=sizing,
@@ -674,6 +789,7 @@ class PaperAnalyticsObserver:
                 meta.update(index.read_meta)
             def public_metrics(derived):
                 metrics = dict(derived["metrics"])
+                metrics['metricScope'] = meta['metricScope']
                 # The live state's additive display metadata also describes
                 # accounts whose historical journal predates metadata fields.
                 display = (display_accounts or {}).get(metrics["accountId"], {})
@@ -710,11 +826,11 @@ class PaperAnalyticsObserver:
                     curve=[], trades=[], rounds=[], lossRuns=[])
             derived = index.derived(account_id)
             loss, loss_paging = paginate(list(reversed(derived["lossRuns"])), loss_page, loss_page_size)
-            trades, trade_paging = paginate(derived["trades"], trade_page, trade_page_size)
+            trades, trade_paging = index.trade_page if hasattr(index, 'trade_page') else paginate(derived["trades"], trade_page, trade_page_size)
             rounds, round_paging = paginate(derived["rounds"], round_page, round_page_size)
             failures, failure_paging = paginate(derived["failures"], loss_page, loss_page_size)
             evidence, evidence_paging = paginate(list(reversed(index.gap_evidence)), loss_page, loss_page_size)
-            sampled = sample_curve(derived["curve"], ("pnl",), curve_limit)
+            sampled = index.history.sample(curve_limit) if hasattr(index, 'history') else sample_curve(derived["curve"], ("pnl",), curve_limit)
             return dict(meta=meta, metrics=public_metrics(derived), curve=sampled,
                 curveInfo=dict(totalPoints=len(derived["curve"]), returnedPoints=len(sampled),
                     sampled=len(sampled) < len(derived["curve"]), preserves="extrema_and_max_drawdown"),

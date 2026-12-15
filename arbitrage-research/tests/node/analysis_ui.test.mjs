@@ -2,8 +2,21 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { readJSON, createReader, progressMarkup } = require('../../src/arb_research/live/static/analysis-ui.js');
+const { readJSON, createReader, progressMarkup, diagnostics } = require('../../src/arb_research/live/static/analysis-ui.js');
 const response = value => ({ ok: true, json: async () => value });
+
+test('diagnostics distinguish sleep, pause, backlog and stalled progress', () => {
+  const idle = { phase: 'ready', active: false, policy: 'demand' };
+  const paused = { ...idle, policy: 'paused', remainingSeconds: 100 };
+  const html = diagnostics({ labels: { foo: '<foo>' }, combinations: { foo: idle, bar: paused },
+    accounts: { foo: { phase: 'reading', lastProgressSeconds: 60, backlogBytes: 2048 } } });
+  assert.match(html, /按需休眠/);
+  assert.match(html, /已暂停/);
+  assert.match(html, /60 秒未读取新记录/);
+  assert.match(html, /2.0 KB/);
+  assert.match(html, /&lt;foo&gt;/);
+  assert.doesNotMatch(progressMarkup(paused), /预计剩余|已同步/);
+});
 
 test('deadline covers a stalled JSON body and clears its timer', async () => {
   let signal, canceled = 0;

@@ -197,8 +197,8 @@ class CombinationIndex:
         previous = self.accounts.get((sizing, rule), {})
         account_key = sizing, rule
         self.persist_accounts.add(account_key)
-        self.account_versions[account_key] += 1
-        self.changed_rows.update((sizing, *sorted((rule, other))) for other in self.rules if other != rule)
+        prior_metadata = self.account_metadata.get(account_key, {})
+        prior_first = self.account_first.get(account_key)
         self.account_first[account_key] = min(self.account_first.get(account_key, at), at)
         if isinstance(row.get("metadata"), dict):
             self.account_metadata[account_key] = {**self.account_metadata.get(account_key, {}), **row["metadata"]}
@@ -211,8 +211,11 @@ class CombinationIndex:
         if a.get("failureStopped") and not previous.get("failureStopped") and self.failure_events[account_key]:
             self.failure_events[account_key][-1].update(stopped=True, stoppedAtUs=a.get("failureStoppedAtUs") or at)
         fields = ("maxDrawdown", "capLossCycles", "stopped", "maxLossStreak", "failureStopped",
-                  "failureStoppedAtUs", "stopReason", "cash", "startedUs", "initialCapital", "batchId")
-        if row.get("type") == "DATA_GAP" or any(previous.get(k, 0) != a.get(k, 0) for k in fields):
+                  "failureStoppedAtUs", "stopReason", "cash", "startedUs", "initialCapital", "batchId", "position")
+        if (not previous or row.get('type') in {'DATA_GAP', 'FILLED', 'SETTLED', 'FAILURE_STOP'} or
+                prior_first != self.account_first[account_key] or prior_metadata != self.account_metadata.get(account_key, {}) or
+                any(previous.get(k) != a.get(k) for k in fields)):
+            self.account_versions[account_key] += 1
             self.changed_rows.update((sizing, *sorted((rule, other))) for other in self.rules if other != rule)
         self.accounts[sizing, rule] = a
         kind = row["type"]
@@ -464,6 +467,10 @@ class CombinationObserver:
         self.stop_event = threading.Event()
         self.thread = None
         self.demand = threading.Event()
+        self.policy = 'continuous'
+        self.request_until = 0
+        self.batch_updates = False
+        self.last_publish = perf_counter()
         self.checkpoint = AnalysisIndex(journal, "combinations", dict(
             version="combinations-index-2", definitions=list(self.index.definitions.values()), fingerprint=expected_fingerprint))
         self.snapshot = self.index.rows()
@@ -477,7 +484,17 @@ class CombinationObserver:
         """Replace a complete read model; list queries never acquire the writer lock."""
         published = {}
         last = self.index.last_us
+        reuse = self.batch_updates and not self.index.persist_pairs and self.checkpoint.header is not None
         for sizing in ("fixed", "martin11"):
+            if reuse:
+                # The SQL list refreshes the observation span at query time.
+                # Don't copy thousands of rows for an unchanged book.
+                old = self._read(sizing)
+                meta = dict(old['meta'], revision=self.revision, status=self.status, error=self.error,
+                            lastUs=last, sourceBytes=self.offset, events=self.index.events,
+                            complete=self.status == 'ready', progress=self.checkpoint.status())
+                published[sizing] = dict(old, revision=self.revision, meta=meta)
+                continue
             rows = tuple(dict(r, observationEndUs=last, lastObservedAtUs=last,
                 observationDays=max(0, (last or 0) - r["observationStartUs"]) / DAY_US,
                 observationSpanDays=max(0, (last or 0) - r["observationStartUs"]) / DAY_US)
@@ -530,7 +547,7 @@ class CombinationObserver:
                 if self.identity is not None and (identity != self.identity or stat.st_size < self.offset):
                     raise ValueError("原账本被替换或截断；请重启组合观察重新核对")
                 self.identity = identity
-                with self.lock, self.journal.open("rb") as stream:
+                with self.lock, self.journal.open("rb") as stream, self.checkpoint.replay_reads():
                     self.checkpoint.note("reading", self.offset, self.index.events)
                     stream.seek(self.offset)
                     limit = self.offset + 8 * 1024 * 1024
@@ -546,6 +563,15 @@ class CombinationObserver:
                         changed = True
                         if perf_counter() >= deadline:
                             break
+                    # In the isolated worker, merge short CPU slices before
+                    # recomputing and committing thousands of pair summaries.
+                    changed = changed or self.index.events != self._read('fixed')['meta']['events']
+                    if (self.batch_updates and changed and self.offset < stat.st_size and
+                            perf_counter() - self.last_publish < 2 and
+                            len(self.checkpoint.pending) < 8192 and self.active()):
+                        self.status = 'replaying'
+                        self.checkpoint.note('reading', self.offset, self.index.events)
+                        return
                     if changed:
                         self.checkpoint.note("summarizing", self.offset, self.index.events)
                         self.snapshot = self.index.rows()
@@ -560,6 +586,7 @@ class CombinationObserver:
                     if changed:
                         self.checkpoint.note("saving_index", self.offset, self.index.events)
                         self._save_index()
+                        self.last_publish = perf_counter()
                     self.checkpoint.note("ready" if self.status == "ready" else "reading", self.offset, self.index.events)
             except Exception as exc:
                 with self.lock:
@@ -580,7 +607,22 @@ class CombinationObserver:
             self.index.persist_pairs.clear()
 
     def progress(self):
-        return dict(self.checkpoint.status(), status=self.status, error=self.error)
+        progress = self.checkpoint.status()
+        if not self.checkpoint.attempted and self.checkpoint.header:
+            offset = self.checkpoint.header['offset']
+            progress.update(readBytes=offset, backlogBytes=max(0, progress['totalBytes'] - offset))
+        return dict(progress, status=self.status, error=self.error, policy=self.policy, active=self.active())
+
+    def active(self):
+        return self.policy == 'continuous' or (self.policy == 'demand' and perf_counter() < self.request_until)
+
+    def set_policy(self, policy):
+        if policy not in ('paused', 'demand', 'continuous'):
+            raise ValueError('未知组合同步模式')
+        self.policy = policy
+        if policy == 'continuous':
+            self.demand.set()
+        return self.progress()
 
     def start(self, *, lazy=False, warm_after=None):
         if not lazy:
@@ -592,13 +634,30 @@ class CombinationObserver:
                     if warm_at is None or perf_counter() < warm_at:
                         continue
                     self.demand.set()
+                if not self.active():
+                    try:
+                        self._flush_batch()
+                    except Exception as exc:
+                        self.error, self.status = f'{type(exc).__name__}: {exc}', 'error'
+                        self.checkpoint.note('error', self.offset, self.index.events, error=self.error)
+                    self.stop_event.wait(.25)
+                    continue
                 previous_offset = self.offset
                 with HISTORY_GATE:
                     self.refresh()
-                delay = .1 if self.offset > previous_offset else .5
+                delay = (.04 if self.batch_updates else .1) if self.offset > previous_offset else .5
                 self.stop_event.wait(delay if self.status == "replaying" else 2)
         self.thread = threading.Thread(target=run, daemon=True, name="combination-observer")
         self.thread.start()
+
+    def _flush_batch(self):
+        with self.lock:
+            if self.status == 'replaying' and self.index.events != self._read('fixed')['meta']['events']:
+                self.snapshot = self.index.rows()
+                self.revision += 1
+                self._publish()
+                self._save_index()
+                self.last_publish = perf_counter()
 
     def stop(self):
         self.views.stop()
@@ -607,7 +666,8 @@ class CombinationObserver:
             self.thread.join(timeout=3)
         if not self.thread or not self.thread.is_alive():
             with self.lock:
-                if self.status in {"ready", "replaying"}:
+                self._flush_batch()
+                if self.status in {"ready", "replaying"} and self.offset != (self.checkpoint.header or {}).get('offset'):
                     self._save_index()
 
     def _detail(self, sizing, left, right, published, since, **options):
@@ -625,6 +685,8 @@ class CombinationObserver:
         # A miss captures a consistent pair and ledger version. Only copying
         # the two legs holds the writer lock; curves and streaks run outside it.
         with self.lock:
+            if self.batch_updates:
+                self._flush_batch()
             published = self._read(sizing)
             if self.index.events != published["meta"]["events"]:
                 raise ValueError(self.error or "组合账本尚未完成校验，请等待后台汇总")
@@ -668,6 +730,7 @@ class CombinationObserver:
     def query(self, *, sizing="martin11", mode="reverse", sort="offsetRate", search="", rule="", peer="",
               offset=0, limit=30, favorites=None, pair=None, since=0, filters=None, page=None, page_size=None,
               loss_page=1, loss_page_size=50, market_page=1, market_page_size=50, curve_limit=400, defer=False):
+        self.request_until = perf_counter() + 15
         self.demand.set()
         if sizing not in ("fixed", "martin11") or mode not in ("reverse", "exclusive", "all"):
             raise ValueError("不支持的账本或榜单")
@@ -680,7 +743,7 @@ class CombinationObserver:
             pair = f"{left}~{right}"
             if pair not in published["pairs"]:
                 raise ValueError("未知组合")
-            if defer and not self.checkpoint.attempted and self.checkpoint.header is not None:
+            if defer and (not self.checkpoint.attempted or self.checkpoint.status()['phase'] == 'restoring_index'):
                 return dict(meta=dict(published["meta"], progress=self.checkpoint.status()),
                     pair=dict(published["pairs"][pair]), detailPending=True)
             if defer:

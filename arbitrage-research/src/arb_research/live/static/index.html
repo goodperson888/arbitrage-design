@@ -49,6 +49,12 @@
     <main id="main" class="dashboard" tabindex="-1">
       <p id="storage-status" class="storage-status">正在检查磁盘余量</p>
       <div id="storage-warning" class="storage-warning" role="alert" hidden></div>
+      <details id="analysis-diagnostics" class="analysis-diagnostics">
+        <summary>系统性能诊断</summary>
+        <p id="analysis-runtime" class="candidate-note">正在读取主程序和统计进程状态…</p>
+        <div class="table-scroll"><table class="candidate-table"><thead><tr><th>观察批次</th><th>状态</th><th>统计进程</th><th>已读 / 账本</th><th>待读</th><th>近一分钟速度</th><th>已保存位置</th><th>索引大小</th><th>说明</th></tr></thead><tbody id="analysis-workers"></tbody></table></div>
+        <p class="candidate-note">已保存位置是重启后可继续读取的位置。按需休眠时暂停更新组合，纸上交易和采集继续运行。</p>
+      </details>
       <nav class="monitor-tabs" role="tablist" aria-label="纸上研究主导航">
         <button id="tab-original" role="tab" aria-selected="true" aria-controls="panel-original" type="button">实时监控</button>
         <button id="tab-strategies" role="tab" aria-selected="false" aria-controls="panel-strategies" tabindex="-1" type="button">策略观察</button>
@@ -366,6 +372,8 @@
           <div class="panel-heading"><div><p class="section-label">共用行情 · 全量自动比较</p><h2>寻找能补回亏损、补充机会的搭档</h2></div><span class="mode-badge">独立账本组合观察</span></div>
           <p>自动比较所选批次内的全部两两组合。原81条、新方法63条的300毫秒与1秒观察分别比较，不跨批次或执行延迟混算。反向对冲看同场相反持仓的亏损补偿；机会互补看仅A或仅B成交的收益。各策略沿用自己的下注与倍投进度。</p>
           <p id="combination-health" role="status">打开页面后读取完整纸上账本</p>
+          <div class="candidate-toolbar research-controls"><label>本批次组合同步<select id="combination-policy"><option value="demand">按需计算</option><option value="continuous">持续计算</option><option value="paused">暂停计算</option></select></label>
+          <span class="candidate-note">按需模式离开本批次约15秒后暂停。只影响组合统计，重启后恢复按需。</span></div>
           <p id="combination-coverage" class="candidate-note">历史研究回测不混入本页。已有纸上记录会完整回读；新记录在后台增量汇总。</p>
           <div id="combination-progress"></div>
           <p id="combination-request-status" class="candidate-note" role="status"></p>

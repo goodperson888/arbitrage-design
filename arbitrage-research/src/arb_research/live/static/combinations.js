@@ -50,6 +50,9 @@
   function renderRows(data) {
     const meta = data.meta || {};
     const statuses = { ready: "已同步", replaying: "回读账本中", waiting: "等待候选账本", error: "汇总暂停", disabled: "组合观察未启用" };
+    const policy = $('combination-policy');
+    if (policy && !policy.disabled) policy.value = meta.policy || 'demand';
+    if (meta.policy === 'paused') statuses[meta.status] = '已暂停，仅展示上次汇总';
     $("combination-health").textContent = `${meta.definitions || 0}条策略 · ${num(meta.totalPairs || 0, 0)}组自动比较 · 有反向${num(meta.reversePairs || 0, 0)}组 / 有独有订单${num(meta.exclusivePairs || 0, 0)}组 · ${statuses[meta.status] || "等待"}`;
     $("combination-coverage").textContent = `纸上记录：${stamp(meta.firstUs)} 至 ${stamp(meta.lastUs)}（北京时间） · 成交${meta.fills || 0} / 结算${meta.settlements || 0}条（含两种账本） · 最近后台汇总${num(meta.updateMs)}ms · ${sourceLabel()}内组合，不包含研究回测收益，不跨批次或执行延迟混算`;
     showError(meta.error);
@@ -135,6 +138,10 @@
     const container = row.querySelector("[data-persist-key]");
     if (!container) return;
     if (data.detailPending) {
+      if (data.meta?.policy === 'paused') {
+        if (!container.dataset.detailReady) container.innerHTML = '<p role="status">组合同步已暂停，切换到按需或持续计算后可查看详情。</p>';
+        return;
+      }
       container.querySelector("[data-detail-updating]")?.remove();
       if (container.dataset.detailReady) container.insertAdjacentHTML("afterbegin", '<p role="status" data-detail-updating>正在更新详情；下方保留上次计算结果，请留意统计截止时间。列表筛选仍可使用。</p>');
       if (!container.dataset.detailReady) container.innerHTML = `<p role="status">正在后台计算这两条策略的曲线与连亏明细，列表筛选仍可使用。</p>${Analysis.progressMarkup(data.meta?.progress, "组合历史")}`;
@@ -185,6 +192,19 @@
     page = 1; selected = null; scope = "all"; lossPage = 1;
     detailReader.cancel(); clearTimeout(detailTimer); refresh(true);
   }
+  $('combination-policy')?.addEventListener('change', async event => {
+    const control = event.target, target = source;
+    control.disabled = true;
+    listReader.cancel(); detailReader.cancel(); clearTimeout(detailTimer);
+    try {
+      await Analysis.readJSON('/api/combination-policy', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({source: target, policy: control.value}) });
+    } catch (error) {
+      if (source === target) { control.value = lastData?.meta?.policy || 'demand'; showError(`切换失败，${error.message}`); }
+      return;
+    } finally { control.disabled = false; }
+    refresh(true);
+  });
   document.querySelectorAll("[data-combination-mode]").forEach((button) => button.addEventListener("click", () => {
     mode = button.dataset.combinationMode;
     document.querySelectorAll("[data-combination-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b === button)));

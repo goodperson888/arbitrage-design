@@ -215,7 +215,7 @@
 
   function analyticsMarkup(data, node) {
     if (data.meta?.accountPending) {
-      const notice = data.meta.detailPending ? '正在整理曲线与连亏明细。' : data.meta.status === 'ready' ? '等待该账户的首条账本记录。' : '下方进度覆盖本批次所有账户。同步完成后将自动显示完整曲线与连亏明细。';
+      const notice = data.meta.detailPending ? '正在整理曲线与连亏明细。' : data.meta.status === 'ready' ? '等待该账户的首条账本记录。' : '下方进度覆盖本批次所有账户。读到本账户记录后会先展示已核对的历史。';
       return `<div class="paper-tail-events">${recentMarkup(data.recentEvents)}</div><p class="paper-detail-error" role="status">${notice}</p><div data-analysis-progress>${root.AnalysisUI?.progressMarkup(data.meta.progress, "本批次历史同步") || ""}</div>`;
     }
     const m = data.metrics || {}, fixed = m.sizing === "fixed" || node.dataset.accountId.endsWith(":fixed");
@@ -226,7 +226,7 @@
     const roundLabels = { unfinished: "进行中", completed: "赢单重置", gap: "断档中断", failure: "11档失败", stop: "余额停止", win: "赢单重置" };
     const rounds = (data.rounds || []).map((r) => `<tr><td>${stamp(r.startTs ?? r.startUs)}</td><td>${stamp(r.endTs ?? r.endUs)}</td><td>${esc(r.reason ?? roundLabels[r.kind] ?? r.kind ?? r.type ?? "—")}</td><td>${num(r.trades ?? r.length, 0)}</td><td>${money(r.pnl)}</td></tr>`);
     const pages = (kind, page) => page ? `<div class="paper-detail-pages"><span>第${page.page} / ${Math.max(1, page.totalPages)}页 · 共${num(page.total, 0)}条</span><button type="button" data-account-page="${kind}" data-page="${page.page - 1}" ${page.page <= 1 ? "disabled" : ""}>上一页</button><button type="button" data-account-page="${kind}" data-page="${page.page + 1}" ${page.page >= page.totalPages ? "disabled" : ""}>下一页</button></div>` : "";
-    return `<p class="paper-detail-error" role="status" ${data.meta?.complete === false ? "" : "hidden"}>${data.meta?.complete === false ? "账本回读中，当前统计尚未完整；页面会继续刷新。" : ""}</p>${summaryMarkup(m, fixed)}<p class="candidate-note">记录起点 ${stamp(m.observationStartUs)} · 截止 ${stamp(m.lastObservedAtUs || m.observationEndUs)}（北京时间） · 观察跨度包含中断，不代表有效完整覆盖；${m.gapCoverageComplete === false ? "旧账缺少精确断档事件，断档总数未知" : `明确断档${num(m.dataGapCount, 0)}次`}。</p><div class="paper-chart-toolbar"><span>已结算净值与回撤联动 · 北京时间</span><button type="button" data-chart-reset="${esc(key)}">重置缩放</button></div><div class="paper-chart" data-chart-key="${esc(key)}" role="img" aria-label="已结算净值和回撤交互曲线"></div><p class="candidate-note">滚轮或拖动底部滑块缩放，悬停查看时间与数值，点击图例开关系列。指标按完整账本计算，曲线最多${num(data.curveInfo?.returnedPoints ?? 400, 0)}个展示点。</p>
+    return `<p class="paper-detail-error" role="status" ${data.meta?.complete === false ? "" : "hidden"}>${data.meta?.complete === false ? "账本回读中，当前统计尚未完整；页面会继续刷新。" : ""}</p>${summaryMarkup(m, fixed)}<p class="candidate-note">记录起点 ${stamp(m.observationStartUs)} · 截止 ${stamp(m.lastObservedAtUs || m.observationEndUs)}（北京时间） · 观察跨度包含中断，不代表有效完整覆盖；${m.gapCoverageComplete === false ? "旧账缺少精确断档事件，断档总数未知" : `明确断档${num(m.dataGapCount, 0)}次`}。</p><div class="paper-chart-toolbar"><span>已结算净值与回撤联动 · 北京时间</span><button type="button" data-chart-reset="${esc(key)}">重置缩放</button></div><div class="paper-chart" data-chart-key="${esc(key)}" role="img" aria-label="已结算净值和回撤交互曲线"></div><p class="candidate-note">滚轮或拖动底部滑块缩放，悬停查看时间与数值，点击图例开关系列。指标按上述截止时间内的记录计算，曲线最多${num(data.curveInfo?.returnedPoints ?? 400, 0)}个展示点。</p>
       <details data-fold="${esc(key)}:loss"><summary>连亏起止日期与长度 · ${num(data.lossRunsPage?.total ?? runRows.length, 0)}段</summary><p class="candidate-note">${esc(histogram || "尚无已结算亏损")}。按完整连续段计数，包含当前未结束段。</p>${table(["开始（北京时间）", "最近亏损（北京时间）", "长度", "净亏损", "状态"], runRows, "尚无连亏段；未结算订单不算亏损。")}${pages("loss", data.lossRunsPage)}</details>
       <details data-fold="${esc(key)}:rounds"><summary>全程轮次拆分${fixed ? " · 固定1U无11档失败轮" : ""}</summary>${table(["开始", "结束", "结束原因", "结算笔数", "轮净收益"], rounds, "暂无已结束轮次。")}${pages("round", data.roundsPage)}</details>
       <details data-fold="${esc(key)}:trades"><summary>成交与结算明细 · ${num(data.tradesPage?.total ?? trades.length, 0)}笔</summary>${table(["入场（北京时间）", "市场", "方向", "成本", "已结算净收益"], trades, "暂无成交记录。")}${pages("trade", data.tradesPage)}</details>
@@ -257,6 +257,7 @@
       else { const response = await fetch(url, { cache: "no-store", signal: request.signal }); data = await response.json(); if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`); }
       if (!node.isConnected || accountRequests.get(node) !== request) return;
       if (data.meta?.accountPending && node.dataset.analysisReady) {
+        node.dataset.analysisReady = 'partial';
         const status = node.querySelector(".paper-detail-error");
         if (status) { status.hidden = false; status.textContent = "后台正在更新；当前保留上次分析结果，请按其截止时间理解。"; }
         retryAccount(node, 1000);
@@ -264,7 +265,7 @@
       }
       patch(node, analyticsMarkup(data, node));
       if (!data.meta?.accountPending) {
-        node.dataset.analysisReady = "true";
+        node.dataset.analysisReady = data.meta?.complete === false ? 'partial' : 'true';
         let progress = node.querySelector("[data-analysis-progress]");
         if (!progress) { progress = document.createElement("div"); progress.dataset.analysisProgress = ""; node.prepend(progress); }
         progress.innerHTML = root.AnalysisUI?.progressMarkup(data.meta?.progress, "本批次历史同步") || "";
@@ -272,7 +273,7 @@
       const status = node.querySelector(".paper-detail-error");
       if (status) {
         status.hidden = data.meta?.complete !== false;
-        if (!data.meta?.accountPending) status.textContent = data.meta?.complete === false ? "账本回读中，当前统计尚未完整；页面会继续刷新。" : "";
+        if (!data.meta?.accountPending) status.textContent = data.meta?.complete === false ? `以下统计仅截至 ${stamp(data.meta.lastUs)}（北京时间），后续记录仍在同步。上方为实时账户。` : "";
       }
       const chartNode = node.querySelector("[data-chart-key]");
       if (chartNode) renderChart(chartNode, chartNode.dataset.chartKey, data.curve || [], { capital: data.metrics?.initialCapital ?? data.metrics?.capital });
@@ -282,7 +283,10 @@
         const count = fast ? finite(node.dataset.pollCount) + 1 : 0;
         node.dataset.pollCount = count;
         retryAccount(node, fast && count <= 2 ? 200 : 2000);
-      } else delete node.dataset.pollCount;
+      } else {
+        delete node.dataset.pollCount;
+        if (data.meta?.complete === false) retryAccount(node, 5000);
+      }
       root.PaperQuality?.refreshAccounts(node);
     } catch (error) {
       if (accountRequests.get(node) !== request) return;

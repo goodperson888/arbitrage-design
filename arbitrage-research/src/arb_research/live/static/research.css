@@ -225,6 +225,9 @@
 .analysis-progress span, .analysis-progress small { color: var(--color-secondary-text); }
 .analysis-progress small { display: block; margin-top: 6px; line-height: 1.6; }
 .analysis-progress progress { display: block; width: 100%; height: 8px; margin-block: 10px; accent-color: var(--color-accent); }
+.analysis-diagnostics { min-width: 0; grid-column: 1 / -1; color: var(--color-secondary-text); font-size: 13px; }
+.analysis-diagnostics summary { cursor: pointer; width: fit-content; padding: 5px 0; }
+.analysis-diagnostics td:last-child { white-space: normal; min-width: 150px; overflow-wrap: anywhere; }
 [aria-busy="true"] .candidate-table { opacity: .8; }
 .lc-fact-table { min-width: 600px; table-layout: fixed; }
 .lc-fact-table :is(th,td) { white-space: normal; overflow-wrap: anywhere; }

@@ -11,6 +11,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from .combinations import CombinationObserver
+from .analysis_process import AnalysisProcess
 from .paper_analytics import PaperAnalyticsObserver
 from .paper_quality import PaperQualityObserver
 from .candidates.rulebook import build_rulebook
@@ -97,6 +98,7 @@ class DashboardServer:
         view_provider=None,
         health_provider=None,
         execution_health_provider=None,
+        isolate_analysis=False,
     ) -> None:
         self.state_provider = state_provider
         self.view_provider = view_provider
@@ -110,11 +112,17 @@ class DashboardServer:
         self.gate_state_path = gate_state_path
         # Built once for display; no extra per-tick work or journal changes.
         self._inventory_rules = json.dumps(build_rulebook(), ensure_ascii=False).encode()
-        self.combination_observers: dict[str, CombinationObserver] = {}
+        self.account_process = AnalysisProcess('paper') if isolate_analysis else None
+        self.combination_process = AnalysisProcess('combinations') if isolate_analysis else None
+        def observer(source, journal, definitions, fingerprint):
+            if self.combination_process:
+                return self.combination_process.register(source, journal, definitions, fingerprint)
+            return CombinationObserver(journal, definitions, fingerprint)
+        self.combination_observers = {}
         self.combination_sources: list[dict[str, Any]] = []
         if inventory_journal is not None:
             from .candidates.inventory import FINGERPRINT, REGISTRY
-            self.combination_observers["inventory"] = CombinationObserver(
+            self.combination_observers["inventory"] = observer('inventory',
                 inventory_journal, REGISTRY["strategies"], FINGERPRINT)
             self.combination_sources.append(dict(source="inventory", label="原有81个候选策略",
                 executionDelayMs=None, definitions=len(REGISTRY["strategies"])))
@@ -122,7 +130,7 @@ class DashboardServer:
             source = config.get("source")
             if not isinstance(source, str) or not source or source == "inventory" or source in self.combination_observers:
                 raise ValueError("组合观察来源必须唯一，且不能覆盖原有策略")
-            self.combination_observers[source] = CombinationObserver(
+            self.combination_observers[source] = observer(source,
                 Path(config["journal"]), config["definitions"], config["fingerprint"])
             self.combination_sources.append(dict(source=source, label=config.get("label", source),
                 executionDelayMs=config.get("executionDelayMs"), definitions=len(config["definitions"])))
@@ -134,7 +142,8 @@ class DashboardServer:
         if legacy_journal is not None:
             sources["legacy"] = legacy_journal
         # Sources are supplied by the launcher, never resolved from URL paths.
-        self.paper_analytics = {source: PaperAnalyticsObserver(path, source) for source, path in sources.items()}
+        self.paper_analytics = {source: (self.account_process.register(source, path) if self.account_process
+                                        else PaperAnalyticsObserver(path, source)) for source, path in sources.items()}
         self.paper_quality = PaperQualityObserver(data_dir, audit_reports_dir)
         self.live_comparison = LiveComparisonObserver(data_dir, sources)
         self.execution_diagnostics_path = Path(data_dir) / 'execution_diagnostics/diagnostics.sqlite3' if data_dir else None
@@ -238,8 +247,12 @@ class DashboardServer:
                     return
                 if url.path == "/api/analysis-status":
                     # This endpoint never acquires an observer's history lock.
-                    payload = dict(combinations={key: item.progress() for key, item in combination_observers.items()},
-                        accounts={key: item.progress() for key, item in analytics.items()}, quality=quality.progress())
+                    payload = dict(combinations=dashboard.combination_process.progress() if dashboard.combination_process
+                                   else {key: item.progress() for key, item in combination_observers.items()},
+                        accounts=dashboard.account_process.progress() if dashboard.account_process
+                                 else {key: item.progress() for key, item in analytics.items()}, quality=quality.progress(),
+                        runtime=(health_provider() or {}).get('runtime', {}) if health_provider else {},
+                        labels={'legacy': '原策略', **{s['source']: s['label'] for s in combination_sources}})
                     self._send(json.dumps(payload, ensure_ascii=False).encode(), "application/json")
                     return
                 if data_hub_http.get(self, data_hub, url):
@@ -442,7 +455,7 @@ class DashboardServer:
             def do_POST(self) -> None:  # noqa: N802
                 if data_hub_http.post(self, data_hub):
                     return
-                if self.path not in {"/api/book-audit", "/api/book-audit/cancel", "/api/live-comparison/link", "/api/live-comparison/unlink"}:
+                if self.path not in {"/api/book-audit", "/api/book-audit/cancel", "/api/live-comparison/link", "/api/live-comparison/unlink", '/api/combination-policy'}:
                     self.send_error(404)
                     return
                 try:
@@ -455,6 +468,14 @@ class DashboardServer:
                     if not 0 < length <= 8192:
                         raise ValueError(f"{request_label}请求大小无效")
                     body = json.loads(self.rfile.read(length))
+                    if self.path == '/api/combination-policy':
+                        if (not isinstance(body, dict) or set(body) != {'source', 'policy'} or
+                                body['source'] not in combination_observers or
+                                body['policy'] not in ('paused', 'demand', 'continuous')):
+                            raise ValueError('组合批次或同步模式无效')
+                        payload = combination_observers[body['source']].set_policy(body['policy'])
+                        self._send(json.dumps(payload, ensure_ascii=False).encode(), 'application/json')
+                        return
                     if self.path.startswith("/api/live-comparison/"):
                         if self.path.endswith("/link"):
                             if not isinstance(body, dict) or set(body) != {"path"} or not isinstance(body["path"], str):
@@ -535,8 +556,15 @@ class DashboardServer:
         if startup is None:
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
             self._thread.start()
-        for index, observer in enumerate(combination_observers.values()):
-            observer.start(lazy=True, warm_after=8 + index * 30)
+        quality.start(lazy=True)
+        comparison.start()
+        if self.account_process:
+            self.account_process.start()
+            self.combination_process.start()
+            return
+        for observer in combination_observers.values():
+            observer.set_policy('demand')
+            observer.start(lazy=True)
         # Stagger the main ledger and previously used sources. Avoid creating
         # databases for every experiment on machines that never open them.
         warm_after = 5
@@ -546,17 +574,19 @@ class DashboardServer:
             reader.start(lazy=True, warm_after=warm_after if warm else None, health_provider=health_provider)
             if warm:
                 warm_after += 30
-        quality.start(lazy=True)
-        comparison.start()
 
     def stop(self) -> None:
         self.data_hub.stop()
         self.live_comparison.stop()
         self.paper_quality.stop()
-        for observer in self.combination_observers.values():
-            observer.stop()
-        for reader in self.paper_analytics.values():
-            reader.stop()
+        if self.account_process:
+            self.account_process.stop()
+            self.combination_process.stop()
+        else:
+            for observer in self.combination_observers.values():
+                observer.stop()
+            for reader in self.paper_analytics.values():
+                reader.stop()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()

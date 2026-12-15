@@ -5,6 +5,7 @@ from decimal import Decimal
 import json
 import sqlite3
 import threading
+import time
 from types import SimpleNamespace
 import urllib.request
 
@@ -16,6 +17,136 @@ from arb_research.live.dashboard import DashboardServer
 from arb_research.live.paper_analytics import PaperAnalyticsObserver, PaperLedgerIndex
 from tests.test_live_combinations import DEFINITIONS, fill, settle
 from tests.test_paper_analytics import ledger, write_rows
+
+
+def test_selected_account_uses_committed_history_and_lazy_v2_upgrade(tmp_path):
+    rows = ledger([-1, 3, -1, -2, 4], gaps=(1,))
+    key = rows[0]['accountId']
+    journal = tmp_path / 'accounts.ndjson'
+    write_rows(journal, rows[:5])
+    reader = PaperAnalyticsObserver(journal, 'inventory')
+    reader.refresh()
+    size = reader.offset
+    with reader.checkpoint.connection() as db, db:
+        db.execute('DELETE FROM trade_order')  # Existing v2 without sort keys.
+    reader.isolated = True
+    with journal.open('a') as out:
+        out.writelines(json.dumps(row) + '\n' for row in rows[5:])
+    reader.status = 'replaying'
+    first = reader.query(key, trade_page_size=1)
+    assert first['meta']['sourceBytes'] == size and not first['meta']['complete']
+    assert first['meta']['metricScope'] == 'indexed_prefix'
+    assert first['metrics']['pendingTrades'] == 1 and first['metrics']['pnl'] == -1
+    assert first['trades'][0]['marketId'] == 'm1'
+    reader.refresh()
+    actual = reader.query(key, trade_page=2, trade_page_size=2)
+    assert actual.pop('meta')['complete']
+    assert reader.execution_query(key, trade_page=2, trade_page_size=2)['trades'] == actual['trades']
+    reader.isolated = False
+    expected = reader.query(key, trade_page=2, trade_page_size=2)
+    expected.pop('meta')
+    assert actual == expected
+
+
+def test_isolated_http_workers_resume_pause_and_exit(tmp_path):
+    path = tmp_path / 'accounts.ndjson'
+    rows = ledger([-1, 2, -1, -2, 5])
+    write_rows(path, rows)
+    before = path.read_bytes()
+    url = 'paper-analytics?source=inventory&accountId=' + rows[0]['accountId'] + '&async=1'
+    config = dict(source='demo', definitions=DEFINITIONS, journal=path, fingerprint='fixture')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    def request(endpoint, body=None):
+        req = urllib.request.Request(f'http://127.0.0.1:{server.port}/api/' + endpoint,
+            data=json.dumps(body).encode() if body else None, headers={'Content-Type': 'application/json'})
+        with opener.open(req, timeout=5) as response:
+            return json.load(response)
+    def ready(endpoint):
+        for _ in range(100):
+            result = request(endpoint)
+            if result['meta'].get('complete'):
+                return result
+            time.sleep(.04)
+        pytest.fail(str(result['meta']))
+    for restart in (False, True):
+        server = DashboardServer(lambda: {}, port=0, paper_journals={'inventory': path},
+            combination_sources=[config], isolate_analysis=True)
+        try:
+            server.start()
+            assert request('analysis-status')['combinations']['demo']['phase'] == 'idle'
+            data = ready(url)
+            assert data['metrics']['pnl'] == 3
+            assert (data['meta']['resumeMode'] == 'indexed') == restart
+            assert not server.combination_process.process
+            combo = ready('combinations?source=demo&mode=all')
+            assert combo['meta']['policy'] == 'demand'
+            assert combo['meta']['settlements'] == 5
+            for policy in ('paused', 'continuous', 'demand'):
+                result = request('combination-policy', dict(source='demo', policy=policy))
+                assert result['policy'] == policy and result['active'] == (policy != 'paused')
+            status = request('analysis-status')
+            assert status['accounts']['inventory']['pid'] != status['combinations']['demo']['pid']
+            assert status['accounts']['inventory']['backlogBytes'] == 0
+        finally:
+            server.stop()
+        assert path.read_bytes() == before
+        assert server.account_process.process.returncode == server.combination_process.process.returncode == 0
+
+
+def test_no_fill_does_not_invalidate_unaffected_pairs():
+    index = CombinationIndex(DEFINITIONS)
+    order = fill('A', 'm1')
+    index.consume(order)
+    closed = settle(order)
+    index.consume(closed)
+    index.rows()
+    versions = dict(index.account_versions)
+    index.consume(dict(closed, type='NO_FILL', atUs=40, marketId='m2'))
+    assert not index.changed_rows and dict(index.account_versions) == versions
+    index.consume(dict(closed, type='NO_FILL', atUs=41, account=dict(closed['account'], stopped=True)))
+    assert len(index.changed_rows) == 2
+
+
+@pytest.mark.parametrize('release', [4_000_000, 3_000_000, 14_000_000])
+def test_incremental_snapshot_retains_old_curve_and_matches_exact_grouping(tmp_path, release):
+    path = tmp_path / 'fixture.ndjson'
+    rows = ledger([-1, 3])
+    key = rows[0]['accountId']
+    rows[-1]['atUs'] = release
+    write_rows(path, rows[:3])
+    reader = PaperAnalyticsObserver(path, 'inventory')
+    reader.isolated = True
+    reader.refresh()
+    old = reader.query(key)
+    with path.open('a') as out:
+        out.writelines(json.dumps(row) + '\n' for row in rows[3:])
+    reader.refresh()
+    current = reader.query(key)
+    reader.isolated = False
+    expected = reader.query(key)
+    for field in ('curve', 'metrics', 'lossRuns', 'lossRunSummary', 'trades'):
+        assert current[field] == expected[field]
+    assert old['curve'][-1]['pnl'] == -1
+
+
+def test_stale_throughput_does_not_generate_eta(tmp_path, monkeypatch):
+    from arb_research.live import analysis_index
+    path = tmp_path / 'fixture.ndjson'
+    path.write_bytes(b'1' * 2000)
+    index = AnalysisIndex(path, 'paper', {})
+    clock = [1000]
+    monkeypatch.setattr(analysis_index.time, 'monotonic', lambda: clock[0])
+    index.note('reading', 0, 0)
+    clock[0] += 10
+    index.note('reading', 1000, 2)
+    assert index.status()['remainingSeconds'] == 10
+    clock[0] += 31
+    assert index.status()['remainingSeconds'] is None
+    clock[0] += 1000
+    index.note('reading', 1000, 2)
+    clock[0] += 2
+    index.note('reading', 1500, 3)
+    assert index.status()['remainingSeconds'] == 2
 
 
 def store_fixture(tmp_path):
