@@ -22,6 +22,7 @@ from .price_history import PriceHistory
 from .book_update_policy import decide_book_update, source_timestamp_us
 from .quality_events import BookQualityRecorder
 from .startup import report_startup
+from .traffic import DownloadMeter
 from .runtime_health import RuntimeHealth
 
 
@@ -396,6 +397,7 @@ class ResearchPaperMonitor:
         self._disk_checked_at = time.monotonic()
         self._disk_reported_level: str | None = None
         self.ledger = PaperLedger(self.store, config.data_dir)
+        self.traffic = DownloadMeter()
         self.session = requests.Session()
         self.proxies = {"http": config.proxy, "https": config.proxy} if config.proxy else None
         self.stop_event = asyncio.Event()
@@ -461,6 +463,7 @@ class ResearchPaperMonitor:
         self.execution_diagnostics_error = None
         self.execution_metadata = None
         self.inventory_error: str | None = None
+        self.inventory_timing = {}
         self.inventory_settlements: dict[str, dict[str, Any]] = {}
         if config.candidates_enabled:
             from .candidates.engine import CandidateEngine
@@ -468,7 +471,7 @@ class ResearchPaperMonitor:
             try:
                 directory = config.data_dir / "candidates" / "v1"
                 self.candidate_engine = CandidateEngine(directory, self.started_us, stop_after_failure=True)
-                self.candidate_feed = BinanceFeed(directory, config.proxy)
+                self.candidate_feed = BinanceFeed(directory, config.proxy, traffic=self.traffic)
                 for saved in self.candidate_engine.open_markets():
                     self.known_markets[saved["marketId"]] = LiveMarket(
                         slug=saved["marketId"], condition_id=saved["conditionId"],
@@ -483,7 +486,7 @@ class ResearchPaperMonitor:
                 try:
                     inventory_dir = config.data_dir / "candidates" / "inventory-v1"
                     self.inventory_engine = InventoryEngine(inventory_dir, self.started_us, stop_after_failure=True)
-                    self.inventory_indicators = InventoryIndicators(inventory_dir / "indicators.json")
+                    self.inventory_indicators = InventoryIndicators(inventory_dir / "indicators.json", traffic=self.traffic)
                     self.candidate_feed.closed_bar_observer = self.inventory_indicators.accept_bar
                     from .candidates.batches import PaperBatchManager
                     self.paper_batches = PaperBatchManager(
@@ -500,7 +503,8 @@ class ResearchPaperMonitor:
                     if self.paper_batches.needs_execution_metadata:
                         from .candidates.execution_metadata import ExecutionMetadata
                         self.execution_metadata = ExecutionMetadata(lambda value: self.store.append(
-                            'execution_metadata', dict(type='EXECUTION_METADATA', **value), value['atUs']))
+                            'execution_metadata', dict(type='EXECUTION_METADATA', **value), value['atUs']),
+                            traffic=self.traffic)
                     def observe_closed_bar(bar, received):
                         self.inventory_indicators.accept_bar(bar, received)
                         try:
@@ -723,9 +727,11 @@ class ResearchPaperMonitor:
     async def _inventory_loop(self) -> None:
         """Independent worker; shares books/Spot/official labels, never a new WS."""
         checkpoint_grid = None
+        last_start, last_us, stages = None, None, {}
         while not self.stop_event.is_set():
-            current_us = now_us()
+            started = time.monotonic()
             with self._state_lock:
+                current_us = now_us()
                 market = self.active_market
                 definition = None if market is None else {
                     "marketId": market.market_id, "conditionId": market.condition_id,
@@ -750,20 +756,36 @@ class ResearchPaperMonitor:
                             self._diagnostic_times(diagnostic_books[side], token)
                 labels = dict(self.inventory_settlements)
                 feed = self.candidate_feed.snapshot()
+                # All cohorts observe the same instant, including the metadata.
+                # A refresh during the original worker must not replace it.
+                batch_feed = feed if self.execution_metadata is None else {
+                    **feed, 'executionMetadata': self.execution_metadata.snapshot(definition, current_us)}
             try:
                 if self.candidate_feed.observer_error:
                     raise RuntimeError(self.candidate_feed.observer_error)
                 data = self.inventory_indicators.snapshot()
+                if last_start is not None:
+                    elapsed = round((started - last_start) * 1000, 2)
+                    sample = dict(stages, intervalMs=elapsed, atUs=current_us,
+                                  clockIntervalMs=round((current_us - last_us) / 1000, 2))
+                    prev = self.inventory_timing
+                    self.inventory_timing = dict(last=sample,
+                        slowCount=prev.get('slowCount', 0) + int(elapsed > 300),
+                        lastSlow=sample if elapsed > 300 else prev.get('lastSlow'))
+                last_start, last_us = started, current_us
+                engines = [self.inventory_engine, *(self.paper_batches.engines.values() if self.paper_batches else [])]
                 if self.execution_diagnostics is not None:
                     self.execution_diagnostics.snapshot(definition, diagnostic_books, feed, labels, current_us)
-                    engines = [self.inventory_engine, *(self.paper_batches.engines.values() if self.paper_batches else [])]
                     self.execution_diagnostics.context(engines, definition, diagnostic_books, feed, current_us)
+                    for engine in engines:
+                        engine.loop_sample = self.inventory_timing.get('last')
+                sampled = time.monotonic()
                 await asyncio.to_thread(self.inventory_engine.tick, definition, books, feed, data, labels, current_us)
+                primary = time.monotonic()
                 if self.paper_batches is not None:
-                    batch_feed = feed if self.execution_metadata is None else {
-                        **feed, 'executionMetadata': self.execution_metadata.snapshot(definition, current_us)}
                     await asyncio.to_thread(self.paper_batches.tick, definition, books, batch_feed, data, labels, current_us,
                                             full_books=full_books)
+                batched = time.monotonic()
                 with self._state_lock:
                     for key, label in labels.items():
                         if self.inventory_settlements.get(key) == label:
@@ -772,11 +794,18 @@ class ResearchPaperMonitor:
                 if grid != checkpoint_grid:
                     await asyncio.to_thread(self.inventory_indicators.checkpoint)
                     checkpoint_grid = grid
+                stages = dict(snapshotMs=round((sampled-started)*1000, 2),
+                              inventoryMs=round((primary-sampled)*1000, 2),
+                              batchesMs=round((batched-primary)*1000, 2),
+                              checkpointMs=round((time.monotonic()-batched)*1000, 2),
+                              journalMs=round(sum(e.last_flush_ms for e in engines), 2))
             except Exception as exc:
                 self.inventory_error = f"新增候选已暂停：{type(exc).__name__}: {exc}"
                 self._record_health("ERROR", self.inventory_error)
                 return
-            await asyncio.sleep(.05)
+            # Keep the 50 ms cadence without stacking the whole computation on
+            # top of the sleep. Missed intervals are never replayed.
+            await asyncio.sleep(max(0, .05 - (time.monotonic() - started)))
 
     async def _duration_timer(self, duration_seconds: float) -> None:
         await asyncio.sleep(duration_seconds)
@@ -784,6 +813,7 @@ class ResearchPaperMonitor:
 
     def _get_json(self, url: str) -> Any:
         response = self.session.get(url, proxies=self.proxies, timeout=15)
+        self.traffic.http("GAMMA", response)
         if response.status_code == 404:
             return None
         response.raise_for_status()
@@ -858,7 +888,7 @@ class ResearchPaperMonitor:
         self._connection_receive_sequence = 0
         proxy: str | bool | None = self.config.proxy if self.config.proxy else True
         async with websockets.connect(
-            WSS_URL,
+            WSS_URL, create_connection=self.traffic.websocket("POLYMARKET_CLOB"),
             proxy=proxy,
             open_timeout=15,
             ping_interval=20,
@@ -1616,7 +1646,7 @@ class ResearchPaperMonitor:
     def _write_latest_state(self) -> None:
         started = time.monotonic()
         with self._snapshot_write_lock:
-            state = self.get_state()
+            state = self.get_state(snapshot_writer=True)
             state_dir = self.config.data_dir / "state"
             state_dir.mkdir(parents=True, exist_ok=True)
             target = state_dir / "latest.json"
@@ -1626,10 +1656,10 @@ class ResearchPaperMonitor:
         self.runtime.update(snapshotWriteMs=round((time.monotonic() - started) * 1000, 1), snapshotError=None)
 
     def get_health(self):
-        return dict(status=self.connection_status, lastMessageAtUs=str(self.last_message_us) if self.last_message_us else None,
+        return dict(traffic=self.traffic.snapshot(), status=self.connection_status, lastMessageAtUs=str(self.last_message_us) if self.last_message_us else None,
                     lastError=self.last_error, runtime=self.runtime.snapshot())
 
-    def get_state(self, view="full", source="inventory") -> dict[str, Any]:
+    def get_state(self, view="full", source="inventory", *, snapshot_writer=False) -> dict[str, Any]:
         with self._state_lock:
             market = self.active_market
             market_state: dict[str, Any] | None = None
@@ -1696,6 +1726,7 @@ class ResearchPaperMonitor:
                 "recentSignals": self.recent_signals[-25:],
                 "candidateFeed": (self.candidate_engine.public_state.get("feed", {})
                                   if self.candidate_engine is not None else {}),
+                "inventoryTiming": self.inventory_timing if view in ('full', 'inventory') else {},
                 "candidates": ({**self.candidate_engine.public_state, "runtimeError": self.candidate_error}
                                if self.candidate_engine is not None else {
                                    "enabled": self.config.candidates_enabled,
@@ -1707,8 +1738,10 @@ class ResearchPaperMonitor:
                                          if self.inventory_indicators is not None else {}}
                                        if self.inventory_engine is not None else {
                                            "enabled": False, "runtimeError": self.inventory_error,
-                                       }) if view == "full" or (view == "inventory" and source == "inventory") else {},
-                "paperBatches": (self.paper_batches.state(view=view, source=source) if self.paper_batches is not None else
+                                       }) if view == "full" or (view == "inventory" and (
+                                           source == "inventory" or source.startswith('rank:'))) else {},
+                "paperBatches": (self.paper_batches.state(view=view, source=source, snapshot_writer=snapshot_writer)
+                                 if self.paper_batches is not None else
                                  {"batches": [], "errors": {}, "enabled": False}),
             }
 

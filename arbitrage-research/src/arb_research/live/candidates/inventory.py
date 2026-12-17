@@ -52,6 +52,8 @@ class InventoryEngine:
             self.fingerprint = hashlib.sha256(json.dumps(dict(strategies=list(self.specs.values()),
                 execution=execution_identity), sort_keys=True).encode()).hexdigest()
         self.accounts, self.recent, self.buffer = {}, deque(maxlen=80), []
+        self.last_flush_ms = 0
+        self.last_rejections = {}
         self.probes, self.labels, self.reasons = {}, {}, {}
         self.last_market = None
         self.last_tick = started_us
@@ -88,6 +90,8 @@ class InventoryEngine:
                         self._restore_checkpoint(row)
                     self.first_us = min(self.first_us, row['atUs'])
                     if row['type'] != 'CHECKPOINT':
+                        if 'accountId' in row:
+                            self._remember_rejection(row['type'], row['atUs'], row['accountId'], row)
                         self.recent.append({k: v for k, v in row.items() if k != 'account'})
             for a in self.accounts.values():
                 if not a['registered']:
@@ -113,7 +117,15 @@ class InventoryEngine:
                     window=None, seenTrigger=None, attempted=[], gapPending=False, segmentResetPending=False, weekly={},
                     byOutcome={s: dict(wins=0, losses=0, pnl='0') for s in ('UP', 'DOWN')})
 
+    def _remember_rejection(self, kind, now, key, details):
+        # Only use events already returned by the journal resume index.
+        if kind in ('NO_FILL', 'RESIZE_REJECTED'):
+            self.last_rejections[key] = dict(atUs=now, reason=details.get('reason') or '限价内深度不足',
+                                             side=details.get('side'), rules=details.get('executionRules'))
+
     def _event(self, kind, now, account=None, **details):
+        if account:
+            self._remember_rejection(kind, now, account['id'], details)
         row = dict(type=kind, atUs=now, fingerprint=self.fingerprint, **details)
         row['metadata'] = metadata(account or {}, batch_id=self.batch_id,
                                    definition_version=self.definition_version,
@@ -137,6 +149,7 @@ class InventoryEngine:
     def _flush(self):
         if not self.buffer:
             return
+        started = perf_counter()
         with self.journal.open('ab') as stream:
             for row in self.buffer:
                 encoded = (json.dumps(row, ensure_ascii=False, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
@@ -147,6 +160,7 @@ class InventoryEngine:
             os.fsync(stream.fileno())
         self.buffer.clear()
         self._resume.save()
+        self.last_flush_ms = (perf_counter() - started) * 1000
 
     def _checkpoint(self, now):
         self._event('CHECKPOINT', now, market=self.last_market, probes=self.probes,
@@ -288,12 +302,29 @@ class InventoryEngine:
             emit=lambda kind, **details: self._event(kind, now, a, **details),
             finish_chain=lambda reason: self._finish_chain(a, reason))
 
+    def _explain_probe(self, reason, spec, market, books, feed, data, now):
+        # A diagnostic only. Never mark a probe, re-quote or retry here.
+        if reason != '等待首个1U可成交机会':
+            return reason
+        side, _, _ = direction(spec, market, feed, data, now, self.trail)
+        book = books.get(side)
+        if not fresh(book, now) or not book.get('asks'):
+            return f'{reason} · {side}盘口缺失、陈旧或时间无效'
+        if not book_allowed(spec, book, now):
+            return f'{reason} · {side}卖一不在入场范围'
+        if getattr(self, 'venue_model', None):
+            meta = feed.get('executionMetadata') or {}
+            if meta.get('status') != 'ready':
+                return f'{reason} · 等待有效费率及执行参数'
+        return f'{reason} · {side}限价内深度未通过1U检查'
+
     def tick(self, market, books, feed, data, labels, now):
         with self.lock:
             if self.failure or self.closed:
                 return
             try:
                 started = perf_counter()
+                self.last_flush_ms = 0
                 self.labels.update(labels)
                 if labels:
                     self._event('LABELS_RECEIVED', now, labels=labels)
@@ -329,7 +360,9 @@ class InventoryEngine:
                             if spec['minRemaining'] <= remaining <= spec['maxRemaining']:
                                 self._probe(spec, market, books, feed, data, now)
                     for a in self.accounts.values():
-                        self.reasons[a['id']] = self._decision(a, self.specs[a['rule']], market, books, feed, data, now)
+                        spec = self.specs[a['rule']]
+                        reason = self._decision(a, spec, market, books, feed, data, now)
+                        self.reasons[a['id']] = self._explain_probe(reason, spec, market, books, feed, data, now)
                         diagnostics = getattr(self, 'execution_diagnostics', None)
                         if diagnostics is not None:
                             diagnostics.check(self, a, now, self.reasons[a['id']])
@@ -380,9 +413,15 @@ class InventoryEngine:
 
     def state(self):
         rows = []
+        previous = {a['id']: a for a in getattr(self, 'public_state', {}).get('accounts', ())}
         for a in self.accounts.values():
             r = public_account(a, batch_id=self.batch_id, definition_version=self.definition_version,
-                               stop_after_failure=self.stop_after_failure, label=self.batch_label)
+                               stop_after_failure=self.stop_after_failure, label=self.batch_label,
+                               previous=previous.get(a['id']))
+            recent = self.last_rejections.get(a['id'])
+            persisted = r.get('lastExecutionRejection') or {}
+            if recent and recent['atUs'] >= persisted.get('atUs', 0):
+                r['lastExecutionRejection'] = {**recent, **persisted}
             for key in ('attempted', 'registered', 'seenTrigger'):
                 r.pop(key, None)
             r.setdefault('initialCapital', '2047')

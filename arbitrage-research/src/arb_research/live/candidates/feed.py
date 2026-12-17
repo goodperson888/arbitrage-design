@@ -9,6 +9,7 @@ import time
 import httpx
 import websockets
 
+from ..traffic import DownloadMeter
 from .indicators import Supertrend, MINUTE
 from ...market_clock import market_clock
 
@@ -21,7 +22,8 @@ def clock_us():
 
 
 class BinanceFeed:
-    def __init__(self, data_dir: Path, proxy: str | None):
+    def __init__(self, data_dir: Path, proxy: str | None, *, traffic=None):
+        self.traffic = traffic or DownloadMeter()
         self.path = data_dir / "binance_state.json"
         self.proxy = proxy
         self.trends = {str(n): Supertrend(n) for n in (10, 14)}
@@ -72,6 +74,7 @@ class BinanceFeed:
     async def bootstrap(self):
         async with httpx.AsyncClient(proxy=self.proxy, timeout=15) as client:
             response = await client.get(REST, params={"symbol": "BTCUSDT", "interval": "1m", "limit": 500})
+            self.traffic.http("KLINES", response)
             response.raise_for_status()
             received = clock_us()
             for row in response.json():
@@ -88,6 +91,7 @@ class BinanceFeed:
                 self.status = "warming"
                 await self.bootstrap()
                 async with websockets.connect(WS, proxy=self.proxy or True, open_timeout=15,
+                                              create_connection=self.traffic.websocket("BINANCE"),
                                               ping_interval=20, ping_timeout=20, max_queue=1024) as ws:
                     self.status, self.error = "live", None
                     delay = 1

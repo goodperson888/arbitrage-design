@@ -103,6 +103,7 @@ class DashboardServer:
         self.state_provider = state_provider
         self.view_provider = view_provider
         self.health_provider = health_provider
+        self.traffic_root = data_root
         self.execution_health_provider = execution_health_provider
         self._gate_cache = None
         self._gate_loaded_at = 0
@@ -406,6 +407,14 @@ class DashboardServer:
                     self.send_response(204)
                     self.end_headers()
                     return
+                if url.path == "/api/traffic":
+                    if not self._local_request():
+                        return
+                    from .traffic import traffic_report
+                    paper = (health_provider() or {}).get('traffic') if health_provider else None
+                    report = traffic_report(paper, dashboard.traffic_root)
+                    self._send(json.dumps(report, ensure_ascii=False).encode(), "application/json")
+                    return
                 if url.path == "/api/health":
                     if health_provider is not None:
                         payload = health_provider()
@@ -421,7 +430,7 @@ class DashboardServer:
                         if set(args) - {"view", "source"} or any(len(values) != 1 for values in args.values()):
                             raise ValueError("页面状态仅接受范围和观察批次")
                         view, source = args.get("view", ["full"])[0], args.get("source", ["inventory"])[0]
-                        if len(source) > 160:
+                        if len(source) > (8192 if view == 'inventory' and source.startswith('rank:') else 160):
                             raise ValueError("观察批次无效")
                         state = project_state(view_provider(view, source) if view_provider else provider(), view, source)
                     except (ValueError, KeyError) as exc:
@@ -440,7 +449,7 @@ class DashboardServer:
                     self._send(json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode(), "application/json")
                     return
                 name = "index.html" if self.path in {"/", "/index.html"} else self.path.lstrip("/")
-                if name not in {"index.html", "monitor.css", "monitor.js", "analysis-ui.js", "state-poller.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js", "paper-ui.js", "data-quality.js", "live-comparison.js", "execution-diagnostics.js", "paper-entries.js", "data-hub.js", "data-hub.css", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
+                if name not in {"index.html", "monitor.css", "monitor.js", "analysis-ui.js", "state-poller.js", "traffic.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js", "paper-ui.js", "data-quality.js", "live-comparison.js", "execution-diagnostics.js", "paper-entries.js", "data-hub.js", "data-hub.css", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
                     self.send_error(404)
                     return
                 path = STATIC_DIR / name

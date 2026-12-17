@@ -18,8 +18,11 @@ from ...portable_strategy.features import FeatureState, Trend
 
 
 class InventoryIndicators(FeatureState):
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, traffic=None):
+        self.traffic = traffic
         self.path, self.lock = path, threading.RLock()
+        self.write_lock = threading.Lock()
+        self._snapshot = None
         super().__init__()
         self.warm_frames = set()
         self.status, self.error = 'warming', None
@@ -40,6 +43,7 @@ class InventoryIndicators(FeatureState):
         """Observer called once per closed minute, including REST replay."""
         with self.lock:
             super().accept_bar(bar, received)
+            self._snapshot = None
 
     async def warmup(self, proxy):
         delay = 1
@@ -48,9 +52,12 @@ class InventoryIndicators(FeatureState):
                 async with httpx.AsyncClient(proxy=proxy, timeout=15) as client:
                     for tf, interval in ((5, '5m'), (15, '15m'), (60, '1h')):
                         response = await client.get(REST, params=dict(symbol='BTCUSDT', interval=interval, limit=500))
+                        if self.traffic is not None:
+                            self.traffic.http("KLINES", response)
                         response.raise_for_status()
                         received = clock_us()
                         with self.lock:
+                            self._snapshot = None
                             # A new timeframe must start from the complete REST
                             # prefix, not a few concurrent minute-derived bars.
                             cold = tf not in self.warm_frames
@@ -80,17 +87,21 @@ class InventoryIndicators(FeatureState):
                 delay = min(60, delay * 2)
 
     def checkpoint(self):
-        with self.lock:
-            saved = dict(version=1, trends={f'{tf}:{period}:{factor:g}': t.s for (tf, period, factor), t in self.trends.items()},
-                         rows=self.rows, ema=self.ema, emaState=self.ema_state,
-                         lastEnd=self.last_end, minutes=self.minutes, five=self.five,
-                         warmFrames=sorted(self.warm_frames))
+        # Serialize writers, but never block closed-candle ingestion on disk I/O.
+        with self.write_lock:
+            with self.lock:
+                saved = json.dumps(dict(version=1, trends={f'{tf}:{period}:{factor:g}': t.s for (tf, period, factor), t in self.trends.items()},
+                             rows=self.rows, ema=self.ema, emaState=self.ema_state,
+                             lastEnd=self.last_end, minutes=self.minutes, five=self.five,
+                             warmFrames=sorted(self.warm_frames)), allow_nan=False)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_suffix('.tmp')
-            temporary.write_text(json.dumps(saved, allow_nan=False), encoding='utf-8')
+            temporary.write_text(saved, encoding='utf-8')
             temporary.replace(self.path)
 
     def snapshot(self):
         with self.lock:
-            return dict(status=self.status, error=self.error, rows=deepcopy(self.rows),
-                        ema=deepcopy(self.ema), five=deepcopy(self.five))
+            # Reuse detached, read-only inputs between actual candle updates.
+            if self._snapshot is None:
+                self._snapshot = dict(rows=deepcopy(self.rows), ema=deepcopy(self.ema), five=deepcopy(self.five))
+            return dict(self._snapshot, status=self.status, error=self.error)

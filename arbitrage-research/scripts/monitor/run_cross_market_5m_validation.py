@@ -12,9 +12,10 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from arb_research.live.cross_market_validation import (
     CrossMarketValidationConfig,
-    CrossMarketValidationService,
+    CrossMarketValidationService, run_validation_group,
 )
 from arb_research.runtime_control import shutdown_control
+from arb_research.market_clock import market_clock
 
 
 def parse_args(default_config: Path | None = None) -> argparse.Namespace:
@@ -33,9 +34,9 @@ def parse_args(default_config: Path | None = None) -> argparse.Namespace:
     return parser.parse_args()
 
 
-async def run(args: argparse.Namespace) -> None:
+def validation_config(args: argparse.Namespace) -> CrossMarketValidationConfig:
     raw = json.loads(args.config.read_text())
-    config = CrossMarketValidationConfig(
+    return CrossMarketValidationConfig(
         data_dir=args.data_dir or ROOT / raw["data_dir"],
         market_duration_minutes=int(raw.get("market_duration_minutes", 5)),
         observation_remaining_seconds=tuple(raw["observation_remaining_seconds"]),
@@ -61,6 +62,10 @@ async def run(args: argparse.Namespace) -> None:
         ),
         proxy=args.proxy,
     )
+
+
+async def run(args: argparse.Namespace) -> None:
+    config = validation_config(args)
     service = CrossMarketValidationService(config)
     print(f"Cross-market BTC {config.market_duration_minutes}m validation collector started")
     print(f"Data: {config.data_dir.resolve()}")
@@ -72,6 +77,44 @@ async def run(args: argparse.Namespace) -> None:
     print("Trading: disabled (observation and validation only)")
     async with shutdown_control(service.request_stop, getattr(args, "stop_file", None)):
         await service.run(args.duration_hours * 3600 if args.duration_hours else None)
+
+
+async def run_pair(directory, proxy, stop_files, on_closed):
+    """The Windows launcher owns locks and stop files independently for each period."""
+    services = {}
+    closed = set()
+
+    def stop_all():
+        for service in services:
+            service.request_stop()
+
+    async def watch_stops():
+        while True:
+            for service, name in services.items():
+                if not service.stop_event.is_set() and stop_files[name].exists():
+                    service.request_stop()
+            await asyncio.sleep(.2)
+
+    def finished(service, error):
+        closed.add(service)
+        on_closed(services[service], error)
+
+    try:
+        for name, period, folder in [('cross', 5, 'cross_market_validation'),
+                                     ('cross15', 15, 'cross_market_validation_15m')]:
+            args = argparse.Namespace(config=ROOT / f'configs/research/cross_market_{period}m_validation_v1.json',
+                                      data_dir=directory / folder, proxy=proxy or None, store_raw=False)
+            services[CrossMarketValidationService(validation_config(args))] = name
+        async with shutdown_control(stop_all), market_clock.client(proxy or None) as clock_client:
+            watch = asyncio.create_task(watch_stops())
+            try:
+                await run_validation_group(list(services), clock_client, on_closed=finished)
+            finally:
+                watch.cancel()
+                await asyncio.gather(watch, return_exceptions=True)
+    finally:
+        for service in services.keys() - closed:
+            service.close()
 
 
 def main() -> int:

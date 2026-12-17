@@ -24,13 +24,22 @@
     return `<div class="table-scroll" tabindex="0"><table class="candidate-table"><thead><tr>${head.map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
   }
   function detail(r) {
-    const checks = Object.values(r.checks || {}).sort((a,b)=>a[0]-b[0]);
+    const checks = Object.entries(r.checks || {}).sort((a,b)=>a[1][0]-b[1][0]);
     const signal = r.signal;
     const attempts = r.attempts.map((a,i)=>`<tr><td>${i+1} · ${time(a.decisionUs,true)} · ${esc(a.side)}</td><td>${unit(a.ask)} / ${unit(a.priceCap ?? a.cap)}</td><td>${unit(a.depthAtCapShares,'份')}</td><td>${unit(a.sourceAgeMs,'ms')} / ${unit(a.actualDelayMs,'ms')}</td><td>${a.synced === false ? '未校准' : unit(a.localAheadMs,'ms')}</td><td>${a.status === 'filled' ? `成交均价 ${unit(a.vwap)}` : esc(a.reason || (a.status==='no_fill' ? '未成交' : '等待确认'))}</td></tr>`);
     return `<p>${esc(r.marketId)} · ${r.step == null ? '档位未知' : `第${Number(r.step)+1}档`} · ${r.firstUs ? `首个机会 ${time(r.firstUs,true)}` : '未记录明确机会'} · 市场结果 ${esc(r.winner || '待确认')}</p>
       ${signal ? `<p>信号时卖一 ${unit(signal.ask)} · 盘口年龄 ${unit(signal.sourceAgeMs,'ms')} · 本机时差 ${unit(signal.localAheadMs,'ms')} · 校时${signal.synced ? '正常' : '未确认'}</p>` : ''}
       ${r.attempts[0]?.score != null ? `<p>首次下单时策略分数 ${unit(r.attempts[0].score)}</p>` : ''}
-      ${checks.length ? `<p>各类条件首次出现的时间</p>${checks.map(([us,text,side])=>`<p>${time(us,true)}　${esc(side || '')} ${esc(text)}</p>`).join('')}` : ''}
+      ${checks.length ? `<p>各类条件首次出现的时间（按类别汇总，间隔内可能反复变化）</p>${checks.map(([key,[us,text,side]])=>{
+        const stats = r.checkStats?.[key];
+        return `<p>${time(us,true)}　${esc(side || '')} ${esc(text)}${stats ? ` · 记录${unit(stats[0],'次')}，末次 ${time(stats[1],true)}` : ''}</p>`;
+      }).join('')}` : ''}
+      ${r.attempts.map((a,i)=>{
+        const s=a.loopSample;
+        return (a.barEndUs ? `<p>第${i+1}次决策采用的K线收盘 ${time(a.barEndUs,true)} · 收到 ${a.barReceivedUs ? time(a.barReceivedUs,true) : '未知'}</p>` : '') +
+          (a.plannedDelayMs != null ? `<p>第${i+1}次计划 ${unit(a.plannedDelayMs,'ms')} · 超计划 ${unit(a.schedulerLatenessMs,'ms')} · 盘口接收年龄 ${unit(a.receivedAgeMs,'ms')}${a.sourceAgeMs > 2000 || a.receivedAgeMs > 2000 ? ' · 盘口已超过2秒' : ''}</p>` : '') +
+          (s ? `<p>上轮采样间隔 ${unit(s.intervalMs,'ms')} · 行情与诊断 ${unit(s.snapshotMs,'ms')} · 原81计算 ${unit(s.inventoryMs,'ms')} · 其余批次 ${unit(s.batchesMs,'ms')}（计算中共含账本写盘 ${unit(s.journalMs,'ms')}）· 指标保存等 ${unit(s.checkpointMs,'ms')}</p>` : '');
+      }).join('')}
       ${attempts.length ? table(['尝试 / 决策时间','决策卖一 / 限价','执行时限价内深度','盘口年龄 / 执行延迟','本机时差','结果'],attempts) : '<p>没有已保存的下单尝试。</p>'}`;
   }
   function markup(data) {

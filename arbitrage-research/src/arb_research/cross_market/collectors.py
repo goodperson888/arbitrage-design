@@ -28,10 +28,12 @@ class ReconnectingCollector:
         on_status: StatusCallback,
         *,
         proxy: str | None = None,
+        traffic=None,
     ) -> None:
         self.on_update = on_update
         self.on_status = on_status
         self.proxy = proxy
+        self.connection_factory = traffic.websocket(self.venue) if traffic is not None else None
 
     async def run(self, stop_event: asyncio.Event) -> None:
         if websockets is None:
@@ -132,7 +134,7 @@ class BinanceCollector(ReconnectingCollector):
     async def _connect_url(self, url: str, stop_event: asyncio.Event) -> None:
         proxy: str | bool | None = self.proxy if self.proxy else True
         async with websockets.connect(
-            url, proxy=proxy, ping_interval=20, ping_timeout=20,
+            url, proxy=proxy, create_connection=self.connection_factory, ping_interval=20, ping_timeout=20,
             max_queue=1024, max_size=2 * 1024 * 1024
         ) as websocket:
             await self.on_status(self.venue, "live", None)
@@ -235,7 +237,7 @@ class HyperliquidCollector(ReconnectingCollector):
     async def connect(self, stop_event: asyncio.Event) -> None:
         proxy: str | bool | None = self.proxy if self.proxy else True
         async with websockets.connect(
-            self.URL, proxy=proxy, ping_interval=20, ping_timeout=20,
+            self.URL, proxy=proxy, create_connection=self.connection_factory, ping_interval=20, ping_timeout=20,
             max_queue=1024, max_size=4 * 1024 * 1024
         ) as websocket:
             for subscription in self.SUBSCRIPTIONS:
@@ -363,7 +365,7 @@ class DeribitCollector(ReconnectingCollector):
     async def connect(self, stop_event: asyncio.Event) -> None:
         proxy: str | bool | None = self.proxy if self.proxy else True
         async with websockets.connect(
-            self.URL, proxy=proxy, ping_interval=20, ping_timeout=20,
+            self.URL, proxy=proxy, create_connection=self.connection_factory, ping_interval=20, ping_timeout=20,
             max_queue=1024, max_size=8 * 1024 * 1024
         ) as websocket:
             index = await self._rpc(websocket, "public/get_index_price", {"index_name": "btc_usd"})
@@ -462,7 +464,7 @@ class PolymarketReferenceCollector(ReconnectingCollector):
     async def connect(self, stop_event: asyncio.Event) -> None:
         proxy: str | bool | None = self.proxy if self.proxy else True
         async with websockets.connect(
-            self.URL, proxy=proxy, ping_interval=None,
+            self.URL, proxy=proxy, create_connection=self.connection_factory, ping_interval=None,
             max_queue=1024, max_size=2 * 1024 * 1024
         ) as websocket:
             await websocket.send(json.dumps(self.SUBSCRIPTION))

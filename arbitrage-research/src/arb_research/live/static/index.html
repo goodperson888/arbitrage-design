@@ -17,6 +17,7 @@
     <script src="/inventory-rules.js" defer></script>
     <script src="/state-poller.js" defer></script>
     <script src="/monitor.js" defer></script>
+    <script src="/traffic.js" defer></script>
     <script src="/candidates.js" defer></script>
     <script src="/inventory.js" defer></script>
     <script src="/combinations.js" defer></script>
@@ -49,6 +50,22 @@
     <main id="main" class="dashboard" tabindex="-1">
       <p id="storage-status" class="storage-status">正在检查磁盘余量</p>
       <div id="storage-warning" class="storage-warning" role="alert" hidden></div>
+      <details id="traffic-diagnostics" class="analysis-diagnostics">
+        <summary>行情下载流量</summary>
+        <div class="traffic-panel">
+          <div class="traffic-stats">
+            <div>近 60 秒下载<strong id="traffic-minute">—</strong></div>
+            <div>按近 60 秒折算每小时<strong id="traffic-hour">—</strong></div>
+            <div>各来源本次累计<strong id="traffic-total">—</strong></div>
+          </div>
+          <p id="traffic-status" class="candidate-note" role="status">正在读取当前采集进程…</p>
+          <div class="table-scroll"><table class="traffic-table">
+            <thead><tr><th>行情来源</th><th>采集任务</th><th>近 60 秒</th><th>本次累计</th><th>统计时长</th></tr></thead>
+            <tbody id="traffic-rows"></tbody>
+          </table></div>
+          <p class="candidate-note">每 5 秒更新。只统计有新状态的进程，重启后重新计数。WebSocket 按解压前字节统计，HTTP 仅计响应正文，Gate 按解码后的消息估算。未计上传、校时、加密及代理开销，套餐用量以服务商为准。</p>
+        </div>
+      </details>
       <details id="analysis-diagnostics" class="analysis-diagnostics">
         <summary>系统性能诊断</summary>
         <p id="analysis-runtime" class="candidate-note">正在读取主程序和统计进程状态…</p>
@@ -283,9 +300,9 @@
 
       </div>
       <section id="panel-strategies" class="monitor-pane" role="tabpanel" aria-labelledby="tab-strategies" hidden>
-        <div class="paper-source-intro panel"><h2>选择独立账本来源</h2><p>6个早期候选与81条保留参数分别记录，观察起点和批次各自保留。切换只影响展示，账户收益不会相加。</p></div>
+        <div class="paper-source-intro panel"><h2>纸上策略观察</h2><p>全部策略包括原81条与新方法首批63条。早期6个候选保留独立入口。账户收益分别统计。</p></div>
         <nav class="monitor-tabs paper-source-tabs" role="tablist" aria-label="策略账本来源">
-          <button id="tab-inventory" role="tab" aria-selected="true" aria-controls="panel-inventory" type="button">81条保留参数</button>
+          <button id="tab-inventory" role="tab" aria-selected="true" aria-controls="panel-inventory" type="button">全部策略</button>
           <button id="tab-candidates" role="tab" aria-selected="false" aria-controls="panel-candidates" tabindex="-1" type="button">6个早期候选</button>
         </nav>
       <section id="panel-candidates" class="monitor-pane" role="tabpanel" aria-labelledby="tab-candidates" hidden>
@@ -331,11 +348,12 @@
         </details>
       </section>
       <section id="panel-inventory" class="monitor-pane" role="tabpanel" aria-labelledby="tab-inventory" hidden>
-        <div class="candidate-toolbar inventory-controls"><label>观察批次<select id="inventory-source"><option value="inventory">原81条保留参数 · 旧账本</option></select></label><label>模拟执行观察<select id="inventory-execution" disabled><option value="inventory">原执行模型</option></select></label><p class="candidate-note">观察批次代表一批同时启用的策略；切换仅改变展示。300毫秒与1秒分别记账，可在策略详情中对照。</p></div>
+        <div class="candidate-toolbar inventory-controls"><label>策略批次<select id="inventory-source"><option value="all">全部策略</option></select></label><label>执行方式<select id="inventory-execution"><option value="base">原模拟 · 300毫秒</option></select></label><p class="candidate-note">切换执行方式查看独立排名。展开策略可对照成交、未成交与收益。</p></div>
         <article class="panel candidate-intro">
           <div class="panel-heading"><div><p class="section-label">候选策略 · 分批独立账本</p><h2>共享行情，各自验证</h2></div><span class="mode-badge">仅纸上交易</span></div>
-          <p id="inventory-source-description">80条历史严格筛选参数＋单独标注的4／2条件候选，共81条。每条同时运行固定1U和11级倍投，UP / DOWN共享本策略的资金与进度。这里从启用时开始统计，历史回测收益没有写入新账户。</p>
+          <p id="inventory-source-description">原81条与新方法63条按策略展示。每本账户从启用时独立统计，不回填历史收益。</p>
           <p id="inventory-health" role="status">正在读取新增候选</p>
+          <p id="inventory-outcomes" role="status"></p>
           <p id="inventory-coverage" class="candidate-note">等待覆盖记录</p>
           <div id="inventory-error" class="error-banner" role="alert" hidden></div>
         </article>

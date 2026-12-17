@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import json
 import os
@@ -269,7 +269,13 @@ def worker_exit_witness(directory: Path, name: str):
         yield lambda: True
         return
     with windows_process_witness(pid, birth) as (_, exited):
-        yield exited
+        # A paired worker can finish and unlock one period while the other
+        # continues. Wait for process exit when the last period is stopping.
+        peer = state.get('pairedWith')
+        if peer in ('cross', 'cross15') and service_state(directory, peer).get('boot') == state.get('boot'):
+            yield lambda: exited() or (is_running(directory, peer) and not service_stopping(directory, peer))
+        else:
+            yield exited
 
 
 def command_for(name: str, directory: Path, proxy: str, stop: Path) -> tuple[list[str], Path]:
@@ -324,15 +330,19 @@ def start_one(config: dict, name: str) -> bool:
         return False
     # Check prerequisites before starting a detached worker.
     command_for(name, directory, config.get("proxy", ""), control_dir(directory) / f"{name}.stop")
+    paired = (name == 'cross' and config.get('_pair_cross') and not is_running(directory, 'cross15'))
+    members = ('cross', 'cross15') if paired else (name,)
     stop = control_dir(directory) / f"{name}.stop"
-    stop.unlink(missing_ok=True)
+    for member in members:
+        (control_dir(directory) / f"{member}.stop").unlink(missing_ok=True)
     boot = uuid4().hex
     boot_stop = control_dir(directory) / f'{name}-{boot}.stop'
     ready = control_dir(directory) / f"{name}-{boot}.port"
     starting = control_dir(directory) / f"{name}-{boot}.starting"
     if config.get('_window_session'):
         from console_session import register_worker
-        register_worker(Path(config['_window_session']), name, boot)
+        for member in members:
+            register_worker(Path(config['_window_session']), member, boot)
     logs = directory / "launcher_logs"
     logs.mkdir(parents=True, exist_ok=True)
     log = logs / f"{name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{boot[:8]}.log"
@@ -344,7 +354,7 @@ def start_one(config: dict, name: str) -> bool:
     flags = (subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
     with log.open("ab") as target:
         process = subprocess.Popen([sys.executable, "-X", "utf8", "-u", str(Path(__file__).resolve()),
-                                    "worker", name, "--boot", boot], cwd=str(ROOT), env=env,
+                                    "worker", name, *(["--pair-cross"] if paired else []), "--boot", boot], cwd=str(ROOT), env=env,
                                    stdout=target, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                    creationflags=flags, start_new_session=os.name != "nt")
     timeout = STARTUP_TIMEOUTS.get(name, 25)
@@ -363,12 +373,17 @@ def start_one(config: dict, name: str) -> bool:
                 time.sleep(0.5)
                 if process.poll() is not None:
                     raise RuntimeError(f"{name} 初始化失败，查看日志：{log}")
-                state_path = control_dir(directory) / f"{name}.json"
-                state = service_state(directory, name)
-                if state.get("boot") != boot or stop.exists() or boot_stop.exists():
-                    raise RuntimeError(f"{name} 启动标识变化或收到停止请求；日志：{log}")
-                write_json(state_path, dict(state, status="running",
-                                           readyAt=datetime.now(timezone.utc).isoformat()))
+                for member in members:
+                    state_path = control_dir(directory) / f"{member}.json"
+                    state = service_state(directory, member)
+                    if (state.get("boot") != boot or state.get('status') == 'stopped'
+                            or service_stopping(directory, member) or not is_running(directory, member)):
+                        for sibling in members:
+                            request_service_stop(directory, sibling, '启动未完成，停止本次采集', expected_boot=boot)
+                        raise RuntimeError(f"{member} 启动标识变化或收到停止请求；日志：{log}")
+                    if not paired:
+                        write_json(state_path, dict(state, status="running",
+                                                   readyAt=datetime.now(timezone.utc).isoformat()))
                 break
             try:
                 if not progress_opened and config.get('_open_startup') and starting.exists():
@@ -399,6 +414,8 @@ def start_one(config: dict, name: str) -> bool:
     else:
         reason = f"启动等候超过{timeout}秒，网页或进程未通过就绪检查"
         request_service_stop(directory, name, reason)
+        if paired:
+            request_service_stop(directory, 'cross15', reason, expected_boot=boot)
         with log.open("a", encoding="utf-8") as target:
             target.write(f"\n[启动器] {reason}；已请求正常停止，未修改账本。\n")
         raise RuntimeError(f"{name} {reason}，已请求正常停止；日志：{log}")
@@ -424,6 +441,50 @@ def stop_one(directory: Path, name: str, timeout: float = 60, *, expected_boot: 
             time.sleep(0.2)
     print(f"{name} 仍在收尾；已请求停止，未强制终止。稍后再检查状态。")
     return False
+
+
+def paired_worker(config: dict, boot: str) -> int:
+    """One public feed process with two separately releasable writer locks."""
+    import asyncio
+    directory = Path(config['data_root'])
+    control = control_dir(directory)
+    names = ('cross', 'cross15')
+    stops = {name: control / f'{name}-{boot}.stop' for name in names}
+    states = {}
+    with ExitStack() as stack:
+        locks = {name: stack.enter_context(exclusive_lock(control / f'{name}.lock')) for name in names}
+
+        def finished(name, error):
+            state = states.pop(name)
+            reason = str(error) if error else stop_reason(directory, name, boot) or '程序正常返回'
+            state.update(status='stopped', stoppedAt=datetime.now(timezone.utc).isoformat(),
+                         exitCode=int(error is not None), stopReason=reason)
+            write_json(control / f'{name}.json', state)
+            locks[name].close()
+            print(f'[启动器] {name} 已停止，{reason}', flush=True)
+
+        failure = None
+        try:
+            with windows_process_witness(os.getpid()) as (birth, _):
+                for name, peer in (names, names[::-1]):
+                    state = dict(service=name, pid=os.getpid(), boot=boot, pairedWith=peer,
+                                 startedAt=datetime.now(timezone.utc).isoformat(), status='running',
+                                 logFile=os.environ.get('ARB_WORKER_LOG', ''))
+                    if birth is not None:
+                        state['processCreatedTicks'] = birth
+                    states[name] = state
+                    write_json(control / f'{name}.json', state)
+            sys.path.insert(0, str(ROOT / 'arbitrage-research/scripts/monitor'))
+            from run_cross_market_5m_validation import run_pair
+            print('[启动器] 5分钟和15分钟验证共用外部行情，分别保存数据。', flush=True)
+            asyncio.run(run_pair(directory, config.get('proxy'), stops, finished))
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            for name in list(states):
+                finished(name, failure)
+    return 0
 
 
 def worker(config: dict, name: str, boot: str) -> int:
@@ -529,6 +590,7 @@ def main() -> int:
     parser.add_argument("action", choices=("launch", "configure", "start", "stop", "status", "doctor", "open", "worker", "audit-data", "watch-window"))
     parser.add_argument("service", nargs="?", choices=SERVICES + ("all",), default="all")
     parser.add_argument("--boot", default="")
+    parser.add_argument("--pair-cross", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--session", type=Path)
     parser.add_argument('--window', action='store_true', help='Keep this console as owner of newly started workers')
     parser.add_argument("--output-dir", type=Path, help="New directory for an offline paper audit report")
@@ -576,6 +638,8 @@ def main() -> int:
                 config['_window_session'] = str(window.path)
             args.action = "start"
         if args.action == "worker":
+            if args.service == 'cross' and args.pair_cross:
+                return paired_worker(config, args.boot)
             return worker(config, args.service, args.boot)
         if args.action == "status":
             status(config)
@@ -595,6 +659,14 @@ def main() -> int:
             names = (COLLECTORS if args.action == "start" else SERVICES) if args.service == "all" else (args.service,)
             if args.action == "start":
                 with manager_lock(directory):
+                    config['_pair_cross'] = args.service == 'all'
+                    if launching and args.service == 'paper':
+                        other = [name for name in COLLECTORS if name != 'paper' and is_running(directory, name)]
+                        if other:
+                            print(f"提示：{', '.join(other)} 仍在采集并消耗流量。本次不会关闭已有任务。"
+                                  '如需切换为仅纸上模式，先运行停止.cmd，再运行仅开启纸上策略.cmd。', flush=True)
+                        else:
+                            print('仅开启纸上策略，跨市场验证与 Gate 监控不会启动。', flush=True)
                     cancelled = control_dir(directory) / "startup.cancel"
                     cancelled.unlink(missing_ok=True)
                     for name in names:

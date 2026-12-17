@@ -256,3 +256,68 @@ def test_windows_witness_waits_for_exact_process_and_rejects_wrong_birth():
             assert exited()
     finally:
         process.wait(timeout=10)
+
+
+def test_paper_only_shortcut_and_default_launch_are_distinct(tmp_path, monkeypatch):
+    assert b'launch paper --window' in (ROOT / '仅开启纸上策略.cmd').read_bytes()
+    settings = tmp_path / 'settings.json'
+    manager.write_json(settings, dict(data_root=str(tmp_path / 'data'), proxy=''))
+    monkeypatch.setenv('ARB_SETTINGS_FILE', str(settings))
+    monkeypatch.setattr(manager, 'status', lambda config: None)
+    started = []
+    monkeypatch.setattr(manager, 'start_one', lambda config, name: started.append((name, config['_pair_cross'])) or True)
+    monkeypatch.setattr(sys, 'argv', ['manager', 'launch', 'paper'])
+    assert manager.main() == 0
+    assert started == [('paper', False)]
+    started.clear()
+    monkeypatch.setattr(sys, 'argv', ['manager', 'launch'])
+    assert manager.main() == 0
+    assert started == [(name, True) for name in manager.COLLECTORS]
+
+
+def test_paired_worker_keeps_sibling_alive_and_closes_each_writer(tmp_path, monkeypatch):
+    import asyncio
+    from arb_research.live import cross_market_validation as cross
+    from arb_research.cross_market.collectors import ReconnectingCollector
+    started = []
+    async def idle(*args, **kwargs):
+        await asyncio.Event().wait()
+    async def sync(*args, **kwargs):
+        return True
+    async def collector(self, stop_event):
+        started.append(self.venue)
+        await stop_event.wait()
+    monkeypatch.setattr(ReconnectingCollector, 'run', collector)
+    monkeypatch.setattr(cross.market_clock, 'synchronize', sync)
+    monkeypatch.setattr(cross.market_clock, 'maintain', idle)
+    for name in ('_market_loop', '_polymarket_book_loop', '_settlement_loop'):
+        monkeypatch.setattr(cross.CrossMarketValidationService, name, idle)
+    original = cross.CrossMarketValidationService._run_local
+    events = []
+    async def verify_stop(self, duration):
+        if self.config.market_duration_minutes == 5:
+            manager.request_service_stop(tmp_path, 'cross', 'simulated individual stop')
+        else:
+            for _ in range(100):
+                if not manager.is_running(tmp_path, 'cross'):
+                    break
+                await asyncio.sleep(.01)
+            events.append((manager.is_running(tmp_path, 'cross'), manager.is_running(tmp_path, 'cross15')))
+            manager.request_service_stop(tmp_path, 'cross15', 'done')
+        await asyncio.wait_for(original(self, duration), 3)
+    monkeypatch.setattr(cross.CrossMarketValidationService, '_run_local', verify_stop)
+    original_path = list(sys.path)
+    try:
+        assert manager.paired_worker(dict(data_root=str(tmp_path)), 'f'*32) == 0
+    finally:
+        sys.path[:] = original_path
+    assert len(set(started)) == len(started) == 5
+    assert events == [(False, True)]
+    assert manager.service_state(tmp_path, 'cross')['stopReason'] == 'simulated individual stop'
+    assert manager.service_state(tmp_path, 'cross15')['stopReason'] == 'done'
+    for name, folder, period in [('cross', 'cross_market_validation', 5), ('cross15', 'cross_market_validation_15m', 15)]:
+        assert not manager.is_running(tmp_path, name)
+        state = json.loads((tmp_path / folder / 'state/latest.json').read_text())
+        assert state['service']['status'] == 'stopped'
+        assert state['config']['market_duration_minutes'] == period
+        assert state['config']['polymarket_book_enabled'] == (period == 15)

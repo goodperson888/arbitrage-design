@@ -33,8 +33,15 @@ def metadata(account: dict, *, batch_id: str, definition_version: str,
 
 
 def public_account(account: dict, *, batch_id: str, definition_version: str,
-                   stop_after_failure: bool, label: str | None = None) -> dict:
-    result = deepcopy(account)
+                   stop_after_failure: bool, label: str | None = None, previous=None) -> dict:
+    # Published snapshots are read-only. Reuse an equal, already detached JSON
+    # subtree (especially a held position and its order evidence). Never share
+    # mutable objects with the writer, including in-place retry updates.
+    result = account.copy()
+    for key, value in account.items():
+        if isinstance(value, (dict, list)):
+            old = previous.get(key) if previous else None
+            result[key] = old if old == value else deepcopy(value)
     result.update(metadata(account, batch_id=batch_id, definition_version=definition_version,
                            stop_after_failure=stop_after_failure, label=label))
     result.setdefault("failureStopped", False)

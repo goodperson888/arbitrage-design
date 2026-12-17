@@ -34,7 +34,8 @@ def parse_metadata(market, raw, books, now):
 
 
 class ExecutionMetadata:
-    def __init__(self, observer=None):
+    def __init__(self, observer=None, *, traffic=None):
+        self.traffic = traffic
         self.lock = threading.Lock()
         self.value = None
         self.generation = 0
@@ -63,7 +64,14 @@ class ExecutionMetadata:
             generation = self.generation
         urls = [CLOB + '/clob-markets/' + market['conditionId']]
         urls.extend(CLOB + '/book?token_id=' + str(token) for token in market['tokenByOutcome'].values())
-        responses = await asyncio.gather(*(client.get(url) for url in urls))
+
+        async def fetch(url):
+            response = await client.get(url)
+            if self.traffic is not None:
+                self.traffic.http('EXECUTION', response)
+            return response
+
+        responses = await asyncio.gather(*(fetch(url) for url in urls))
         for response in responses:
             response.raise_for_status()
         books = {side: response.json() for side, response in zip(market['tokenByOutcome'], responses[1:])}

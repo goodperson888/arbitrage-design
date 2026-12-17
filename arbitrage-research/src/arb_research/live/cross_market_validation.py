@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import asdict, dataclass
 from decimal import Decimal
+from functools import partial
 import json
 from pathlib import Path
 import threading
@@ -22,6 +23,7 @@ from ..cross_market.collectors import (
 from ..cross_market.state import CrossMarketState
 from ..market_clock import market_clock
 from ..experiments.orderbook_depth import BookLevel, consume_asks, consume_bids
+from .traffic import DownloadMeter
 from .strategy_monitor import (
     GAMMA_URL,
     WSS_URL,
@@ -71,6 +73,10 @@ class CrossMarketValidationService:
 
     def __init__(self, config: CrossMarketValidationConfig) -> None:
         self.config = config
+        self.traffic = DownloadMeter()
+        self.shared_traffic = None
+        self.local_error = None
+        self._market_check_us = 0
         self.store = PartitionedNDJSONStore(
             config.data_dir,
             compressed_streams=(
@@ -270,6 +276,7 @@ class CrossMarketValidationService:
 
     def _get_json(self, url: str) -> Any:
         response = self.session.get(url, proxies=self.proxies, timeout=15)
+        self.traffic.http("GAMMA", response)
         if response.status_code == 404:
             return None
         response.raise_for_status()
@@ -309,10 +316,22 @@ class CrossMarketValidationService:
         }, received_us)
         self.recorded_market_definitions.add(market.market_id)
 
+    async def _market_for_observation(self) -> LiveMarket | None:
+        # Recheck the definition once per minute. Never cache a miss, cross a
+        # market boundary or reuse this result for authoritative settlement.
+        current = now_us()
+        market = self.active_market
+        if (market and market.start_us <= current < market.end_us
+                and 0 <= current - self._market_check_us < 60_000_000):
+            return market
+        market = await self._discover_current_market()
+        self._market_check_us = current if market else 0
+        return market
+
     async def _market_loop(self) -> None:
         while not self.stop_event.is_set():
             try:
-                market = await self._discover_current_market()
+                market = await self._market_for_observation()
                 if market:
                     self.active_market = market
                     self._record_market(market)
@@ -615,7 +634,7 @@ class CrossMarketValidationService:
             self.last_polymarket_snapshot_us = 0
         proxy: str | bool | None = self.config.proxy if self.config.proxy else True
         async with websockets.connect(
-            WSS_URL,
+            WSS_URL, create_connection=self.traffic.websocket("POLYMARKET_CLOB"),
             proxy=proxy,
             open_timeout=15,
             ping_interval=20,
@@ -744,25 +763,11 @@ class CrossMarketValidationService:
             await self._run_with_clock(clock_client, duration_seconds)
 
     async def _run_with_clock(self, clock_client, duration_seconds: float | None) -> None:
-        await market_clock.synchronize(client=clock_client)
-        collectors = (
-            BinanceCollector(self._on_update, self._on_status, proxy=self.config.proxy),
-            BinanceFuturesCollector(self._on_update, self._on_status, proxy=self.config.proxy),
-            HyperliquidCollector(self._on_update, self._on_status, proxy=self.config.proxy),
-            DeribitCollector(
-                self._on_update, self._on_status, proxy=self.config.proxy,
-                option_strikes_each_side=self.config.option_strikes_each_side,
-            ),
-            PolymarketReferenceCollector(
-                self._on_update, self._on_status, proxy=self.config.proxy
-            ),
-        )
-        tasks = [asyncio.create_task(item.run(self.stop_event)) for item in collectors]
-        tasks.extend([
-            asyncio.create_task(market_clock.maintain(self.config.proxy, client=clock_client)),
-            asyncio.create_task(self._market_loop()), asyncio.create_task(self._snapshot_loop()),
-            asyncio.create_task(self._settlement_loop()), asyncio.create_task(self._state_writer_loop()),
-        ])
+        await run_validation_group([self], clock_client, duration_seconds)
+
+    async def _run_local(self, duration_seconds: float | None) -> None:
+        tasks = [asyncio.create_task(self._market_loop()), asyncio.create_task(self._snapshot_loop()),
+                 asyncio.create_task(self._settlement_loop()), asyncio.create_task(self._state_writer_loop())]
         if self.config.polymarket_book_enabled:
             tasks.append(asyncio.create_task(self._polymarket_book_loop()))
         if duration_seconds:
@@ -773,8 +778,11 @@ class CrossMarketValidationService:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            self._write_state()
-            self.close()
+            self.request_stop()
+            try:
+                self._write_state()
+            finally:
+                self.close()
 
     def get_state(self) -> dict[str, Any]:
         current_us = now_us()
@@ -796,6 +804,8 @@ class CrossMarketValidationService:
                 "paperOnly": True, "placesOrders": False,
                 "clock": market_clock.snapshot(),
             },
+            "traffic": dict(self.traffic.snapshot(), shared=(
+                self.shared_traffic.snapshot() if self.shared_traffic is not None else None)),
             "sources": dict(self.statuses), "config": self.config.to_public_dict(),
             "market": {
                 "marketId": market.market_id, "startUs": str(market.start_us),
@@ -808,3 +818,80 @@ class CrossMarketValidationService:
             "lastFeature": self.last_feature,
             "latestPolymarketSnapshot": self.last_polymarket_snapshot,
         }
+
+
+def validation_collectors(services):
+    """Share only identical subscriptions. No second clock or timestamp rewrite."""
+    shared = DownloadMeter()
+    collectors = []
+    for cls in (BinanceCollector, BinanceFuturesCollector, HyperliquidCollector,
+                DeribitCollector, PolymarketReferenceCollector):
+        groups = {}
+        for service in services:
+            strikes = service.config.option_strikes_each_side if cls is DeribitCollector else None
+            groups.setdefault((service.config.proxy, strikes), []).append(service)
+        for (proxy, strikes), targets in groups.items():
+            traffic = targets[0].traffic
+            if len(targets) > 1:
+                traffic = shared
+                for target in targets:
+                    target.shared_traffic = shared
+
+            async def dispatch(method, *args, targets=targets):
+                # Normalizers and state readers treat their inputs as read-only.
+                for target in targets:
+                    if target.stop_event.is_set():
+                        continue
+                    try:
+                        await getattr(target, method)(*args)
+                    except OSError as exc:
+                        # A failed local writer must not interrupt its sibling's stream.
+                        # Feed or parser errors still follow the collector's reconnect path.
+                        target.local_error = exc
+                        target.request_stop()
+
+            options = {} if strikes is None else dict(option_strikes_each_side=strikes)
+            collector = cls(partial(dispatch, '_on_update'), partial(dispatch, '_on_status'),
+                            proxy=proxy, traffic=traffic, **options)
+            collectors.append((collector, targets))
+    return collectors
+
+
+async def run_validation_group(services, clock_client, duration_seconds=None, on_closed=None):
+    """One event loop for public feeds, separate lifecycle and stores per period."""
+    stop = asyncio.Event()
+    tasks = []
+    subscriptions = []
+
+    async def local(service):
+        error = None
+        try:
+            await service._run_local(duration_seconds)
+            if service.local_error is not None:
+                raise service.local_error
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            for task, targets in subscriptions:
+                if all(t.stop_event.is_set() for t in targets):
+                    task.cancel()
+            if on_closed:
+                on_closed(service, error)
+
+    try:
+        await market_clock.synchronize(client=clock_client)
+        tasks.append(asyncio.create_task(market_clock.maintain(services[0].config.proxy, client=clock_client)))
+        for collector, targets in validation_collectors(services):
+            task = asyncio.create_task(collector.run(stop))
+            subscriptions.append((task, targets))
+            tasks.append(task)
+        results = await asyncio.gather(*(local(s) for s in services), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+    finally:
+        stop.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

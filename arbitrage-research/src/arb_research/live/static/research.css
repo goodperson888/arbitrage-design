@@ -253,3 +253,34 @@
   .quality-audit-form input { font-size: 16px; }
   .quality-facts { grid-template-columns: minmax(0, 1fr); }
 }
+
+#inventory-coverage { white-space: pre-line; }
+#inventory-outcomes { color: var(--color-foreground); font-variant-numeric: tabular-nums; }
+#inventory-filters label[hidden] { display: none; }
+.execution-comparison { margin-block: 12px 20px; }
+.execution-comparison h4 { margin: 0; }
+.execution-comparison td:last-child { white-space: normal; min-width: 230px; max-width: 390px; overflow-wrap: anywhere; }
+
+.traffic-panel { font-variant-numeric: tabular-nums; padding: 16px; border: 1px solid var(--color-border); border-radius: 12px; background: var(--color-surface); }
+.traffic-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; }
+.traffic-stats > div { background: var(--color-surface-raised); border-radius: 8px; padding: 12px 16px; }
+.traffic-stats strong { display: block; margin-top: 6px; font-size: 19px; color: var(--color-foreground); }
+.traffic-table { min-width: 670px; width: 100%; }
+.traffic-table td span { display: inline-block; color: var(--color-primary); min-width: 48px; text-align: right; }
+.traffic-table :is(th, td) { font-size: 12px; }
+.traffic-table tbody th { color: var(--color-foreground); }
+@media (max-width: 760px) {
+  .traffic-panel .traffic-table { display: block; min-width: 0; }
+  .traffic-table thead { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden; }
+  .traffic-table tbody { display: block; }
+  .traffic-table tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 8px; padding: 10px 0; border-top: 1px solid var(--color-border); }
+  .traffic-panel .traffic-table tbody :is(td, th) { min-width: 0; padding: 0; border: 0; overflow-wrap: anywhere; }
+  .traffic-table tbody td:nth-child(2) { grid-row: 2; text-align: left; }
+  .traffic-table tbody td:nth-child(3) { grid-area: 1 / 2; color: var(--color-foreground); }
+  .traffic-table tbody td:nth-child(4)::before { content: "累计 "; }
+  .traffic-table tbody td:last-child { grid-column: 1 / -1; color: var(--color-muted-text); }
+  .traffic-table tbody td:last-child:not([colspan])::before { content: "统计时长 "; }
+  .traffic-table td span { min-width: 34px; }
+}
+.traffic-panel .candidate-note { margin: 12px 0; }
+.traffic-panel .candidate-note:last-child { margin-bottom: 0; }

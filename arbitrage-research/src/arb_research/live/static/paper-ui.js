@@ -49,7 +49,7 @@
       <label>11档失败轮<select id="${prefix}-failures" data-paper-filter><option value="none">无失败（默认）</option><option value="all">全部，含失败</option><option value="has">有失败</option></select></label>
       <label>账户状态<select id="${prefix}-balance" data-paper-filter><option value="active">观察中（默认）</option><option value="all">全部状态</option><option value="historical_failure">旧账曾失败仍观察</option><option value="failure_stopped">11档失败停止</option><option value="insufficient_balance">余额不足停止</option><option value="depleted">余额耗尽</option></select></label>
       ${input("streak", prefix === "combination" ? "单腿最大连亏 ≤" : "最长连亏上限", "1")}
-      <label>观察批次<select id="${prefix}-batch" data-paper-filter><option value="">全部批次</option></select></label>
+      <label ${prefix === 'inventory' ? 'hidden' : ''}>观察批次<select id="${prefix}-batch" data-paper-filter><option value="">全部批次</option></select></label>
       <button type="button" data-paper-reset="${prefix}">清空条件 · 查看全部</button>
       </div><p id="${prefix}-filter-status" class="candidate-note" role="status">默认观察中、无11档失败；可随时查看全部。固定1U没有11档失败概念。</p></details>`;
   }
@@ -63,7 +63,7 @@
     addNumber("days", "observationDays", "gte"); addNumber("streak", "maxLossStreak", "lte");
     if (!fixed && get("failures").value !== "all") filters.push({ field: "failures", op: get("failures").value === "has" ? "gte" : "eq", value: get("failures").value === "has" ? 1 : 0 });
     if (get("balance").value !== "all") filters.push({ field: "balanceStatus", op: "eq", value: get("balance").value });
-    if (get("batch").value) filters.push({ field: "batchId", op: "eq", value: get("batch").value });
+    if (prefix !== 'inventory' && get("batch").value) filters.push({ field: "batchId", op: "eq", value: get("batch").value });
     return filters;
   }
 
@@ -80,7 +80,8 @@
       container.querySelectorAll("input").forEach((input) => { input.value = ""; });
       for (const id of ["failures", "balance"]) document.getElementById(`${prefix}-${id}`).value = "all";
       document.getElementById(`${prefix}-batch`).value = "";
-      onChange();
+      if (prefix === 'inventory') document.getElementById('inventory-search').value = '';
+      onChange('reset');
     });
   }
 

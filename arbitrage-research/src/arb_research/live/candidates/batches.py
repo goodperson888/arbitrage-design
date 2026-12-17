@@ -311,7 +311,25 @@ class PaperBatchManager:
                      executionDelayMs=getattr(engine, "execution_delay_ms", 300))
                 for key, engine in self.engines.items()]
 
-    def state(self, view="full", source="inventory"):
+    def state(self, view="full", source="inventory", *, snapshot_writer=False):
+        if snapshot_writer:
+            # The disk snapshot only serializes published rows. Copy headers
+            # here, not thousands of nested positions under the market lock.
+            return dict(batches=[dict(e.public_state) for e in self.engines.values()],
+                        errors=dict(self.errors), enabled=bool(self.engines),
+                        historyReplay=False, sharedObservations=True)
+        if view == 'inventory' and source.startswith('rank:'):
+            # Capture references under the monitor lock. project_state trims
+            # them after releasing it. Keep failed definitions visible too.
+            rows = [engine.public_state for engine in self.engines.values()]
+            for definition in self.definitions:
+                key = definition['batchId']
+                if key not in self.engines:
+                    rows.append(dict({k: v for k, v in definition.items() if k in BATCH_METADATA},
+                                     newFamily=definition.get('catalog') == 'new-methods-v1',
+                                     enabled=False, failure=self.errors.get(key, '批次启动失败')))
+            return dict(batches=rows, errors=dict(self.errors), enabled=bool(self.engines),
+                        historyReplay=False, sharedObservations=True)
         selected = self.engines.get(source)
         group = selected.public_state.get("executionGroupId") if selected is not None else None
         opportunity = selected.public_state.get('opportunityGroup') if selected is not None else None

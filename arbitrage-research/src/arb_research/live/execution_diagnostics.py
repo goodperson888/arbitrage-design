@@ -130,6 +130,10 @@ class PaperExecutionDiagnostics:
         if len(self.current) > 8192:
             self.current.popitem(last=False)
         self.observer.record(row)
+        if kind in ('no_fill', 'filled') and evidence:
+            evidence = dict(evidence, plannedDelayMs=getattr(engine, 'execution_delay_ms', 300))
+            if evidence.get('schedulerLatenessMs', 0) > 1000:
+                evidence['loopSample'] = getattr(engine, 'loop_sample', None)
         engine.entry_trace.event(account, row, pending, evidence, context)
 
     def check(self, engine, account, now, reason, side=None):

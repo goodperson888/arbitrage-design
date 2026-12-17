@@ -11,6 +11,52 @@ BATCH_METADATA = ("batchId", "label", "executionDelayMs", "executionGroupId", "d
                   "retryPolicy", "retryPolicyLabel", "retryIdentity", "opportunityGroup")
 
 
+def execution_method(batch):
+    if batch.get('executionProfile'):
+        return batch.get('retryPolicy') or 'fok'
+    return 'slow' if batch.get('executionDelayMs') == 1000 else 'base'
+
+
+def _ranking(batch, method, sizing, expanded):
+    """Project published snapshots. No journal, analytics or raw book reads."""
+    selected = execution_method(batch) == method
+    result = {k: v for k, v in batch.items() if k in BATCH_METADATA or k in (
+        'groups', 'coverage', 'firstRecordedUs', 'indicators', 'featureCoverage', 'newFamily')}
+    if 'accounts' not in batch:
+        return result
+    rows, detailed = [], set()
+    for a in batch['accounts']:
+        if a['sizing'] != sizing:
+            continue
+        if a['rule'] in expanded:
+            if selected:
+                rows.append(a)
+                detailed.add(a['id'])
+            else:
+                rows.append({k: a[k] for k in ('rule', 'sizing', 'startedUs', 'fills', 'wins', 'losses',
+                    'pnl', 'maxDrawdown', 'maxLossStreak', 'noFills', 'lastExecutionRejection',
+                    'rejectionCounts', 'retryStats', 'reason') if k in a})
+        elif selected:
+            row = {k: a[k] for k in ('id', 'rule', 'name', 'group', 'sizing', 'startedUs', 'initialCapital',
+                'capLossCycles', 'cash', 'stopped', 'failureStopped', 'fills', 'wins', 'losses', 'winRate',
+                'pnl', 'completedPnl', 'completedRounds', 'gapPnl', 'unfinishedPnl', 'maxDrawdown',
+                'maxSegmentLossStreak', 'maxLossStreak', 'nextBudget', 'maxBudget', 'noFills', 'reason',
+                'rejectionCounts', 'lastExecutionRejection', 'retryStats') if k in a}
+            row['pending'] = bool(a.get('pending'))
+            if a.get('position'):
+                row['position'] = {k: a['position'].get(k) for k in ('side', 'cost')}
+            rows.append(row)
+    if selected:
+        result['accounts'] = rows
+        result['definitions'] = [d if d['id'] in expanded else {k: d[k] for k in (
+            'id', 'group', 'classification', 'askMin', 'askMax', 'minRemaining', 'maxRemaining') if k in d}
+            for d in batch.get('definitions', ())]
+        result['recentEvents'] = [e for e in batch.get('recentEvents', ()) if e.get('accountId') in detailed]
+    elif rows:
+        result['comparisonAccounts'] = rows
+    return result
+
+
 def project_state(state, view="overview", source="inventory"):
     if view not in VIEWS:
         raise ValueError("不支持的页面状态范围")
@@ -25,7 +71,15 @@ def project_state(state, view="overview", source="inventory"):
     if view == "candidates":
         result["candidates"] = state.get("candidates", {})
     elif view == "inventory":
-        if source == "inventory":
+        if source.startswith('rank:'):
+            _, method, sizing, rules = source.split(':', 3)
+            if method not in ('base', 'slow', 'fok', 'continuous', 'resume') or sizing not in ('fixed', 'martin11'):
+                raise ValueError('无效的执行方式或金额模式')
+            expanded = set(rules.split(',')) if rules else set()
+            result['candidateInventory'] = _ranking(state.get('candidateInventory', {}), method, sizing, expanded)
+            result['paperBatches']['batches'] = [_ranking(b, method, sizing, expanded)
+                                                  for b in batches.get('batches', ())]
+        elif source == "inventory":
             result["candidateInventory"] = state.get("candidateInventory", {})
         else:
             for index, batch in enumerate(batches.get("batches", [])):

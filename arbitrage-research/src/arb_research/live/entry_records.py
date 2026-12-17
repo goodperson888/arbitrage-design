@@ -88,7 +88,9 @@ class EntryTrace:
         if not self.market or not reason:
             return
         old = self.rows.get(a['id'])
-        if (old and old.get('filled')) or self.last_checks.get(a['id']) == reason:
+        if old and old.get('filled'):
+            return
+        if self.last_checks.get(a['id']) == reason and not (old and old.get('checks')):
             return
         self.last_checks[a['id']] = reason
         if reason.startswith(('等待剩余', '等待入场时间', '等待本场固定', '等待本场连续', '本场已',
@@ -104,6 +106,11 @@ class EntryTrace:
         checks = r.setdefault('checks', {})
         if group not in checks:
             checks[group] = [now, reason[:180], side]
+        # Bounded by category, regardless of how often conditions change. A
+        # first observation alone says nothing about the next several minutes.
+        stats = r.setdefault('checkStats', {}).setdefault(group, [0, None])
+        if stats[1] != now:
+            stats[:] = [stats[0]+1, now]
             self.dirty = True
 
     def event(self, account, row, pending, evidence, context):
@@ -122,6 +129,9 @@ class EntryTrace:
             key = str(row['decisionUs']) if kind in ('attempt', 'no_fill', 'filled') else 'signal'
             detail = r.setdefault('details', {}).setdefault(key, {})
             features = pending.get('features') or {}
+            indicator = features.get('indicator') or {}
+            if indicator.get('barEndUs'):
+                detail.update(barEndUs=indicator['barEndUs'], barReceivedUs=indicator.get('receivedUs'))
             observed = key == 'signal' or (kind == 'attempt' and row['decisionUs'] == row['atUs'])
             for name, value in dict(ask=row.get('referenceAsk') if observed else None,
                     cap=pending.get('cap'), score=features.get('score'), synced=row.get('clockSynced')).items():
@@ -134,7 +144,8 @@ class EntryTrace:
                 if context.get('localAheadMs') is not None:
                     detail.setdefault('localAheadMs', context['localAheadMs'])
             if evidence:
-                for name in ('depthAtCapShares', 'sourceAgeMs', 'receivedAgeMs', 'actualDelayMs', 'priceCap'):
+                for name in ('depthAtCapShares', 'sourceAgeMs', 'receivedAgeMs', 'actualDelayMs', 'priceCap',
+                             'schedulerLatenessMs', 'plannedDelayMs', 'loopSample'):
                     if evidence.get(name) is not None:
                         detail[name] = evidence[name]
                 offset = (evidence.get('timeSync') or {}).get('localAheadMs')
@@ -158,6 +169,9 @@ def _read_day(db, source, account, start, end):
         for key, check in r.pop('checks', {}).items():
             item.setdefault('checks', {}).setdefault(key, check)
         item.setdefault('checks', {})
+        for key, (count, last) in r.pop('checkStats', {}).items():
+            stats = item.setdefault('checkStats', {}).setdefault(key, [0, 0])
+            stats[:] = [stats[0]+count, max(stats[1], last)]
         if item.get('firstUs'):
             r.pop('firstUs', None)
         item.update(r)

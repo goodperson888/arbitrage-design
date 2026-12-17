@@ -109,7 +109,7 @@ def prepare(levels, budget, strategy_cap, rules):
     if amount <= 0 or shares <= 0 or amount >= shares * (cap + D('.0001')):
         raise OrderRejected('encoding_precision', 'V2订单取整后不能保持价格保护')
     if shares < number(rules['minShares']):
-        raise OrderRejected('minimum_shares', f"编码{shares}份，低于平台最小{rules['minShares']}份；不自动加额")
+        raise OrderRejected('minimum_shares', f"编码{shares}份，低于模拟器采用的盘口最小{rules['minShares']}份，不自动加额")
     return dict(profile=PROFILE, orderType='FOK', budget=str(budget), cap=str(cap),
                 principal=str(amount), shares=str(shares), makerAmount=str(int(amount*1000000)),
                 takerAmount=str(int(shares*1000000)), rules=dict(rules), quote=quote)

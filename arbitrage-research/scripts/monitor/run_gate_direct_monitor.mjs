@@ -155,6 +155,9 @@ async function run() {
   const snapshots = new RotatingGzipWriter(args.dataDir, 'snapshots')
   const paper = new RotatingGzipWriter(args.dataDir, 'paper')
   const startedAt = Date.now()
+  const traffic = { id: `gate-${startedAt}`, total: { GATE: 0 }, recent: { GATE: 0 } }
+  const samples = []
+  const startedTick = performance.now()
   const counters = {
     webSocketFrames: 0, parsedUpdates: 0, tradesReceived: 0, subscriptionsSent: 0,
     reconnects: 0, snapshotsWritten: 0, stateWrites: 0, signals: 0, settlements: 0
@@ -278,6 +281,7 @@ async function run() {
       const receivedAt = Date.now()
       lastCaptureAt = receivedAt
       counters.webSocketFrames += 1
+      traffic.total.GATE += typeof event.data === 'string' ? Buffer.byteLength(event.data) : (event.data.size ?? event.data.byteLength ?? 0)
       let payload
       try { payload = JSON.parse(String(event.data)) } catch { return }
       for (const trade of parseGateWebSocketTrades(payload, normalizer, 'UP', receivedAt)) ingestTrade(trade)
@@ -362,7 +366,12 @@ async function run() {
       }
     }
     writeFileSync(runtimePath, JSON.stringify(runtime, null, 2))
+    traffic.seconds = (performance.now() - startedTick) / 1000
+    samples.push([traffic.seconds, traffic.total.GATE])
+    while (samples.length > 1 && samples[1][0] <= traffic.seconds - 60) samples.shift()
+    traffic.recent.GATE = traffic.total.GATE - (traffic.seconds >= 60 ? samples[0][1] : 0)
     writeFileSync(statePath, JSON.stringify({
+      traffic,
       schemaVersion: 2, generatedAtUs: String(now * 1_000),
       service: {
         status: socketStatus === 'live' ? 'live' : socketStatus,

@@ -226,3 +226,57 @@ test('new-method cohort lists each rule once and directs detail requests to the 
   assert.match(markup, /data-rule-source="new-methods-20261206-d1000"/);
   assert.match(view.node('inventory-count').textContent, /1秒/);
 });
+
+test('ranking separates six execution controls from the two strategy families and expands one rule', () => {
+  const { window, node, expand } = inventoryView();
+  const ledger = rule => ({ definitions: [{ id: rule, name: rule }], accounts: [{ id: `${rule}-id`,
+    rule, name: rule, sizing: 'martin11', wins: 0, losses: 0, fills: 0, noFills: 1 }] });
+  const batches = [300, 1000].map(delay => ({ ...ledger('new'), batchId: `new-methods-20261206-d${delay}`,
+    executionDelayMs: delay, newFamily: true, executionGroupId: 'new-methods-20261206' }));
+  for (const newFamily of [false, true]) for (const retryPolicy of [undefined, 'continuous', 'resume']) {
+    const rule = newFamily ? 'new' : 'old';
+    batches.push({ batchId: `fok-${rule}-${retryPolicy}`, executionProfile: 'v2-fok-v1', retryPolicy, newFamily,
+      executionMetadata: { status: 'failed', reason: '参数缺失' }, comparisonAccounts: [{ rule, sizing: 'martin11',
+        wins: 0, losses: 0, fills: 0, noFills: 1, rejectionCounts: { minimum_shares: 1 },
+        lastExecutionRejection: {reason: '编码低于最小份额'} }] });
+  }
+  const state = { candidateInventory: ledger('old'), paperBatches: { batches } };
+  window.renderInventory(state);
+  assert.equal(window.inventoryStateSource(), 'rank:base:martin11:');
+  assert.equal(node('inventory-source').innerHTML.match(/<option/g).length, 3);
+  assert.match(node('inventory-count').textContent, /匹配2 \/ 2条/);
+  assert.doesNotMatch(node('inventory-rows').innerHTML, /执行方式对照/);
+  expand('new');
+  assert.equal(window.inventoryStateSource(), 'rank:base:martin11:new');
+  const html = node('inventory-rows').innerHTML;
+  for (const label of ['原模拟 · 1秒', 'V2首次FOK', '连续满足重试', '恢复后重试', '低于最小份额', '暂无结算', '参数缺失']) assert.ok(html.includes(label));
+  assert.doesNotMatch(html, /data-export-strategy-id="new"/);
+});
+
+for (const empty of [false, true]) test(`loading does not mask an identical ${empty ? 'filtered empty result' : 'ranking'} after switching sizing`, () => {
+  const { window, node, inputs } = inventoryView();
+  window.PaperUI.patch = (target, html) => {
+    if (target.dataset.markup === html) return;
+    target.dataset.markup = target.innerHTML = html;
+  };
+  window.PaperUI.matchesFilters = () => !empty;
+  const render = sizing => window.renderInventory({stateView: {source: `rank:base:${sizing}:`},
+    candidateInventory: {definitions: [{id:'s'}], accounts: [{rule:'s', name:'same', sizing}]}});
+  render('martin11');
+  const html = node('inventory-rows').innerHTML;
+  assert.match(html, empty ? /没有匹配账户/ : /same/);
+  inputs[0].listeners.change();
+  assert.match(node('inventory-rows').innerHTML, /正在加载/);
+  render('fixed');
+  assert.equal(node('inventory-rows').innerHTML, html);
+});
+
+test('an engine error stays visible when the selected execution ledger is unavailable', () => {
+  const { window, node } = inventoryView();
+  const state = {paperBatches: {errors:{failed:'清单与规则不符'}, batches: [{ batchId:'failed', executionProfile:'v2-fok-v1', failure:'启动失败' }]}};
+  window.renderInventory(state);
+  node('inventory-execution').value = 'fok'; node('inventory-execution').listeners.change();
+  assert.equal(node('inventory-error').hidden, false);
+  assert.match(node('inventory-error').textContent, /清单与规则不符/);
+  assert.match(node('inventory-rows').innerHTML, /未加载到所选账户/);
+});

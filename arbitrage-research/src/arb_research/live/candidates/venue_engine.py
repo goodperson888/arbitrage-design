@@ -188,6 +188,8 @@ class VenueExecution:
             executionModelVersion=self.venue_model, executionDelayMs=self.execution_delay_ms,
             executionMetadata={k: v for k, v in metadata.items() if k != 'books'},
             exportSupported=False, exportDisabledReason='本批次是V2成交条件对照；导出相同信号请在原策略批次选择。')
+        result['executionMetadata']['limits'] = {side: {k: book.get(k) for k in ('tickSize', 'minShares')}
+            for side, book in (metadata.get('books') or {}).items()}
         for a in result['accounts']:
             a.update(executionModelVersion=self.venue_model, feeModelVersion='market-rate-exponent-v1',
                      executionProfile=orders.PROFILE, executionDelayMs=self.execution_delay_ms)
