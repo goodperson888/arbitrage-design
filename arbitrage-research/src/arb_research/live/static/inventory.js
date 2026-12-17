@@ -326,6 +326,11 @@
     $('inventory-health').textContent = `Binance ${statuses[feed.status] || '等待行情'} · 校时${statuses[feed.timeSync?.status] || '等待'} · 多周期指标${statuses[indicator.status] || '等待'}${indicator.error ? ` · ${indicator.error}` : ''}${selected.some(b => b.executionProfile) ? ` · ${metadataText(meta)}` : ''}`;
     const slow = state.inventoryTiming?.lastSlow;
     if (slow) coverage.push(`本次运行采样间隔超过300ms共${state.inventoryTiming.slowCount}次，最近 ${stamp(slow.atUs)} · 间隔${slow.intervalMs}ms · 原81计算${slow.inventoryMs}ms · 其他批次${slow.batchesMs}ms · 其中账本写盘${slow.journalMs}ms`);
+    const gap = state.inventoryTiming?.lastGap, health = state.paperBookHealth;
+    if (gap) coverage.push(`最近缺采 ${stamp(gap.atUs)} · 跳过${gap.missedSeconds}秒 · 唤醒超时${gap.wakeLateMs}ms · 校时时间与单调时间差${gap.clockShiftMs}ms · 推送${gap.wsMessages}条`);
+    if (health?.lastRecovery) coverage.push(`行情恢复重订${health.lastRecovery.count}次 · 最近 ${stamp(health.lastRecovery.atUs)} · ${health.lastRecovery.reason}，持续${health.lastRecovery.durationMs}ms`);
+    const checks = Object.values(health?.rest || {});
+    if (checks.length) coverage.push('最近完整盘口核验（仅诊断） · ' + checks.map(x=>`${stamp(x.atUs)} ${x.side} ${x.status}`).join(' · '));
     $('inventory-coverage').textContent = coverage.join('\n');
     const sum = field => allAccounts.reduce((n,a) => n + Number(a[field] || 0), 0);
     const retrySum = field => allAccounts.reduce((n,a) => n + Number(a.retryStats?.[field] || 0), 0);

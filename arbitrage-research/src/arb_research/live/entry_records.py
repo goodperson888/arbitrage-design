@@ -9,6 +9,7 @@ import time
 import zlib
 
 from ..execution_telemetry.storage import encoded
+from .entry_stages import merge_stage, summarize
 
 SECOND = 1_000_000
 BEIJING = timezone(timedelta(hours=8))
@@ -82,6 +83,8 @@ class EntryTrace:
         key = a['id']
         if key not in self.rows:
             self.rows[key] = dict(step=a['step'], budget=str(2**a['step'] if a['sizing'] == 'martin11' else 1))
+            if self.source == 'inventory' and a.get('rule'):
+                self.rows[key]['stageKey'] = a['rule']
         return self.rows[key]
 
     def check(self, a, now, reason, side=None):
@@ -160,9 +163,22 @@ def _read_day(db, source, account, start, end):
     for body, in db.execute('SELECT body FROM meta WHERE key>=? AND key<? ORDER BY key', bounds):
         market, opened, closed, records = unpack(body)
         r = records.get(account)
-        if not r:
+        if not isinstance(r, dict) or not r or account in ('_stages', '_bookChecks', '_gapSamples', '_recovery'):
             continue
         item = rows.setdefault(market, dict(marketId=market, startUs=opened, endUs=closed, attempts=[]))
+        stage = records.get('_stages', {}).get(r.pop('stageKey', None))
+        if stage:
+            merge_stage(item.setdefault('_stage', {}), stage)
+            if records.get('_recovery'):
+                item['recovery'] = records['_recovery']
+            for side, check in records.get('_bookChecks', {}).items():
+                checks = item.setdefault('bookChecks', {})
+                if check.get('delayed') or not checks.get(side, {}).get('delayed'):
+                    checks[side] = check
+            if records.get('_gapSamples'):
+                item.setdefault('gapSamples', []).extend(records['_gapSamples'])
+        else:
+            item['partialTrace'] = True
         for key, detail in r.pop('details', {}).items():
             item.setdefault('details', {}).setdefault(key, {}).update(detail)
         item.setdefault('details', {})
@@ -201,6 +217,14 @@ def _finish(item, now, winner):
             item[name] = final.get(name, item.get(name))
     checks = item['checks']
     item['signal'] = item.pop('details').get('signal')
+    stage = item.pop('_stage', None)
+    if stage:
+        # Minute checkpoints can lag the running worker. Don't call unsaved
+        # seconds missing until a later sample, or the end of the market.
+        through = min(now, stage['lastUs']+SECOND) if now < item['endUs'] else now
+        item['stages'] = stage = summarize(stage, through)
+    if 'gapSamples' in item:
+        item['gapSamples'] = sorted(item['gapSamples'], key=lambda x: -x['clockIntervalMs'])[:5]
     reason = item.get('rejection') or ''
     if final and final['status'] == 'filled':
         status, reason = 'filled', '重试后成交' if len(attempts) > 1 else '模拟成交'
@@ -210,12 +234,30 @@ def _finish(item, now, winner):
         status, reason = 'no_fill', final.get('reason') or '明确未成交，未记录原因'
     elif reason:
         status = 'rejected'
+    elif stage and not stage['firstProbe'] and not item.get('firstUs'):
+        status = 'idle'
+        blocks = stage['probeBlocks'] or stage['directionBlocks']
+        if blocks:
+            main = next(iter(blocks))
+            prefix = '方向达标后 · ' if stage['probeBlocks'] else ''
+            reason = f'{prefix}{main}（{blocks[main]}次）'
+        else:
+            status, reason = 'unknown', '缺少阶段检查记录'
     elif checks:
-        # A check is evidence at one instant, not proof of continuous coverage.
         status = 'blocked' if item.get('firstUs') else 'idle'
-        preferred = ('depth', 'price', 'book', 'account', 'market', 'clock', 'system', 'feed', 'strategy', 'retry')
-        reason = next(checks[key][1] for key in preferred if key in checks)
-        if status == 'blocked' and all(v[0] < item['firstUs'] for v in checks.values()):
+        stats = item.get('checkStats', {})
+        # Old rows only preserve one example per category. Never infer a
+        # continuous failure, or choose a transient feed issue over 200 checks.
+        if not all(key in stats for key in checks):
+            status, reason = 'unknown', '旧记录只有首次检查，缺少计数，无法判定主因'
+        else:
+            keys = list(checks)
+            if stage and stage['firstProbe']:
+                after = min(x[0] for x in stage['firstProbe'].values())
+                keys = [k for k in keys if stats[k][1] >= after] or keys
+            best = max(keys, key=lambda k: (stats[k][0], k == 'system'))
+            reason = checks[best][1]
+        if status == 'blocked' and all(stats[k][1] < item['firstUs'] for k in checks):
             status, reason = 'unknown', '有信号，但未保存之后的执行结果'
     else:
         status, reason = 'unknown', '仅记录了信号，缺少提交或拒绝证据'
@@ -268,7 +310,8 @@ def query_entries(path, *, source, account, date='', minute='', status='recent',
                 cell['wins'] += int(item['won'] is True)
             if group and item['group'] != group:
                 continue
-            if status == 'recent' and bucket == 'idle' and not minute and not group:
+            if (status == 'recent' and bucket == 'idle' and not minute and not group
+                    and not item.get('stages', {}).get('firstDirection')):
                 continue
             if status not in ('all', 'recent', bucket):
                 continue

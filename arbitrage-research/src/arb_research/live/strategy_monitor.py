@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_left
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -24,6 +25,7 @@ from .quality_events import BookQualityRecorder
 from .startup import report_startup
 from .traffic import DownloadMeter
 from .runtime_health import RuntimeHealth
+from .paper_book_health import StreamDelay, verify_book
 
 
 GAMMA_URL = "https://gamma-api.polymarket.com"
@@ -408,6 +410,8 @@ class ResearchPaperMonitor:
         )
         self._connection_id: str | None = None
         self._connection_receive_sequence = 0
+        self.stream_delay = StreamDelay()
+        self.rest_checks = {}
         self.active_market: LiveMarket | None = None
         self.known_markets: dict[str, LiveMarket] = {}
         self._restore_open_markets()
@@ -504,7 +508,7 @@ class ResearchPaperMonitor:
                         from .candidates.execution_metadata import ExecutionMetadata
                         self.execution_metadata = ExecutionMetadata(lambda value: self.store.append(
                             'execution_metadata', dict(type='EXECUTION_METADATA', **value), value['atUs']),
-                            traffic=self.traffic)
+                            traffic=self.traffic, book_context=self._book_context, book_observer=self._verify_book)
                     def observe_closed_bar(bar, received):
                         self.inventory_indicators.accept_bar(bar, received)
                         try:
@@ -676,6 +680,26 @@ class ResearchPaperMonitor:
             return None if market is None else dict(marketId=market.market_id,
                 conditionId=market.condition_id, tokenByOutcome=dict(market.token_by_outcome))
 
+    def _book_context(self, token):
+        clock = market_clock.snapshot()
+        live = self.connection_status == 'live' and token in self.candidate_books_initialized
+        asks = self._levels(token, 'ASK') if live else []
+        return dict(atUs=now_us(), monoUs=time.monotonic_ns()//1000, connection=self._connection_id,
+                    synced=clock['status'] == 'synced', uncertaintyUs=int((clock['uncertaintyMs'] or 0)*1000),
+                    market=self.active_market.market_id if self.active_market else None,
+                    sequence=self.book_receive_sequence.get(token, 0), watermark=self._book_source_high_water_us.get(token, 0),
+                    sourceUs=self.book_source_us.get(token, 0) if live else 0,
+                    ask=str(asks[0].price) if asks else None)
+
+    def _verify_book(self, market, side, raw, headers, before, after):
+        # Diagnostic only. Never copy a response or its times into WS state.
+        try:
+            evidence = verify_book(raw, headers, market=market, side=side, before=before, after=after)
+        except ValueError as exc:
+            evidence = dict(marketId=market['marketId'], side=side, atUs=after['atUs'], status=str(exc)[:80])
+        self.rest_checks[side] = evidence
+        return evidence
+
     async def _candidate_loop(self) -> None:
         """Snapshot quickly; all account calculations and durable writes run off-loop."""
         assert self.candidate_engine is not None and self.candidate_feed is not None
@@ -727,10 +751,11 @@ class ResearchPaperMonitor:
     async def _inventory_loop(self) -> None:
         """Independent worker; shares books/Spot/official labels, never a new WS."""
         checkpoint_grid = None
-        last_start, last_us, stages = None, None, {}
+        last_start, last_us, last_messages, stages = None, None, 0, {}
         while not self.stop_event.is_set():
             started = time.monotonic()
             with self._state_lock:
+                clock_mono = time.monotonic()
                 current_us = now_us()
                 market = self.active_market
                 definition = None if market is None else {
@@ -765,18 +790,27 @@ class ResearchPaperMonitor:
                     raise RuntimeError(self.candidate_feed.observer_error)
                 data = self.inventory_indicators.snapshot()
                 if last_start is not None:
-                    elapsed = round((started - last_start) * 1000, 2)
+                    elapsed = round((clock_mono - last_start) * 1000, 2)
                     sample = dict(stages, intervalMs=elapsed, atUs=current_us,
                                   clockIntervalMs=round((current_us - last_us) / 1000, 2))
+                    sample.update(missedSeconds=max(0, current_us//1_000_000 - last_us//1_000_000 - 1),
+                                  lockWaitMs=round((clock_mono-started)*1000, 2),
+                                  clockShiftMs=round(sample['clockIntervalMs'] - elapsed, 2),
+                                  wsStatus=self.connection_status,
+                                  wsMessages=self.counters['receivedMessages'] - last_messages)
                     prev = self.inventory_timing
                     self.inventory_timing = dict(last=sample,
+                        lastGap=sample if sample['missedSeconds'] else prev.get('lastGap'),
                         slowCount=prev.get('slowCount', 0) + int(elapsed > 300),
                         lastSlow=sample if elapsed > 300 else prev.get('lastSlow'))
-                last_start, last_us = started, current_us
+                last_start, last_us = clock_mono, current_us
+                last_messages = self.counters['receivedMessages']
                 engines = [self.inventory_engine, *(self.paper_batches.engines.values() if self.paper_batches else [])]
                 if self.execution_diagnostics is not None:
                     self.execution_diagnostics.snapshot(definition, diagnostic_books, feed, labels, current_us)
                     self.execution_diagnostics.context(engines, definition, diagnostic_books, feed, current_us)
+                    self.inventory_engine.rest_checks = dict(self.rest_checks)
+                    self.inventory_engine.last_recovery = self.stream_delay.last
                     for engine in engines:
                         engine.loop_sample = self.inventory_timing.get('last')
                 sampled = time.monotonic()
@@ -794,7 +828,7 @@ class ResearchPaperMonitor:
                 if grid != checkpoint_grid:
                     await asyncio.to_thread(self.inventory_indicators.checkpoint)
                     checkpoint_grid = grid
-                stages = dict(snapshotMs=round((sampled-started)*1000, 2),
+                stages = dict(snapshotMs=round((sampled-clock_mono)*1000, 2),
                               inventoryMs=round((primary-sampled)*1000, 2),
                               batchesMs=round((batched-primary)*1000, 2),
                               checkpointMs=round((time.monotonic()-batched)*1000, 2),
@@ -805,7 +839,10 @@ class ResearchPaperMonitor:
                 return
             # Keep the 50 ms cadence without stacking the whole computation on
             # top of the sleep. Missed intervals are never replayed.
-            await asyncio.sleep(max(0, .05 - (time.monotonic() - started)))
+            delay = max(0, .05 - (time.monotonic() - started))
+            target = time.monotonic() + delay
+            await asyncio.sleep(delay)
+            stages['wakeLateMs'] = round(max(0, time.monotonic()-target)*1000, 2)
 
     async def _duration_timer(self, duration_seconds: float) -> None:
         await asyncio.sleep(duration_seconds)
@@ -852,7 +889,10 @@ class ResearchPaperMonitor:
                 self.active_market = market
                 self.known_markets[market.market_id] = market
                 self._record_market_definition(market)
-                await self._monitor_market_ws(market)
+                while await self._monitor_market_ws(market):
+                    # No new discovery round trip to resubscribe to the same market.
+                    if self.stop_event.is_set() or now_us() >= market.end_us:
+                        break
                 retry_seconds = 1.0
             except asyncio.CancelledError:
                 raise
@@ -864,7 +904,9 @@ class ResearchPaperMonitor:
                 await asyncio.sleep(retry_seconds)
                 retry_seconds = min(retry_seconds * 2, 15.0)
 
-    async def _monitor_market_ws(self, market: LiveMarket) -> None:
+    async def _monitor_market_ws(self, market: LiveMarket) -> bool:
+        self.connection_status = 'connecting'
+        self.stream_delay.windows.clear()
         assets = list(market.token_by_outcome.values())
         token_to_outcome = {token: outcome for outcome, token in market.token_by_outcome.items()}
         subscription = {
@@ -893,50 +935,92 @@ class ResearchPaperMonitor:
             open_timeout=15,
             ping_interval=20,
             ping_timeout=20,
-            max_queue=1024,
+            max_queue=64,
+            close_timeout=1,
             max_size=4 * 1024 * 1024,
         ) as websocket:
             await websocket.send(json.dumps(subscription))
             self.connection_status = "live"
             self.runtime.update(phase="running", stage="采集与纸上账户运行中")
             self.last_error = None
-            last_app_ping = time.monotonic()
-            while not self.stop_event.is_set() and now_us() < market.end_us + 2_000_000:
-                if time.monotonic() - last_app_ping >= 10:
-                    await websocket.send("PING")
-                    last_app_ping = time.monotonic()
-                try:
-                    message = await asyncio.wait_for(websocket.recv(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    continue
-                received_us = now_us()
-                self.last_message_us = received_us
-                if message == "PONG":
-                    continue
-                parsed = json.loads(message)
-                self.counters["receivedMessages"] += 1
-                connection_message_count += 1
-                self._connection_receive_sequence = connection_message_count
-                if self._should_record_raw(parsed, received_us):
-                    self.store.append(
-                        "raw",
-                        {
-                            "schemaVersion": 1,
-                            "receivedTimeUs": str(received_us),
-                            "marketId": market.market_id,
-                            "connectionId": connection_id,
-                            "monitorSessionStartedUs": str(self.started_us),
-                            "receiveSequence": self.counters["receivedMessages"],
-                            "connectionReceiveSequence": connection_message_count,
-                            "message": parsed,
-                        },
-                        received_us,
-                    )
-                    self.counters["rawMessages"] += 1
-                values = parsed if isinstance(parsed, list) else [parsed]
-                for value in values:
-                    if isinstance(value, dict):
-                        self._process_ws_event(market, token_to_outcome, value, received_us)
+            try:
+                subscribed = last_app_ping = yield_at = time.monotonic()
+                awaiting = set(assets)
+                while not self.stop_event.is_set() and now_us() < market.end_us + 2_000_000:
+                    if awaiting:
+                        awaiting.difference_update(self.candidate_books_initialized)
+                        if awaiting and self.stream_delay.missing_initial(subscribed, time.monotonic(), now_us()):
+                            self.connection_status = 'reconnecting'
+                            self._record_health('WARNING', '未收到完整初始盘口，重新订阅')
+                            return True
+                    if time.monotonic() - yield_at >= .005:
+                        # Buffered recv() may not yield at all. Give timers and other feeds a turn.
+                        await asyncio.sleep(0)
+                        yield_at = time.monotonic()
+                    if time.monotonic() - last_app_ping >= 10:
+                        await websocket.send("PING")
+                        last_app_ping = time.monotonic()
+                    try:
+                        async with asyncio.timeout(1):
+                            message = await websocket.recv()
+                    except asyncio.TimeoutError:
+                        continue
+                    received_us = now_us()
+                    self.last_message_us = received_us
+                    if message == "PONG":
+                        continue
+                    parsed = json.loads(message)
+                    self.counters["receivedMessages"] += 1
+                    connection_message_count += 1
+                    self._connection_receive_sequence = connection_message_count
+                    if self._should_record_raw(parsed, received_us):
+                        self.store.append(
+                            "raw",
+                            {
+                                "schemaVersion": 1,
+                                "receivedTimeUs": str(received_us),
+                                "marketId": market.market_id,
+                                "connectionId": connection_id,
+                                "monitorSessionStartedUs": str(self.started_us),
+                                "receiveSequence": self.counters["receivedMessages"],
+                                "connectionReceiveSequence": connection_message_count,
+                                "message": parsed,
+                            },
+                            received_us,
+                        )
+                        self.counters["rawMessages"] += 1
+                    values = parsed if isinstance(parsed, list) else [parsed]
+                    for value in values:
+                        if isinstance(value, dict):
+                            if value.get('event_type') == 'book' and (
+                                    str(value.get('asset_id')) not in token_to_outcome or
+                                    not all(isinstance(value.get(key), list) for key in ('asks', 'bids'))):
+                                raise ValueError('完整盘口身份或买卖盘结构不符')
+                            self._process_ws_event(market, token_to_outcome, value, received_us)
+                            if self._delayed_stream(market, value, received_us):
+                                self.connection_status = 'reconnecting'
+                                self._record_health('WARNING', f"盘口来源持续落后，重订完整快照 {self.stream_delay.last}")
+                                return True
+                return False
+            finally:
+                # Invalidate before the close handshake, not after its timeout.
+                self.connection_status = 'reconnecting'
+                self.candidate_books_initialized.clear()
+
+    def _delayed_stream(self, market, event, received_us):
+        if event.get('event_type') not in ('book', 'price_change'):
+            return False
+        source = source_timestamp_us(event)
+        seq = self.counters['receivedMessages']
+        for token in market.token_by_outcome.values():
+            if self.book_receive_sequence.get(token) != seq or self.book_source_us.get(token) != source:
+                continue
+            if event['event_type'] == 'book' or not source or received_us-source < 3_000_000:
+                self.stream_delay.windows.pop(token, None)
+            elif self.stream_delay.observe(token, source, received_us, time.monotonic(),
+                                           market_clock.snapshot()['status'] == 'synced'):
+                return True
+        return False
 
     def _should_record_raw(self, message: Any, received_us: int) -> bool:
         if isinstance(message, list):
@@ -1022,11 +1106,11 @@ class ResearchPaperMonitor:
                     key = f"{side}:{change['price']}"
                     size = Decimal(str(change["size"]))
                     book = self.books.setdefault(asset_id, {})
+                    self._update_cached_level(asset_id, side, key, size)
                     if size > 0:
                         book[key] = size
                     else:
                         book.pop(key, None)
-                    self._invalidate_book_levels(asset_id, side)
                     self.book_updated_us[asset_id] = received_us
                     self.book_receive_sequence[asset_id] = self.counters["receivedMessages"]
                     self.book_source_us[asset_id] = source_timestamp_us(message)
@@ -1544,6 +1628,25 @@ class ResearchPaperMonitor:
             self._book_levels_cache[token, side] = levels
         return levels
 
+    def _update_cached_level(self, token, side, key, size):
+        # Preserve event order, even multiple changes within one frame. Avoid
+        # re-parsing and sorting every price on each single-level delta.
+        levels = self._book_levels_cache.get((token, side))
+        if levels is None:
+            return
+        existed = key in self.books[token]
+        if not existed and size <= 0:
+            return
+        price = Decimal(key.split(':', 1)[1])
+        index = (bisect_left(levels, price, key=lambda x: x.price) if side == 'ASK' else
+                 bisect_left(levels, -price, key=lambda x: -x.price))
+        found = index < len(levels) and levels[index].price == price
+        if found != existed or (found and index+1 < len(levels) and levels[index+1].price == price):
+            # Different raw spellings of the same price: rebuild from source.
+            self._invalidate_book_levels(token, side)
+            return
+        levels[index:index+int(found)] = [BookLevel(price=price, size=size)] if size > 0 else []
+
     def _invalidate_book_levels(self, token: str, side: str | None = None) -> None:
         for value in ((side,) if side else ("BID", "ASK")):
             self._book_levels_cache.pop((token, value), None)
@@ -1726,6 +1829,8 @@ class ResearchPaperMonitor:
                 "recentSignals": self.recent_signals[-25:],
                 "candidateFeed": (self.candidate_engine.public_state.get("feed", {})
                                   if self.candidate_engine is not None else {}),
+                "paperBookHealth": dict(lastRecovery=self.stream_delay.last, rest=dict(self.rest_checks))
+                    if view in ('full', 'inventory') else {},
                 "inventoryTiming": self.inventory_timing if view in ('full', 'inventory') else {},
                 "candidates": ({**self.candidate_engine.public_state, "runtimeError": self.candidate_error}
                                if self.candidate_engine is not None else {

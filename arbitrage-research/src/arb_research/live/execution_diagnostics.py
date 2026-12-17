@@ -5,6 +5,7 @@ from decimal import Decimal
 from ..execution_telemetry import ExecutionTelemetry
 from ..execution_telemetry.contract import compact_book, identity, midpoint
 from .entry_records import EntryTrace
+from .entry_stages import record_stage
 
 
 class PaperExecutionDiagnostics:
@@ -135,6 +136,44 @@ class PaperExecutionDiagnostics:
             if evidence.get('schedulerLatenessMs', 0) > 1000:
                 evidence['loopSample'] = getattr(engine, 'loop_sample', None)
         engine.entry_trace.event(account, row, pending, evidence, context)
+
+    def stages(self, engine, market, books, feed, data, now):
+        # Only the original probe model. Window rules and execution controls
+        # have their own opportunity semantics; don't infer 1U checks for them.
+        try:
+            trace = engine.entry_trace
+            if not trace.market or trace.market['marketId'] != market['marketId'] or now >= market['endUs']:
+                return
+            stages = trace.rows.setdefault('_stages', {})
+            for spec in engine.specs.values():
+                if spec['mode'] in ('window', 'engulfing'):
+                    continue
+                if spec['minRemaining'] <= (market['endUs']-now)/1_000_000 <= spec['maxRemaining']:
+                    stage = stages.setdefault(spec['id'], {})
+                    record_stage(stage, spec, market, books, feed, data, now, engine.trail, engine.probes)
+                    trace.dirty = True
+            if stages:
+                for account in engine.accounts.values():
+                    if account['rule'] in stages and account['id'] not in trace.rows:
+                        trace.row(account)
+            for side, check in getattr(engine, 'rest_checks', {}).items():
+                if check['marketId'] == market['marketId'] and check['atUs'] <= now:
+                    checks = trace.rows.setdefault('_bookChecks', {})
+                    # Prefer evidence collected during a stream delay to a later healthy reading.
+                    late = check.get('sourceUs') and check['atUs']-check['wsSourceUs'] > 2_000_000
+                    if late or not checks.get(side, {}).get('delayed'):
+                        checks[side] = dict(check, delayed=bool(late))
+            recovery = getattr(engine, 'last_recovery', None)
+            if recovery and market['startUs'] <= recovery['atUs'] <= now:
+                trace.rows['_recovery'] = recovery
+            sample = getattr(engine, 'loop_sample', None) or {}
+            if sample.get('missedSeconds') and sample.get('atUs') == now:
+                gaps = trace.rows.setdefault('_gapSamples', [])
+                gaps.append(sample)
+                gaps.sort(key=lambda s: -s['clockIntervalMs'])
+                del gaps[5:]
+        except Exception:
+            self.observer.health['invalid'] += 1
 
     def check(self, engine, account, now, reason, side=None):
         """Deduplicate repeated depth checks; never emit per-tick account copies."""

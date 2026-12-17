@@ -34,7 +34,9 @@ def parse_metadata(market, raw, books, now):
 
 
 class ExecutionMetadata:
-    def __init__(self, observer=None, *, traffic=None):
+    def __init__(self, observer=None, *, traffic=None, book_context=None, book_observer=None):
+        self.book_context, self.book_observer = book_context, book_observer
+        self.check_errors = 0
         self.traffic = traffic
         self.lock = threading.Lock()
         self.value = None
@@ -65,13 +67,32 @@ class ExecutionMetadata:
         urls = [CLOB + '/clob-markets/' + market['conditionId']]
         urls.extend(CLOB + '/book?token_id=' + str(token) for token in market['tokenByOutcome'].values())
 
-        async def fetch(url):
-            response = await client.get(url)
+        async def fetch(url, side=None):
+            # Reuse the two public responses. No extra poll, no credentials.
+            before = None
+            if side and self.book_observer and self.book_context:
+                token = market['tokenByOutcome'][side]
+                try:
+                    before = self.book_context(token)
+                except Exception:
+                    self.check_errors += 1
+            if before is None:
+                response = await client.get(url)
+            else:
+                response = await client.get(url, headers={'Cache-Control': 'no-cache', 'Pragma': 'no-cache'})
+                try:
+                    after = self.book_context(token)
+                    if response.status_code == 200 and generation == self.generation:
+                        self.book_observer(market, side, response.json(), response.headers, before, after)
+                except Exception:
+                    # No diagnostic error may invalidate otherwise usable execution parameters.
+                    self.check_errors += 1
             if self.traffic is not None:
                 self.traffic.http('EXECUTION', response)
             return response
 
-        responses = await asyncio.gather(*(fetch(url) for url in urls))
+        responses = await asyncio.gather(fetch(urls[0]), *(fetch(url, side) for url, side in
+                                         zip(urls[1:], market['tokenByOutcome'])))
         for response in responses:
             response.raise_for_status()
         books = {side: response.json() for side, response in zip(market['tokenByOutcome'], responses[1:])}

@@ -23,14 +23,34 @@
   function table(head, rows) {
     return `<div class="table-scroll" tabindex="0"><table class="candidate-table"><thead><tr>${head.map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
   }
+  function stages(r) {
+    const s = r.stages;
+    if (!s) return '<p>此记录没有逐秒阶段统计。旧记录或其他执行方式只能查看已有证据，无法还原方向达标次数和缺秒。</p>';
+    const blocks = values => Object.entries(values || {}).map(([why,n]) => `${esc(why)} ${unit(n,'次')}`).join('　');
+    const sides = Object.entries(s.directions).filter(([,n])=>n).map(([side,n])=>`${esc(side)} ${unit(n,'次')}（首次 ${time(s.firstDirection[side],true)}）`);
+    const probes = Object.entries(s.firstProbe).map(([side,[at,ok]])=>`${esc(side)} ${time(at,true)}${ok ? '' : '（EMA拒绝）'}`);
+    const second = us => time(us,true).slice(0,8);
+    const gaps = s.gaps.map(([a,b])=>second(a)+(a===b ? '' : `–${second(b)}`));
+    const ages = s.staleAgeMs;
+    return `<p><strong>规则窗口</strong>　采样 ${unit(s.samples,'次')} · 已过整秒 ${unit(s.expected)} · 缺记录 ${unit(s.missing,'秒')}${r.partialTrace ? ' · 部分时段缺少阶段统计' : ''}</p>
+      <p><strong>方向达标</strong>　${sides.join('　') || '已采样内未达标'}　<strong>首个 1U 有效机会</strong>　${probes.join('　') || '未记录'}（按方向检查，独立于账户下单）</p>
+      ${blocks(s.probeBlocks) ? `<p>方向达标后，等待 1U 机会　${blocks(s.probeBlocks)}</p>` : ''}
+      ${ages ? `<p>来源过期样本　来源年龄 ${unit(ages[0])}–${unit(ages[1],'ms')} · 接收年龄最高 ${unit(ages[2],'ms')}</p>` : ''}
+      ${blocks(s.directionBlocks) ? `<p>方向未达标或无法判断　${blocks(s.directionBlocks)}</p>` : ''}
+      ${gaps.length ? `<details><summary>缺记录区间（含两端，未运行时段也可能缺记录）</summary><p>${gaps.join('　')}</p>
+        ${(r.gapSamples||[]).map(g=>`<p>${time(g.atUs,true)} 采样恢复 · 间隔 ${unit(g.intervalMs,'ms')} · 唤醒超时 ${unit(g.wakeLateMs,'ms')} · 等待行情锁 ${unit(g.lockWaitMs,'ms')} · 校时时间与单调时间差 ${unit(g.clockShiftMs,'ms')} · 行情与诊断 ${unit(g.snapshotMs,'ms')} · 原81 ${unit(g.inventoryMs,'ms')} · 其他批次 ${unit(g.batchesMs,'ms')} · 含账本写盘 ${unit(g.journalMs,'ms')} · 指标保存等 ${unit(g.checkpointMs,'ms')} · 推送 ${unit(g.wsMessages,'条')} / ${esc(g.wsStatus)}</p>`).join('')}</details>` : ''}
+      ${r.recovery ? `<p>${time(r.recovery.atUs,true)} ${esc(r.recovery.reason)} ${unit(r.recovery.durationMs,'ms')}，已触发重新订阅。</p>` : ''}
+      ${Object.values(r.bookChecks || {}).map(b=>`<p>REST 独立核验（仅诊断） ${time(b.atUs,true)} ${esc(b.side)} · ${esc(b.status)}${b.sourceUs ? ` · 版本年龄 ${unit((b.atUs-b.sourceUs)/1000,'ms')} · 快照卖一 ${unit(b.ask)} / 推送卖一 ${unit(b.wsAsk)} · 推送来源年龄 ${unit(b.wsSourceUs ? (b.atUs-b.wsSourceUs)/1000 : null,'ms')}` : ''}</p>`).join('')}`;
+  }
   function detail(r) {
     const checks = Object.entries(r.checks || {}).sort((a,b)=>a[1][0]-b[1][0]);
     const signal = r.signal;
     const attempts = r.attempts.map((a,i)=>`<tr><td>${i+1} · ${time(a.decisionUs,true)} · ${esc(a.side)}</td><td>${unit(a.ask)} / ${unit(a.priceCap ?? a.cap)}</td><td>${unit(a.depthAtCapShares,'份')}</td><td>${unit(a.sourceAgeMs,'ms')} / ${unit(a.actualDelayMs,'ms')}</td><td>${a.synced === false ? '未校准' : unit(a.localAheadMs,'ms')}</td><td>${a.status === 'filled' ? `成交均价 ${unit(a.vwap)}` : esc(a.reason || (a.status==='no_fill' ? '未成交' : '等待确认'))}</td></tr>`);
-    return `<p>${esc(r.marketId)} · ${r.step == null ? '档位未知' : `第${Number(r.step)+1}档`} · ${r.firstUs ? `首个机会 ${time(r.firstUs,true)}` : '未记录明确机会'} · 市场结果 ${esc(r.winner || '待确认')}</p>
+    return `<p>${esc(r.marketId)} · ${r.step == null ? '档位未知' : `第${Number(r.step)+1}档`} · ${r.firstUs ? `账户首个机会 ${time(r.firstUs,true)}` : '未记录账户机会'} · 市场结果 ${esc(r.winner || '待确认')}</p>
+      ${stages(r)}
       ${signal ? `<p>信号时卖一 ${unit(signal.ask)} · 盘口年龄 ${unit(signal.sourceAgeMs,'ms')} · 本机时差 ${unit(signal.localAheadMs,'ms')} · 校时${signal.synced ? '正常' : '未确认'}</p>` : ''}
       ${r.attempts[0]?.score != null ? `<p>首次下单时策略分数 ${unit(r.attempts[0].score)}</p>` : ''}
-      ${checks.length ? `<p>各类条件首次出现的时间（按类别汇总，间隔内可能反复变化）</p>${checks.map(([key,[us,text,side]])=>{
+      ${checks.length ? `<p>账户检查按类别汇总（显示首次示例，同类可含不同原因）</p>${checks.map(([key,[us,text,side]])=>{
         const stats = r.checkStats?.[key];
         return `<p>${time(us,true)}　${esc(side || '')} ${esc(text)}${stats ? ` · 记录${unit(stats[0],'次')}，末次 ${time(stats[1],true)}` : ''}</p>`;
       }).join('')}` : ''}
@@ -49,7 +69,7 @@
     const breakdown = Object.entries(data.breakdown || {}).map(([k,v])=>`<tr><td>${esc(groups[k]||k)}</td><td>${v.total}</td><td>${v.known}</td><td>${v.wins}</td><td>${rate(v.wins,v.known)}</td></tr>`);
     return warning + `<p>所选时段 · 已成交 ${fill} 场　有机会未成交 ${missed} 场　成交率 ${rate(fill,fill+missed)}　数据异常 ${c.anomaly||0} 场　无法判定 ${c.unknown||0} 场</p>
       ${breakdown.length ? `<details><summary>按主要原因看方向正确率</summary>${table(['成交或未成交原因','场次','已有结果','方向正确','正确率'],breakdown)}<p>每场只计一次，重试成功归入成交。未成交只比较方向，不计收益或连亏。状态和原因筛选只影响下方明细。</p></details>` : ''}
-      ${data.items.length ? data.items.map(r=>`<details class="entry-event"><summary><strong>${time(r.startUs)}　${esc(states[r.status])}</strong><span>${esc(r.side)} · ${unit(r.budget,'U')} · 尝试 ${r.attempts.length} 次</span><span>${esc(r.reason)}</span><span>${r.won==null?'—':r.won?'方向正确':'方向错误'}</span></summary>${detail(r)}</details>`).join('') : '<p>未找到匹配记录。可选择「全部场次」查看普通检查。升级前或采集中断的场次可能无法判定。</p>'}`;
+      ${data.items.length ? data.items.map(r=>`<details class="entry-event"><summary><strong>${time(r.startUs)}　${esc(states[r.status])}</strong><span>${esc(r.side)} · ${unit(r.budget,'U')} · 尝试 ${r.attempts.length} 次</span><span>${esc(r.reason)}${r.stages ? ` · 达标 ${unit(r.stages.directions.UP + r.stages.directions.DOWN)} 次 · 缺 ${unit(r.stages.missing)} 秒` : ''}</span><span>${r.won==null?'—':r.won?'方向正确':'方向错误'}</span></summary>${detail(r)}</details>`).join('') : '<p>未找到匹配记录。可选择「全部场次」查看普通检查。升级前或采集中断的场次可能无法判定。</p>'}`;
   }
   root.PaperEntries = {mount, markup};
   if (typeof module !== 'undefined') module.exports = root.PaperEntries;

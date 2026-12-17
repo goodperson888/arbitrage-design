@@ -359,6 +359,9 @@ class InventoryEngine:
                             remaining = (market['endUs'] - now) / SECOND
                             if spec['minRemaining'] <= remaining <= spec['maxRemaining']:
                                 self._probe(spec, market, books, feed, data, now)
+                    diagnostics = getattr(self, 'execution_diagnostics', None)
+                    if market and diagnostics is not None and getattr(self, 'diagnostic_source', '') == 'inventory':
+                        diagnostics.stages(self, market, books, feed, data, now)
                     for a in self.accounts.values():
                         spec = self.specs[a['rule']]
                         reason = self._decision(a, spec, market, books, feed, data, now)
