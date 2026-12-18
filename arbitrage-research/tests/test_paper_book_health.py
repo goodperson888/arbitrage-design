@@ -225,3 +225,112 @@ def test_unpublished_minute_is_not_counted_as_a_gap_while_market_is_running():
     _finish(item,NOW+42*SECOND,None)
     assert item['status']=='ongoing' and item['stages']['missing']==1
     assert item['stages']['gaps']==[[NOW+SECOND,NOW+SECOND]]
+
+
+@pytest.mark.parametrize('snapshot_lag,with_deltas,trigger', [(8, True, [7]), (0, True, []), (8, False, [])])
+def test_interleaved_full_books_only_reset_delay_when_caught_up(
+        tmp_path, monkeypatch, snapshot_lag, with_deltas, trigger):
+    monitor = ResearchPaperMonitor(LiveMonitorConfig(data_dir=tmp_path))
+    seconds = [0]
+    observe = monitor.stream_delay.observe
+    monkeypatch.setattr(monitor_module.market_clock, 'snapshot', lambda: dict(status='synced'))
+    monkeypatch.setattr(monitor.stream_delay, 'observe',
+                        lambda k, s, t, mono, synced: observe(k, s, t, seconds[0], synced))
+    recoveries = []
+    try:
+        for i in range(16):
+            seconds[0] = i
+            at = NOW + i*SECOND
+            messages = []
+            if with_deltas:
+                messages.append(dict(event_type='price_change', timestamp=(at-8*SECOND)//1000,
+                                     price_changes=[dict(asset_id='u', side='SELL', price='.40', size='10')]))
+            if i % 3 == 2 or not with_deltas:
+                messages.append(snapshot((at-snapshot_lag*SECOND)//1000))
+            for message in messages:
+                monitor.counters['receivedMessages'] += 1
+                monitor._process_ws_event(live_market(), {}, message, at)
+                if monitor._delayed_stream(live_market(), message, at):
+                    recoveries.append(i)
+        assert recoveries == trigger
+    finally:
+        monitor.close()
+
+
+@pytest.mark.parametrize('failure,error,reason', [
+    ('status', httpx.HTTPStatusError, 'HTTP 503'), ('timeout', httpx.ReadTimeout, '请求失败'),
+    ('invalid', ValueError, '格式无效')])
+def test_latest_failed_check_replaces_success_without_replacing_ws(tmp_path, failure, error, reason):
+    monitor = ResearchPaperMonitor(LiveMonitorConfig(data_dir=tmp_path))
+    meta = ExecutionMetadata(book_context=lambda token: context(), book_observer=monitor._verify_book)
+    calls = []
+
+    def reply(request):
+        calls.append(request.url.path)
+        if request.url.path != '/book':
+            return httpx.Response(200, json=dict(fd=dict(r='.07', e=1), mts='.01'))
+        token = request.url.params['token_id']
+        if token == 'u' and len(calls) > 3:
+            if failure == 'timeout':
+                raise httpx.ReadTimeout('do not publish raw exception text')
+            return httpx.Response(503 if failure == 'status' else 200, text='not json')
+        return httpx.Response(200, json=raw_book(token), headers={'Date':formatdate(NOW/SECOND, usegmt=True)})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+            assert await meta.refresh(client, market(), lambda: NOW)
+            assert monitor.rest_checks['UP']['sourceUs'] == NOW
+            with pytest.raises(error):
+                await meta.refresh(client, market(), lambda: NOW)
+            assert reason in monitor.rest_checks['UP']['status']
+            assert 'sourceUs' not in monitor.rest_checks['UP'] and 'exception' not in str(monitor.rest_checks)
+            assert monitor.rest_checks['DOWN']['sourceUs'] == NOW and len(calls) == 6
+            assert not monitor.books and not monitor.candidate_books_initialized
+    try:
+        asyncio.run(run())
+    finally:
+        monitor.close()
+
+
+def test_delayed_response_cannot_overwrite_a_newer_check_or_another_market(tmp_path):
+    monitor = ResearchPaperMonitor(LiveMonitorConfig(data_dir=tmp_path))
+    meta = ExecutionMetadata(book_context=lambda token: context(), book_observer=monitor._verify_book)
+
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+        async def handler(request):
+            if request.url.path != '/book':
+                return httpx.Response(200, json=dict(fd=dict(r='.07', e=1), mts='.01'))
+            token = request.url.params['token_id']
+            if token == 'u' and not started.is_set():
+                started.set()
+                await release.wait()
+                return httpx.Response(503)
+            return httpx.Response(200, json=raw_book(token), headers={'Date':formatdate(NOW/SECOND, usegmt=True)})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            earlier = asyncio.create_task(meta.refresh(client, market(), lambda: NOW))
+            await asyncio.wait_for(started.wait(), 2)
+            assert await meta.refresh(client, market(), lambda: NOW)
+            release.set()
+            with pytest.raises(httpx.HTTPStatusError):
+                await earlier
+            assert monitor.rest_checks['UP']['sourceUs'] == NOW
+            monitor._verify_book(market(), 'UP', None, {}, context(), context(market='next'))
+            assert monitor.rest_checks['UP']['sourceUs'] == NOW
+    try:
+        asyncio.run(run())
+    finally:
+        monitor.close()
+
+
+def test_gap_diagnostics_only_for_uncovered_rule_seconds_after_session_merge():
+    def gap(offset, missed=1):
+        return dict(atUs=NOW+offset*SECOND+25_000, missedSeconds=missed, clockIntervalMs=(missed+1)*1000)
+    # Second 1 was recovered by a different session, 2 and 4 remain absent.
+    stage = dict(startUs=NOW, stopUs=NOW+5*SECOND, lastUs=NOW+3*SECOND, seen=0b1011,
+                 directionBlocks={'等待ATR距离阈值':0b1011})
+    item = dict(endUs=NOW+35*SECOND, attempts=[], checks={}, details={}, _stage=stage,
+                gapSamples=[gap(-12, 4), gap(2), gap(3), gap(6, 2), gap(12, 3)])
+    _finish(item, NOW+40*SECOND, None)
+    assert item['stages']['missing'] == 2
+    assert item['gapSamples'] == [gap(6, 2), gap(3)]

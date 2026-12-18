@@ -64,8 +64,30 @@ class ExecutionMetadata:
     async def refresh(self, client, market, clock):
         with self.lock:
             generation = self.generation
+            # gather can leave a sibling request running after an HTTP error.
+            attempt = self._book_attempt = object()
         urls = [CLOB + '/clob-markets/' + market['conditionId']]
         urls.extend(CLOB + '/book?token_id=' + str(token) for token in market['tokenByOutcome'].values())
+
+        def report(side, before, response):
+            if generation != self.generation or attempt is not self._book_attempt:
+                return
+            try:
+                after = self.book_context(market['tokenByOutcome'][side])
+                raw, headers = None, {}
+                if response is None:
+                    after = dict(after, checkError='完整盘口请求失败')
+                elif response.status_code != 200:
+                    after = dict(after, checkError=f'完整盘口请求失败（HTTP {response.status_code}）')
+                else:
+                    try:
+                        raw, headers = response.json(), response.headers
+                    except ValueError:
+                        after = dict(after, checkError='完整盘口响应格式无效')
+                self.book_observer(market, side, raw, headers, before, after)
+            except Exception:
+                # Diagnostics must not change success or failure of parameter refresh.
+                self.check_errors += 1
 
         async def fetch(url, side=None):
             # Reuse the two public responses. No extra poll, no credentials.
@@ -79,14 +101,12 @@ class ExecutionMetadata:
             if before is None:
                 response = await client.get(url)
             else:
-                response = await client.get(url, headers={'Cache-Control': 'no-cache', 'Pragma': 'no-cache'})
                 try:
-                    after = self.book_context(token)
-                    if response.status_code == 200 and generation == self.generation:
-                        self.book_observer(market, side, response.json(), response.headers, before, after)
-                except Exception:
-                    # No diagnostic error may invalidate otherwise usable execution parameters.
-                    self.check_errors += 1
+                    response = await client.get(url, headers={'Cache-Control': 'no-cache', 'Pragma': 'no-cache'})
+                except httpx.RequestError:
+                    report(side, before, None)
+                    raise
+                report(side, before, response)
             if self.traffic is not None:
                 self.traffic.http('EXECUTION', response)
             return response

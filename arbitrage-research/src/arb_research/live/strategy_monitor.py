@@ -693,7 +693,11 @@ class ResearchPaperMonitor:
 
     def _verify_book(self, market, side, raw, headers, before, after):
         # Diagnostic only. Never copy a response or its times into WS state.
+        if after['market'] != market['marketId']:
+            return  # A late response cannot replace the next market's diagnostics.
         try:
+            if after.get('checkError'):
+                raise ValueError(after['checkError'])
             evidence = verify_book(raw, headers, market=market, side=side, before=before, after=after)
         except ValueError as exc:
             evidence = dict(marketId=market['marketId'], side=side, atUs=after['atUs'], status=str(exc)[:80])
@@ -886,6 +890,8 @@ class ResearchPaperMonitor:
                     self.connection_status = "waiting_for_market"
                     await asyncio.sleep(self.config.discovery_interval_seconds)
                     continue
+                if self.active_market is None or self.active_market.market_id != market.market_id:
+                    self.rest_checks.clear()
                 self.active_market = market
                 self.known_markets[market.market_id] = market
                 self._record_market_definition(market)
@@ -1015,10 +1021,12 @@ class ResearchPaperMonitor:
         for token in market.token_by_outcome.values():
             if self.book_receive_sequence.get(token) != seq or self.book_source_us.get(token) != source:
                 continue
-            if event['event_type'] == 'book' or not source or received_us-source < 3_000_000:
+            if not source or received_us-source < 3_000_000:
                 self.stream_delay.windows.pop(token, None)
-            elif self.stream_delay.observe(token, source, received_us, time.monotonic(),
-                                           market_clock.snapshot()['status'] == 'synced'):
+            # A delayed full snapshot is neither recovery nor an advancing
+            # delta. Only the latter can build up evidence for a resubscribe.
+            elif event['event_type'] == 'price_change' and self.stream_delay.observe(
+                    token, source, received_us, time.monotonic(), market_clock.snapshot()['status'] == 'synced'):
                 return True
         return False
 

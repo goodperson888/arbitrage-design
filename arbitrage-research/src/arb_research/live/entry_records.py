@@ -224,7 +224,16 @@ def _finish(item, now, winner):
         through = min(now, stage['lastUs']+SECOND) if now < item['endUs'] else now
         item['stages'] = stage = summarize(stage, through)
     if 'gapSamples' in item:
-        item['gapSamples'] = sorted(item['gapSamples'], key=lambda x: -x['clockIntervalMs'])[:5]
+        # The worker keeps a bounded set for the whole market. Only show a
+        # timing if its skipped seconds overlap this rule's actual gaps, after
+        # merging sessions. The recovery tick itself may be outside the window.
+        def matches_gap(sample):
+            resumed = sample['atUs'] // SECOND * SECOND
+            skipped = resumed - sample['missedSeconds'] * SECOND
+            return any(skipped <= end and start < resumed for start, end in stage['gaps'])
+
+        samples = filter(matches_gap, item['gapSamples'])
+        item['gapSamples'] = sorted(samples, key=lambda x: -x['clockIntervalMs'])[:5]
     reason = item.get('rejection') or ''
     if final and final['status'] == 'filled':
         status, reason = 'filled', '重试后成交' if len(attempts) > 1 else '模拟成交'
