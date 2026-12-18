@@ -10,7 +10,7 @@ import threading
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
-from .combinations import CombinationObserver
+from .legacy_pair_cache import LegacyPairCache
 from .analysis_process import AnalysisProcess
 from .paper_analytics import PaperAnalyticsObserver
 from .paper_quality import PaperQualityObserver
@@ -99,8 +99,10 @@ class DashboardServer:
         health_provider=None,
         execution_health_provider=None,
         isolate_analysis=False,
+        candle_manager=None,
     ) -> None:
         self.state_provider = state_provider
+        self.candle_manager = candle_manager
         self.view_provider = view_provider
         self.health_provider = health_provider
         self.traffic_root = data_root
@@ -113,30 +115,13 @@ class DashboardServer:
         self.gate_state_path = gate_state_path
         # Built once for display; no extra per-tick work or journal changes.
         self._inventory_rules = json.dumps(build_rulebook(), ensure_ascii=False).encode()
-        self.account_process = AnalysisProcess('paper') if isolate_analysis else None
-        self.combination_process = AnalysisProcess('combinations') if isolate_analysis else None
-        def observer(source, journal, definitions, fingerprint):
-            if self.combination_process:
-                return self.combination_process.register(source, journal, definitions, fingerprint)
-            return CombinationObserver(journal, definitions, fingerprint)
-        self.combination_observers = {}
-        self.combination_sources: list[dict[str, Any]] = []
-        if inventory_journal is not None:
-            from .candidates.inventory import FINGERPRINT, REGISTRY
-            self.combination_observers["inventory"] = observer('inventory',
-                inventory_journal, REGISTRY["strategies"], FINGERPRINT)
-            self.combination_sources.append(dict(source="inventory", label="原有81个候选策略",
-                executionDelayMs=None, definitions=len(REGISTRY["strategies"])))
+        self.source_labels = {'legacy': '原策略', 'inventory': '原有81个候选策略'}
         for config in combination_sources or []:
-            source = config.get("source")
-            if not isinstance(source, str) or not source or source == "inventory" or source in self.combination_observers:
-                raise ValueError("组合观察来源必须唯一，且不能覆盖原有策略")
-            self.combination_observers[source] = observer(source,
-                Path(config["journal"]), config["definitions"], config["fingerprint"])
-            self.combination_sources.append(dict(source=source, label=config.get("label", source),
-                executionDelayMs=config.get("executionDelayMs"), definitions=len(config["definitions"])))
-        # Preserve the original observer alias for existing callers.
-        self.combinations = self.combination_observers.get("inventory")
+            source = config.get('source')
+            if not isinstance(source, str) or not source or source == 't121-v1' or source in self.source_labels:
+                raise ValueError('组合观察来源必须唯一，且不能覆盖原有策略')
+            self.source_labels[source] = config.get('label', source)
+        self.account_process = AnalysisProcess() if isolate_analysis else None
         sources = dict(paper_journals or {})
         if inventory_journal is not None:
             sources["inventory"] = inventory_journal
@@ -149,6 +134,13 @@ class DashboardServer:
         self.live_comparison = LiveComparisonObserver(data_dir, sources)
         self.execution_diagnostics_path = Path(data_dir) / 'execution_diagnostics/diagnostics.sqlite3' if data_dir else None
         from .candidates import inventory as inventory_definitions, engine as legacy_definitions
+        from .partner_service import PartnerService
+        partner_sources = list(combination_sources or [])
+        if inventory_journal is not None:
+            partner_sources.insert(0,dict(source='inventory',journal=inventory_journal,
+                fingerprint=inventory_definitions.FINGERPRINT,definitions=inventory_definitions.REGISTRY['strategies']))
+        self.partners = PartnerService(data_dir,partner_sources,getattr(candle_manager,'candle',None))
+        self.legacy_cache = LegacyPairCache(data_dir, partner_sources)
         self.data_hub = DataHub(data_dir, data_root, contexts=[dict(
             kind="strategy-definitions", scope="current-at-export; match historical fingerprints before reuse",
             inventory=json.loads(self._inventory_rules), inventoryDefinitions=dict(
@@ -164,8 +156,6 @@ class DashboardServer:
     def start(self, startup=None) -> None:
         provider = self.state_provider
         gate_state_path = self.gate_state_path
-        combination_observers = self.combination_observers
-        combination_sources = self.combination_sources
         inventory_rules = self._inventory_rules
         analytics = self.paper_analytics
         quality = self.paper_quality
@@ -184,6 +174,39 @@ class DashboardServer:
                     self._send(b'{"ready":true}', 'application/json')
                     return
                 url = urlsplit(self.path)
+                if url.path == '/api/partners/legacy':
+                    if self._local_request():
+                        ids = {c['source']: [s['id'] for s in c['definitions']] for c in dashboard.partners.configs}
+                        self._send(json.dumps(ids).encode(), 'application/json')
+                    return
+                if url.path == '/api/partners':
+                    if not self._local_request():
+                        return
+                    try:
+                        args = parse_qs(url.query,max_num_fields=12)
+                        if any(len(v)!=1 for v in args.values()):
+                            raise ValueError('参数重复')
+                        result = dashboard.partners.query({k:v[0] for k,v in args.items()})
+                        self._send(json.dumps(result,ensure_ascii=False,allow_nan=False).encode(),'application/json')
+                    except (ValueError,TypeError) as exc:
+                        self._send(json.dumps(dict(error=str(exc)),ensure_ascii=False).encode(),'application/json',400)
+                    return
+                if url.path == '/api/t121':
+                    if not self._local_request():
+                        return
+                    try:
+                        from .candidates.candle_view import query
+                        args = parse_qs(url.query,max_num_fields=12)
+                        if any(len(v)!=1 for v in args.values()):
+                            raise ValueError('参数重复')
+                        payload, filename = query(dashboard.candle_manager,{k:v[0] for k,v in args.items()})
+                    except (ValueError,TypeError,KeyError) as exc:
+                        self._send(json.dumps(dict(error=str(exc)),ensure_ascii=False).encode(),'application/json',400)
+                        return
+                    headers = {'Content-Disposition':f'attachment; filename="{filename}"'} if filename else {}
+                    self._send(json.dumps(payload,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode(),
+                               'application/json; charset=utf-8',headers=headers)
+                    return
                 if url.path == '/api/paper-entries':
                     if not self._local_request():
                         return
@@ -248,12 +271,11 @@ class DashboardServer:
                     return
                 if url.path == "/api/analysis-status":
                     # This endpoint never acquires an observer's history lock.
-                    payload = dict(combinations=dashboard.combination_process.progress() if dashboard.combination_process
-                                   else {key: item.progress() for key, item in combination_observers.items()},
+                    payload = dict(
                         accounts=dashboard.account_process.progress() if dashboard.account_process
                                  else {key: item.progress() for key, item in analytics.items()}, quality=quality.progress(),
                         runtime=(health_provider() or {}).get('runtime', {}) if health_provider else {},
-                        labels={'legacy': '原策略', **{s['source']: s['label'] for s in combination_sources}})
+                        labels=dashboard.source_labels)
                     self._send(json.dumps(payload, ensure_ascii=False).encode(), "application/json")
                     return
                 if data_hub_http.get(self, data_hub, url):
@@ -335,44 +357,6 @@ class DashboardServer:
                         payload = json.dumps(book, ensure_ascii=False).encode()
                     self._send(payload, "application/json")
                     return
-                if url.path == "/api/combinations":
-                    args = parse_qs(url.query, keep_blank_values=True)
-                    value = lambda key, default="": args.get(key, [default])[0]
-                    source = value("source", "inventory")
-                    observer = combination_observers.get(source)
-                    if observer is None:
-                        if source != "inventory":
-                            self._send(json.dumps({"error": "未配置该组合观察批次", "source": source,
-                                "sources": combination_sources}, ensure_ascii=False).encode(), "application/json", 400)
-                        else:
-                            self._send(json.dumps({"meta": {"status": "disabled", "source": source},
-                                "source": source, "sources": combination_sources, "rows": [], "total": 0},
-                                ensure_ascii=False).encode(), "application/json")
-                        return
-                    source_info = next(item for item in combination_sources if item["source"] == source)
-                    try:
-                        payload = observer.query(sizing=value("sizing", "martin11"), mode=value("mode", "reverse"),
-                            sort=value("sort", "offsetRate"), search=value("search"), rule=value("rule"), peer=value("peer"),
-                            offset=int(value("offset", "0")), limit=int(value("limit", "30")),
-                            favorites=set(value("favorites").split(",")) if "favorites" in args else None,
-                            pair=value("pair"), since=max(0, int(value("since", "0"))),
-                            filters=value("filters", value("filter", "[]")),
-                            page=int(value("page")) if "page" in args else None,
-                            page_size=int(value("pageSize")) if "pageSize" in args else None,
-                            loss_page=int(value("lossPage", "1")), loss_page_size=int(value("lossPageSize", "50")),
-                            market_page=int(value("marketPage", "1")), market_page_size=int(value("marketPageSize", "50")),
-                            curve_limit=int(value("curveLimit", "400")), defer=value("async") == "1")
-                    except (ValueError, KeyError) as exc:
-                        self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
-                        return
-                    payload.update(source=source, label=source_info["label"],
-                        executionDelayMs=source_info["executionDelayMs"], sources=combination_sources)
-                    payload["meta"].update(source=source, label=source_info["label"],
-                        executionDelayMs=source_info["executionDelayMs"])
-                    if source != "inventory":
-                        payload["meta"]["scope"] = source
-                    self._send(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(), "application/json")
-                    return
                 if url.path == "/api/paper-analytics":
                     args = parse_qs(url.query, keep_blank_values=True)
                     value = lambda key, default="": args.get(key, [default])[0]
@@ -449,7 +433,7 @@ class DashboardServer:
                     self._send(json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode(), "application/json")
                     return
                 name = "index.html" if self.path in {"/", "/index.html"} else self.path.lstrip("/")
-                if name not in {"index.html", "monitor.css", "monitor.js", "analysis-ui.js", "state-poller.js", "traffic.js", "candidates.js", "inventory.js", "research.css", "combinations.js", "inventory-rules.js", "paper-ui.js", "data-quality.js", "live-comparison.js", "execution-diagnostics.js", "paper-entries.js", "data-hub.js", "data-hub.css", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
+                if name not in {"index.html", "monitor.css", "monitor.js", "analysis-ui.js", "state-poller.js", "traffic.js", "candidates.js", "inventory.js", "research.css", "inventory-rules.js", "paper-ui.js", "data-quality.js", "live-comparison.js", "execution-diagnostics.js", "paper-entries.js", "data-hub.js", "data-hub.css", "t121.js", "partners.js", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
                     self.send_error(404)
                     return
                 path = STATIC_DIR / name
@@ -464,25 +448,26 @@ class DashboardServer:
             def do_POST(self) -> None:  # noqa: N802
                 if data_hub_http.post(self, data_hub):
                     return
-                if self.path not in {"/api/book-audit", "/api/book-audit/cancel", "/api/live-comparison/link", "/api/live-comparison/unlink", '/api/combination-policy'}:
+                if self.path not in {"/api/book-audit", "/api/book-audit/cancel", "/api/live-comparison/link", "/api/live-comparison/unlink", '/api/partners/legacy-cache'}:
                     self.send_error(404)
                     return
                 try:
                     if not self._local_request():
                         return
                     request_label = "实盘对照" if self.path.startswith("/api/live-comparison/") else "校对"
+                    if self.path == '/api/partners/legacy-cache':
+                        if self.client_address[0] not in ('127.0.0.1', '::1'):
+                            self._send(b'{"error":"local access only"}', 'application/json', 403)
+                            return
+                        request_label = '旧组合缓存'
                     if self.headers.get_content_type() != "application/json":
                         raise ValueError(f"{request_label}请求必须为JSON")
                     length = int(self.headers.get("Content-Length", "0"))
                     if not 0 < length <= 8192:
                         raise ValueError(f"{request_label}请求大小无效")
                     body = json.loads(self.rfile.read(length))
-                    if self.path == '/api/combination-policy':
-                        if (not isinstance(body, dict) or set(body) != {'source', 'policy'} or
-                                body['source'] not in combination_observers or
-                                body['policy'] not in ('paused', 'demand', 'continuous')):
-                            raise ValueError('组合批次或同步模式无效')
-                        payload = combination_observers[body['source']].set_policy(body['policy'])
+                    if self.path == '/api/partners/legacy-cache':
+                        payload = dashboard.legacy_cache.request(body)
                         self._send(json.dumps(payload, ensure_ascii=False).encode(), 'application/json')
                         return
                     if self.path.startswith("/api/live-comparison/"):
@@ -569,11 +554,7 @@ class DashboardServer:
         comparison.start()
         if self.account_process:
             self.account_process.start()
-            self.combination_process.start()
             return
-        for observer in combination_observers.values():
-            observer.set_policy('demand')
-            observer.start(lazy=True)
         # Stagger the main ledger and previously used sources. Avoid creating
         # databases for every experiment on machines that never open them.
         warm_after = 5
@@ -585,15 +566,13 @@ class DashboardServer:
                 warm_after += 30
 
     def stop(self) -> None:
+        self.partners.stop()
         self.data_hub.stop()
         self.live_comparison.stop()
         self.paper_quality.stop()
         if self.account_process:
             self.account_process.stop()
-            self.combination_process.stop()
         else:
-            for observer in self.combination_observers.values():
-                observer.stop()
             for reader in self.paper_analytics.values():
                 reader.stop()
         if self._server is not None:

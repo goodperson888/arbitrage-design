@@ -71,7 +71,7 @@ class StartupDashboard:
                     body, kind = json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8"
                 elif data_dir is not None and path in {"/", "/index.html", "/monitor.css", "/research.css",
                         "/data-hub.css", "/paper-ui.js", "/analysis-ui.js", "/state-poller.js", "/monitor.js", "/candidates.js",
-                        "/inventory.js", "/combinations.js", "/inventory-rules.js", "/data-quality.js",
+                        "/inventory.js", "/partners.js", "/t121.js", "/inventory-rules.js", "/data-quality.js",
                         "/live-comparison.js", "/data-hub.js", "/vendor/echarts-5.6.0.min.js"}:
                     name = "index.html" if path == "/" else path.lstrip("/")
                     body = (Path(__file__).parent / "static" / name).read_bytes()

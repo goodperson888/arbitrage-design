@@ -259,6 +259,7 @@
       ${comparisonTable(c, selected)}
       ${UI.accountMount(source, a, c.recentEvents)}
       ${retryRows(c, a)}
+      ${sizing==='martin11' && (source==='inventory'||source.startsWith('new-methods-')&&source.endsWith('-d300'))?`<a href="#partners" data-find-partner="${esc(source+'/'+d.id)}">寻找搭档</a>`:''}
       <details data-fold="${esc(source + ':' + a.id)}:rules"><summary>策略规则、成交口径与历史参考</summary>
       ${source === "inventory" ? window.InventoryRules.rule(d.id, c.fingerprint) + window.InventoryRules.shared(sizing, c.fingerprint, `inventory:${d.id}`) : `<div data-persist-key="rules:${esc(source + ':' + a.id)}" data-rule-source="${esc(source)}" data-rule-id="${esc(d.id)}" data-rule-sizing="${esc(sizing)}"><p role="status">正在读取该批次冻结规则…</p></div>`}
       <p>UP / DOWN共享本账户；账户启用：${stamp(a.startedUs)}。</p>

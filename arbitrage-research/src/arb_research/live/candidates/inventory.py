@@ -212,6 +212,9 @@ class InventoryEngine:
         self._event('NO_FILL', now, a, marketId=p['market']['marketId'], side=p['side'], reason=reason,
                     executionEvidence=execution_evidence(p, book, now, reason=reason, time_sync=time_sync))
 
+    def _execution_quote(self, book, budget, cap):
+        return buy_budget(book['asks'], D(budget), D(cap))
+
     def _execute(self, a, market, books, feed, now):
         p = a['pending']
         if now < p['dueUs']:
@@ -229,7 +232,7 @@ class InventoryEngine:
             return self._no_fill(a, now, '执行时校时不可用', book, feed.get('timeSync'))
         if not fresh(book, now):
             return self._no_fill(a, now, '执行时盘口缺失或超过2秒', book, feed.get('timeSync'))
-        fill = buy_budget(book['asks'], D(p['budget']), D(p['cap']))
+        fill = self._execution_quote(book, p['budget'], p['cap'])
         if not fill:
             return self._no_fill(a, now, '执行时限价内深度不足完整预算', book, feed.get('timeSync'))
         a['pending'] = None

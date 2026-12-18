@@ -303,7 +303,6 @@ function render(state) {
   if (state.startup?.ready !== false) {
     if (window.renderCandidates && visible("panel-strategies") && visible("panel-candidates") && state.candidates) window.renderCandidates(state);
     if (window.renderInventory && visible("panel-strategies") && visible("panel-inventory")) window.renderInventory(state);
-    if (window.renderCombinations && visible("panel-combinations")) window.renderCombinations(state);
   }
 
   const storage = state.storage || {};
@@ -338,9 +337,7 @@ function stateURL() {
   if (!document.hidden) {
     if (shown("panel-strategies")) {
       if (shown("panel-candidates")) view = "candidates";
-      else { view = "inventory"; source = window.inventoryStateSource?.() || "inventory"; }
-    } else if (shown("panel-combinations")) {
-      view = "inventory"; source = $("combination-source")?.value || "inventory";
+      else if (!shown("panel-t121")) { view = "inventory"; source = window.inventoryStateSource?.() || "inventory"; }
     }
   }
   return `/api/state?${new URLSearchParams({ view, source })}`;
@@ -372,7 +369,7 @@ const statePoller = window.MonitorPolling.createPoller({
   },
 });
 window.addEventListener("monitor-tab-change", () => statePoller.refresh());
-for (const id of ["inventory-source", "inventory-execution", "combination-source"]) {
+for (const id of ["inventory-source", "inventory-execution"]) {
   $(id)?.addEventListener("change", () => queueMicrotask(() => statePoller.refresh()));
 }
 document.addEventListener("visibilitychange", () => { statePoller.refresh(); healthPoller.refresh(); });

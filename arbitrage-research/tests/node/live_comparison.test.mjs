@@ -169,7 +169,7 @@ test('failed association reports validation clearly and always restores controls
 function navigationView(hash) {
   const nodes = new Map(), events = new Map(), microtasks = [];
   const controls = {
-    'tab-original': 'panel-original', 'tab-strategies': 'panel-strategies', 'tab-combinations': 'panel-combinations',
+    'tab-original': 'panel-original', 'tab-strategies': 'panel-strategies', 'tab-partners': 'panel-partners',
     'tab-quality': 'panel-quality', 'tab-live-comparison': 'panel-live-comparison', 'tab-data-hub': 'panel-data-hub', 'tab-inventory': 'panel-inventory', 'tab-candidates': 'panel-candidates',
   };
   const node = (id) => {
@@ -194,9 +194,10 @@ function navigationView(hash) {
 test('data hub extends navigation while preserving all prior hashes and keyboard navigation', () => {
   for (const [hash, main, source] of [
     ['#original', 'original'], ['#inventory', 'strategies', 'inventory'], ['#candidates', 'strategies', 'candidates'],
-    ['#strategies', 'strategies', 'inventory'], ['#combinations', 'combinations'], ['#quality', 'quality'], ['#live-comparison', 'live-comparison'], ['#data-hub', 'data-hub'],
+    ['#strategies', 'strategies', 'inventory'], ['#combinations', 'partners'], ['#partners', 'partners'], ['#quality', 'quality'], ['#live-comparison', 'live-comparison'], ['#data-hub', 'data-hub'],
   ]) {
     const view = navigationView(hash);
+    if (hash === '#combinations') assert.equal(view.location.hash, '#partners');
     assert.equal(view.node(`panel-${main}`).hidden, false, hash);
     assert.equal(view.node(`tab-${main}`).attrs['aria-selected'], 'true', hash);
     if (source) assert.equal(view.node(`panel-${source}`).hidden, false, hash);

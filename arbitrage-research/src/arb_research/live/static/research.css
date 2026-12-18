@@ -8,12 +8,12 @@
 .research-controls input[type="search"], .research-controls select { min-height: 44px; width: 100%; padding: 8px 12px; border: 1px solid var(--color-border); border-radius: 8px; color: var(--color-foreground); background: var(--color-surface); font: inherit; max-width: 280px; }
 .research-controls .research-check { display: flex; align-items: center; }
 .inventory-table { min-width: 1550px; }
-.inventory-table, .combination-table { font-variant-numeric: tabular-nums; }
+.inventory-table, #panel-partners table { font-variant-numeric: tabular-nums; }
 .inventory-table > thead th:first-child, .inventory-table > tbody > tr > th:first-child { min-width: 210px; max-width: 270px; }
 .inventory-table > tbody > tr:not(.detail-row) > td:last-child { min-width: 200px; max-width: 280px; }
 .inventory-sub { display: block; margin-top: 5px; color: var(--color-secondary-text); font-size: 12px; font-weight: 400; line-height: 1.6; }
-.inventory-rule, .combination-rule { border: 0; border-bottom: 1px dotted var(--color-primary); padding: 8px 0; min-height: 44px; background: transparent; color: var(--color-primary); font: inherit; text-align: left; cursor: pointer; }
-.inventory-rule:hover, .combination-rule:hover { text-decoration: underline; }
+.inventory-rule { border: 0; border-bottom: 1px dotted var(--color-primary); padding: 8px 0; min-height: 44px; background: transparent; color: var(--color-primary); font: inherit; text-align: left; cursor: pointer; }
+.inventory-rule:hover { text-decoration: underline; }
 .row-chevron { display: inline-block; margin-right: 7px; font-size: 20px; transition: transform 160ms ease; }
 [aria-expanded="true"] > .row-chevron { transform: rotate(90deg); }
 .is-expanded { background: var(--color-surface-raised); }
@@ -22,24 +22,20 @@
 .row-detail p, #inventory-version { overflow-wrap: anywhere; }
 .row-detail h3 { margin-top: 0; }
 .row-detail .table-scroll { max-width: 100%; }
-.inventory-rule:focus-visible, .combination-rule:focus-visible,
+.inventory-rule:focus-visible,
 .inventory-controls input:focus-visible, .inventory-controls select:focus-visible,
-#panel-inventory .table-scroll:focus-visible, #panel-combinations :is(button,input,select,.table-scroll):focus-visible { outline: 3px solid var(--color-accent); outline-offset: 3px; }
-#panel-inventory > *, #inventory-group-panel, #inventory-group-panel > *, #panel-combinations > * { min-width: 0; }
-#panel-combinations [aria-pressed="true"] { color: var(--color-primary); border-color: var(--color-primary); }
-.combination-table { min-width: 1660px; }
-.combination-table > tbody > tr > th { min-width: 270px; max-width: 340px; }
-.combination-table > tbody > tr > td { min-width: 95px; }
+#panel-inventory .table-scroll:focus-visible, #panel-partners :is(button,input,select,.table-scroll):focus-visible { outline: 3px solid var(--color-accent); outline-offset: 3px; }
+#panel-inventory > *, #inventory-group-panel, #inventory-group-panel > *, #panel-partners > * { min-width: 0; }
+#panel-partners [aria-pressed="true"] { color: var(--color-primary); border-color: var(--color-primary); }
 .research-pagination { display: flex; justify-content: flex-end; gap: var(--space-lg); margin-top: var(--space-xl); }
 .research-pagination button, .research-favorite, .detail-scope button { min-height: 44px; padding: 8px 12px; color: var(--color-foreground); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 8px; font: inherit; cursor: pointer; }
 .research-favorite[aria-pressed="true"] { color: var(--color-primary); border-color: var(--color-primary); }
-#panel-combinations button:disabled { opacity: .5; cursor: default; }
+#panel-partners button:disabled { opacity: .5; cursor: default; }
 .detail-scope { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
 .research-badge { display: inline-block; padding: 3px 7px; margin: 3px 3px 0 0; border: 1px solid var(--color-border); border-radius: 5px; font-size: 12px; color: var(--color-secondary-text); white-space: nowrap; }
 .research-badge.warning { color: var(--color-warning); }
 .research-positive { color: var(--color-success); }
 .research-negative { color: var(--color-danger); }
-.combination-chart { width: 100%; height: auto; max-height: 240px; border: 1px solid var(--color-border); border-radius: 8px; }
 .chart-legend { display: flex; flex-wrap: wrap; gap: 20px; font-size: 13px; }
 .chart-legend .leg-a { color: var(--color-primary); }
 .chart-legend .leg-b { color: var(--color-accent); }
@@ -267,6 +263,16 @@
 .traffic-stats strong { display: block; margin-top: 6px; font-size: 19px; color: var(--color-foreground); }
 .traffic-table { min-width: 670px; width: 100%; }
 .traffic-table td span { display: inline-block; color: var(--color-primary); min-width: 48px; text-align: right; }
+#t121-rows [data-group], #t121-detail summary { cursor:pointer; }
+#t121-rows [data-group] button { text-align:left; color:var(--color-primary); background:transparent; border:0; cursor:pointer; font:inherit; max-width:32ch; white-space:normal; }
+#t121-rows td.t121-expanded { padding:16px; text-align:left; white-space:normal; background:var(--color-surface); }
+#t121-detail { width:min(100%, calc(100vw - 110px)); position:sticky; left:12px; line-height:1.75; overflow-wrap:anywhere; }
+.t121-tabs,.t121-comparison,.t121-levels { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:12px 0; }
+.t121-tabs a { margin-left:auto; color:var(--color-primary); }
+#t121-detail button,.t121-levels span { font:inherit; padding:7px 12px; min-height:38px; border-radius:8px; border:1px solid var(--color-border); background:var(--color-surface); color:inherit; white-space:normal; }
+#t121-detail button { cursor:pointer; }
+#t121-detail button[aria-pressed=true], #t121-detail button:hover { color:var(--color-primary); border-color:currentColor; background:color-mix(in srgb,var(--color-primary) 8%,transparent); }
+.t121-events { line-height:2; max-height:340px; overflow:auto; margin:12px 0; font-variant-numeric:tabular-nums; }
 .traffic-table :is(th, td) { font-size: 12px; }
 .traffic-table tbody th { color: var(--color-foreground); }
 @media (max-width: 760px) {

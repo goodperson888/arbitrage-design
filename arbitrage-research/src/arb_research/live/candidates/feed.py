@@ -80,7 +80,8 @@ class BinanceFeed:
             for row in response.json():
                 bar = {"openUs": int(row[0]) * 1000, "endUs": (int(row[0]) + 60_000) * 1000,
                        "open": float(row[1]), "high": float(row[2]),
-                       "low": float(row[3]), "close": float(row[4])}
+                       "low": float(row[3]), "close": float(row[4]),
+                       "volume": float(row[5]) if len(row) > 5 else None}
                 self.accept_bar(bar, received, bar["endUs"] <= received)
         await self.checkpoint()
 
@@ -110,7 +111,8 @@ class BinanceFeed:
                             self.accept_bar({"openUs": int(k["t"]) * 1000,
                                              "endUs": (int(k["t"]) + 60_000) * 1000,
                                              "open": float(k["o"]), "high": float(k["h"]),
-                                             "low": float(k["l"]), "close": float(k["c"])}, received, bool(k["x"]))
+                                             "low": float(k["l"]), "close": float(k["c"]),
+                                             "volume": k.get("v")}, received, bool(k["x"]))
                             if k["x"]:
                                 await self.checkpoint()
                         # recv() may return buffered trades without suspending.

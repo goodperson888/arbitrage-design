@@ -8,8 +8,8 @@ const response = value => ({ ok: true, json: async () => value });
 test('diagnostics distinguish sleep, pause, backlog and stalled progress', () => {
   const idle = { phase: 'ready', active: false, policy: 'demand' };
   const paused = { ...idle, policy: 'paused', remainingSeconds: 100 };
-  const html = diagnostics({ labels: { foo: '<foo>' }, combinations: { foo: idle, bar: paused },
-    accounts: { foo: { phase: 'reading', lastProgressSeconds: 60, backlogBytes: 2048 } } });
+  const html = diagnostics({ labels: { foo: '<foo>' },
+    accounts: { idle, paused, foo: { phase: 'reading', lastProgressSeconds: 60, backlogBytes: 2048 } } });
   assert.match(html, /按需休眠/);
   assert.match(html, /已暂停/);
   assert.match(html, /60 秒未读取新记录/);

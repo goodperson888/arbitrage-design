@@ -16,13 +16,13 @@ import threading
 from time import perf_counter
 
 from .analysis_checkpoint import HISTORY_GATE, HISTORY_SLICE_SECONDS, restore_fields
+from .pair_performance import performance
 from .analysis_index import AnalysisIndex, AnalysisViews
 from .paper_analytics import (DAY_US, FILTER_FIELDS, account_status, equity_curve, filter_rows,
                               loss_runs, paginate, parse_filters, sample_curve)
 
 
 VERSION = "combinations-v1"
-PAIR_CAPITAL = D(4094)  # Two original paper accounts, each funded with 2047U.
 COUNTS = ("markets", "legAMarkets", "legBMarkets", "bothMarkets", "oppositeMarkets",
           "sameSideMarkets", "nonOverlapMarkets", "onlyAMarkets", "onlyBMarkets",
           "pendingMarkets", "settledMarkets", "bothWon", "bothLost", "aWonBLost", "aLostBWon")
@@ -75,13 +75,6 @@ def contribution(a, b):
         r["matchedQuantity"] = q
         r["pairedNetPnl"] = q * (1 - a["cost"] / a["quantity"] - b["cost"] / b["quantity"])
     return r
-
-
-def performance(pnl, peak, trough, drawdown, market_loss):
-    """Settled returns only; committed position costs are not realized losses."""
-    return dict(capital=float(PAIR_CAPITAL), returnRate=float(pnl / PAIR_CAPITAL),
-                currentDrawdown=float(peak - pnl), maxDrawdown=float(drawdown),
-                maxNetLoss=float(max(D(0), -trough)), maxMarketLoss=float(market_loss))
 
 
 class Pair:

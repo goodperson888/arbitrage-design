@@ -105,7 +105,10 @@ def test_application_copy_from_actual_repository_preserves_sources(tmp_path):
         str(app / 'arbitrage-research/src'), sysconfig.get_paths()['purelib']],
         cwd=app, check=True)
     assert (app / "arbitrage-research/src/arb_research/live/static/inventory.js").is_file()
-    for name in ("data_hub/service.py", "data_hub/registry.py", "data_hub/http.py",
+    for name in ('combinations.py', 'static/combinations.js'):
+        assert not (app / 'arbitrage-research/src/arb_research/live' / name).exists()
+    for name in ('partner_service.py', 'legacy_pair_cache.py', 'pair_performance.py', 'static/partners.js',
+                 "data_hub/service.py", "data_hub/registry.py", "data_hub/http.py",
                  "static/data-hub.js", "static/data-hub.css"):
         assert (app / "arbitrage-research/src/arb_research/live" / name).is_file()
     # Every Python package and static resource is available at the same path.

@@ -20,7 +20,8 @@
     <script src="/traffic.js" defer></script>
     <script src="/candidates.js" defer></script>
     <script src="/inventory.js" defer></script>
-    <script src="/combinations.js" defer></script>
+    <script src="/t121.js" defer></script>
+    <script src="/partners.js" defer></script>
     <script src="/live-comparison.js" defer></script>
     <script src="/data-hub.js" defer></script>
   </head>
@@ -70,12 +71,12 @@
         <summary>系统性能诊断</summary>
         <p id="analysis-runtime" class="candidate-note">正在读取主程序和统计进程状态…</p>
         <div class="table-scroll"><table class="candidate-table"><thead><tr><th>观察批次</th><th>状态</th><th>统计进程</th><th>已读 / 账本</th><th>待读</th><th>近一分钟速度</th><th>已保存位置</th><th>索引大小</th><th>说明</th></tr></thead><tbody id="analysis-workers"></tbody></table></div>
-        <p class="candidate-note">已保存位置是重启后可继续读取的位置。按需休眠时暂停更新组合，纸上交易和采集继续运行。</p>
+        <p class="candidate-note">已保存位置是重启后可继续读取的位置。组合研究按需读取，进度显示在组合研究页。</p>
       </details>
       <nav class="monitor-tabs" role="tablist" aria-label="纸上研究主导航">
         <button id="tab-original" role="tab" aria-selected="true" aria-controls="panel-original" type="button">实时监控</button>
         <button id="tab-strategies" role="tab" aria-selected="false" aria-controls="panel-strategies" tabindex="-1" type="button">策略观察</button>
-        <button id="tab-combinations" role="tab" aria-selected="false" aria-controls="panel-combinations" tabindex="-1" type="button">组合研究</button>
+        <button id="tab-partners" role="tab" aria-selected="false" aria-controls="panel-partners" tabindex="-1" type="button">组合研究</button>
         <button id="tab-quality" role="tab" aria-selected="false" aria-controls="panel-quality" tabindex="-1" type="button">数据校验</button>
         <button id="tab-live-comparison" role="tab" aria-selected="false" aria-controls="panel-live-comparison" tabindex="-1" type="button">实盘对照</button>
         <button id="tab-data-hub" role="tab" aria-selected="false" aria-controls="panel-data-hub" tabindex="-1" type="button">数据归集</button>
@@ -300,11 +301,29 @@
 
       </div>
       <section id="panel-strategies" class="monitor-pane" role="tabpanel" aria-labelledby="tab-strategies" hidden>
-        <div class="paper-source-intro panel"><h2>纸上策略观察</h2><p>全部策略包括原81条与新方法首批63条。早期6个候选保留独立入口。账户收益分别统计。</p></div>
+        <div class="paper-source-intro panel"><h2>纸上策略观察</h2><p>原81条和新方法63条共用下方排行榜。<a href="#partners" data-partner-rank>查看包含爆量与锥形的全局排名</a></p></div>
         <nav class="monitor-tabs paper-source-tabs" role="tablist" aria-label="策略账本来源">
           <button id="tab-inventory" role="tab" aria-selected="true" aria-controls="panel-inventory" type="button">全部策略</button>
           <button id="tab-candidates" role="tab" aria-selected="false" aria-controls="panel-candidates" tabindex="-1" type="button">6个早期候选</button>
+          <button id="tab-t121" role="tab" aria-selected="false" aria-controls="panel-t121" tabindex="-1" type="button">爆量与锥形 · 392组</button>
         </nav>
+      <section id="panel-t121" class="monitor-pane" role="tabpanel" aria-labelledby="tab-t121" hidden>
+        <article class="panel">
+          <div class="panel-heading"><h2 id="t121-count">独立纸上账户 · 937个版本</h2><span class="mode-badge">1U 起投 · 11档</span></div>
+          <p id="t121-health" role="status">正在读取账户摘要…</p>
+          <div class="candidate-toolbar inventory-controls">
+            <label>搜索<input type="search" id="t121-q" placeholder="信号编号、锥形、量倍数"></label>
+            <label>历史分组<select id="t121-pool"><option value="">全部分组</option><option value="A">A · 至少100笔</option><option value="B">B · 胜率≥60%且至少10笔</option></select></label>
+            <label>方向<select id="t121-action"><option value="">顺向与反向</option><option>顺</option><option>反</option></select></label>
+            <label>最多跟随<select id="t121-h"><option value="">全部局数</option><option value="1">1局</option><option value="2">2局</option><option value="3">3局</option><option value="4">4局</option><option value="5">5局</option><option value="0">至首次获胜</option></select></label>
+            <label>排序<select id="t121-sort"><option value="signal">信号编号</option><option value="pnl">收益从高到低</option><option value="fills">成交从多到少</option><option value="maxDrawdown">回撤从低到高</option><option value="maxLossStreak">连亏从少到多</option></select></label>
+          </div>
+          <div id="t121-filters"></div>
+          <p class="candidate-note">每行展示当前排序下第一个命中版本的纸上数据。展开可对比同组全部版本，收益不可相加。历史分组仅供识别，账户从启用起计算。</p>
+          <div class="table-scroll"><table class="candidate-table"><thead><tr><th>开仓条件</th><th>命中 / 全部</th><th>展示版本</th><th>成交 / 胜率</th><th>已结算收益</th><th>本金收益率</th><th>最大回撤</th><th>最长连亏</th><th>状态</th></tr></thead><tbody id="t121-rows"></tbody></table></div>
+          <div id="t121-pagination"></div>
+        </article>
+      </section>
       <section id="panel-candidates" class="monitor-pane" role="tabpanel" aria-labelledby="tab-candidates" hidden>
         <article class="panel candidate-intro">
           <div class="panel-heading">
@@ -385,46 +404,29 @@
         </details>
       </section>
       </section>
-      <section id="panel-combinations" class="monitor-pane" role="tabpanel" aria-labelledby="tab-combinations" hidden>
-        <article class="panel candidate-intro">
-          <div class="panel-heading"><div><p class="section-label">共用行情 · 全量自动比较</p><h2>寻找能补回亏损、补充机会的搭档</h2></div><span class="mode-badge">独立账本组合观察</span></div>
-          <p>自动比较所选批次内的全部两两组合。原81条、新方法63条的300毫秒与1秒观察分别比较，不跨批次或执行延迟混算。反向对冲看同场相反持仓的亏损补偿；机会互补看仅A或仅B成交的收益。各策略沿用自己的下注与倍投进度。</p>
-          <p id="combination-health" role="status">打开页面后读取完整纸上账本</p>
-          <div class="candidate-toolbar research-controls"><label>本批次组合同步<select id="combination-policy"><option value="demand">按需计算</option><option value="continuous">持续计算</option><option value="paused">暂停计算</option></select></label>
-          <span class="candidate-note">按需模式离开本批次约15秒后暂停。只影响组合统计，重启后恢复按需。</span></div>
-          <p id="combination-coverage" class="candidate-note">历史研究回测不混入本页。已有纸上记录会完整回读；新记录在后台增量汇总。</p>
-          <div id="combination-progress"></div>
-          <p id="combination-request-status" class="candidate-note" role="status"></p>
-          <div id="combination-error" class="error-banner" role="alert" hidden></div>
-        </article>
-        <div class="monitor-tabs" role="group" aria-label="组合榜单">
-          <button type="button" data-combination-mode="reverse" aria-pressed="true">反向对冲榜</button>
-          <button type="button" data-combination-mode="exclusive" aria-pressed="false">机会互补榜</button>
-          <button type="button" data-combination-mode="all" aria-pressed="false">全部组合</button>
-        </div>
-        <div id="combination-filters"></div>
-        <div class="candidate-toolbar research-controls">
-          <label>组合观察批次<select id="combination-source"><option value="inventory">原候选81条</option></select></label>
-          <label>账本<select id="combination-sizing"><option value="martin11">独立11档倍投</option><option value="fixed">固定1U</option></select></label>
-          <label>排序<select id="combination-sort"><option value="offsetRate">亏损补偿比例</option><option value="offsetAmount">亏损补偿金额</option><option value="oppositeMarkets">反向场数</option><option value="oppositeRate">反向覆盖比例</option><option value="exclusivePnl">仅一腿参与的收益</option><option value="pnl">组合净收益 / 本金收益率</option><option value="maxMarketLoss">最大单场净亏损由小到大</option><option value="maxNetLoss">累计净亏损最高值由小到大</option><option value="currentDrawdown">当前回撤由小到大</option><option value="maxDrawdown">最大回撤由小到大</option><option value="drawdownReduction">回撤低于两条单腿的幅度</option><option value="markets">总参与场数</option></select></label>
-          <label>搜索<input id="combination-search" type="search" placeholder="策略名称或编号"></label>
-          <label>包含策略<select id="combination-rule"><option value="">全部策略</option></select></label>
-          <label>指定搭档（可选）<select id="combination-peer"><option value="">自动全量比较</option></select></label>
-          <label class="research-check"><input id="combination-favorites" type="checkbox"> 只看收藏</label>
-        </div>
+      <section id="panel-partners" class="monitor-pane" role="tabpanel" aria-labelledby="tab-partners" hidden>
         <article class="panel">
-          <div class="panel-heading"><h2 id="combination-count">正在读取组合</h2><span id="combination-page" class="candidate-note"></span></div>
-          <p class="candidate-note">点击组合在本行下展开。各组合是替代观察方案，包含同一条策略的多组收益不可累加。样本少、同向叠加、失败轮和余额停止会保留标记。收益率＝已结算净收益÷4094U原组合本金（非年化）；亏损与回撤均按已结算记录计算，持仓浮盈亏未计入。</p>
-          <div class="table-scroll" tabindex="0" aria-label="自动组合比较表，可横向滚动"><table class="candidate-table combination-table"><thead><tr><th>策略A / 策略B</th><th>总场 / A / B</th><th>反向 / 同向</th><th>仅A / 仅B</th><th>仅A / 仅B收益</th><th>亏损补偿 / 比例</th><th>A / B收益</th><th>当前净收益 / 收益率</th><th>最大亏损<br>单场 / 累计净亏</th><th>回撤<br>当前 / 最大</th><th>样本 / 风险</th><th>收藏</th></tr></thead><tbody id="combination-rows"><tr><td colspan="12">等待读取</td></tr></tbody></table></div>
-          <div id="combination-pagination"></div>
+          <div class="panel-heading"><h2>跨批次寻找搭档</h2><span class="mode-badge">11档倍投 · 基准成交口径</span></div>
+          <div class="monitor-tabs" id="partners-modes" role="group" aria-label="搭档分析"></div>
+          <div class="candidate-toolbar research-controls">
+            <label>统计区间<select id="partners-period"><option value="1">近24小时</option><option value="7" selected>近7天</option><option value="30">近30天</option><option value="0">全部历史</option><option value="custom">自定义</option></select></label>
+            <span id="partners-dates" hidden><input aria-label="起始日期" id="partners-from" type="date"> 至 <input aria-label="截止日期" id="partners-to" type="date"></span>
+            <label>搜索策略 / 搭档<input type="search" id="partners-q" placeholder="编号或名称"></label>
+            <label>最少结算笔数<input type="number" id="partners-minimum" min="0" value="0"></label>
+            <label id="partners-order">排序<select id="partners-sort"><option value="pnl">收益高</option><option value="dd">回撤低</option><option value="count">成交多</option><option value="streak">连亏少</option></select></label>
+          </div>
+          <p id="partners-choice"></p><p id="partners-status" role="status"></p>
+          <p class="candidate-note">主策略按结算笔数从多到少分批。按入场时间统计双方启用后的已结算交易，天数按北京时间。停单账户仅参与排名和手选，详情截至首个停单或区间结束。断档和待结算可能影响独有场次，未联合扣减盘口深度。</p>
+          <details><summary>推荐依据与限制</summary><p>每批最多取12条主策略与全部符合条件的搭档比较，显示本批前30对。指定主策略可直接查全部搭档中的前30对。反向按同场方向相反次数，详情另核对持仓重叠。机会按独有场数乘较少一方笔数占总场次的比例。亏损互补按一方亏损另一方盈利的天数。高档错峰按双方各自第5档以上次数的较小值减同场高档次数，再除以1加同场高档次数。相似按同向场数除以总场数，金额可能不同。综合分为反向场数加0.2倍独有场数加互补天数，减同输场数和2倍同时高档场数，再除以总场数与30的较大值。只展示正分，分数仅用于找线索。收藏保存在当前浏览器。</p></details>
         </article>
-        <details class="panel candidate-rules"><summary>统计公式、实时范围与收藏说明</summary>
-          <p>反向对冲要求同一市场、相反方向、持仓时间重叠。A亏损被补回的金额＝min(A该场净亏损，B该场正净收益)，反向也计算。补偿比例＝累计补回金额÷两腿全部已结算亏损金额；未参与及未结算不算亏损。等份配对净收益单列，不能把整个组合的利润都叫对冲收益。</p>
-          <p>机会互补按市场判断仅A或仅B成交；对应收益只包含该侧已结算订单。若另一腿尚有持仓，标记待结算；同场双方成交也会列出同赢、同输或一赢一输。多了交易机会不保证收益提高。</p>
-          <p>组合收益按两条原账户实际结算时点合并，相同时间的结算一起计入回撤；原账户轮次保持不变。各账户独立假设成交，同向共享深度未联合扣减，因此本页是观察结果，尚未验证联合下单可执行性。</p>
-          <p>最大单场净亏损＝同场所有参与订单结算后净亏损的最大值；累计净亏损最高值＝累计已结算收益低于0的最大金额。当前回撤＝历史累计收益高点−当前累计收益，最大回撤＝历史各时点回撤的最大值。例如先赚10U再亏7U，仍盈利3U，累计净亏为0，当前回撤为7U。所有指标直接从原账本计算，无需新增采集。</p>
-          <p>收藏保存在当前浏览器。详情可切换完整账本或收藏后的新入场记录；后者沿用原账户当时档位，不是新建1U账户。浏览器清理数据会清除收藏，原策略账本不受影响。全页时间统一为北京时间（Asia/Shanghai）。</p>
-          <p>组合汇总在独立线程按成交和结算事件增量更新，没有额外行情连接，不为每组重复保存逐秒数据。完整账本是唯一原始依据，页面不从最近几十条事件推算全程结果。</p>
+        <article class="panel"><div id="partners-results" class="table-scroll"></div><div class="candidate-toolbar" id="partners-pages"></div></article>
+        <article class="panel" id="partners-detail" hidden></article>
+        <details class="panel" id="partners-maintenance">
+          <summary>旧版全量组合缓存</summary>
+          <p>只清理已停用的全量组合索引。保留交易记录、账户统计、新版组合索引和收藏。</p>
+          <button type="button" id="partners-preview">查看可释放空间</button>
+          <div id="partners-files" role="status"></div>
+          <button type="button" id="partners-clean" hidden>确认永久删除上述旧缓存</button>
         </details>
       </section>
       <section id="panel-quality" class="monitor-pane" role="tabpanel" aria-labelledby="tab-quality" hidden>

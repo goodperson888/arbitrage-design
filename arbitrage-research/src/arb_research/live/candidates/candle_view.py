@@ -1,0 +1,88 @@
+"""Bounded, read-only views. No full journal scan, even on a cold start."""
+from contextlib import closing
+import json
+import sqlite3
+
+from .candle_signals import BATCH, RULES
+from ..paper_analytics import filter_rows
+
+
+def listing(engine, args):
+    page = max(1,int(args.get('page',1)))
+    size = int(args.get('size',30))
+    search = args.get('q','').strip().lower()
+    order = args.get('sort','signal')
+    if size not in (30,50,100) or order not in ('signal','pnl','fills','maxDrawdown','maxLossStreak'):
+        raise ValueError('分页或排序无效')
+    snapshot = engine.summary
+    rows = []
+    for k,s in engine.specs.items():
+        group = engine.groups[s['group']]
+        if search and search not in f"{group['name']} {k} {s['action']}".lower():
+            continue
+        if args.get('pool') and args['pool']!=s['pool'] or args.get('action') and args['action']!=s['action']:
+            continue
+        if args.get('h') and args['h']!=str(s['horizon']):
+            continue
+        rows.append(dict(s,**snapshot[k],observationDays=(engine.last_tick-engine.started)/86400000000))
+    rows = filter_rows(rows,args.get('filters','[]'))
+    rows.sort(key=lambda r:r[order],reverse=order in ('pnl','fills'))
+    groups = {}
+    for r in rows:
+        group = engine.groups[r['group']]
+        if group['id'] not in groups:
+            groups[group['id']] = dict(id=group['id'],name=group['name'],total=len(group['versions']),
+                                       best=r,matched=[])
+        groups[group['id']]['matched'].append(r['id'])
+    pages = max(1,(len(groups)+size-1)//size)
+    page = min(page,pages)
+    return dict(rows=list(groups.values())[(page-1)*size:page*size],page=page,totalPages=pages,
+                total=len(groups),versions=len(rows),bars=engine.ready_bars,start=engine.started,
+                tick=engine.last_tick,revision=engine.revision,market=engine.market_id,
+                ready=bool(engine.market_id and engine.market_id==engine.processed))
+
+
+def detail(engine, uid, args):
+    spec = engine.specs[uid]
+    group = engine.groups[spec['group']]
+    tab = args.get('tab','summary')
+    if tab not in ('summary','trades','losses','issues','levels'):
+        raise ValueError('未知详情')
+    page = max(1,min(1000000,int(args.get('page',1))))
+    # Independent WAL read transaction. No locks on the order worker.
+    with closing(sqlite3.connect(engine.path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+        db.execute('BEGIN')
+        a = json.loads(db.execute('SELECT body FROM balances WHERE rule=?',(uid,)).fetchone()[0])
+        events = []
+        limit = 200 if tab=='summary' else 30
+        if tab!='levels':
+            kind = {'issues':'ISSUE','losses':'LOSS'}.get(tab,'SETTLED')
+            events = [json.loads(v) for v, in db.execute(
+                'SELECT body FROM events WHERE rule=? AND kind=? ORDER BY seq DESC LIMIT ? OFFSET ?',
+                (uid,kind,limit+1,(page-1)*limit))]
+    summary = engine.summary
+    return dict(account={k:a[k] for k in ('cash','pnl','wins','losses','maxDrawdown','maxLossStreak',
+        'maxSegmentLossStreak','noFills','completedPnl','completedRounds','cyclePnl','gapPnl','stopPnl',
+        'failurePnl','negativeWinCycles','bestRound','levels','maxBudget','step','fees','stopped')},
+        versions=[dict(engine.specs[k],**summary[k]) for k in group['versions']],
+        name=group['name'],events=events[:limit],more=len(events)>limit,params=group['params'])
+
+
+def query(manager,args):
+    engine = getattr(manager,'candle',None)
+    error = getattr(manager,'errors',{}).get(BATCH)
+    if not engine or error or engine.failure:
+        raise ValueError(error or getattr(engine,'failure',None) or '爆量与锥形批次未启用')
+    uid = args.get('id')
+    if uid is None:
+        return listing(engine,args), None
+    if uid not in engine.specs:
+        raise ValueError('该策略版本不在入选清单中')
+    if args.get('export')=='1':
+        spec = engine.specs[uid]
+        group = engine.groups[spec['group']]
+        definition = dict(zip(('family','volume','shape','direction','color','condition'),group['params']))
+        return dict(schemaVersion=1,packageType='arbitrage.paper.t121',paperOnly=True,
+                    catalog=BATCH,registryFingerprint=engine.fingerprint,execution=RULES,
+                    strategy=dict(**spec,**definition,name=group['name'])), uid+'.paper.json'
+    return detail(engine,uid,args), None

@@ -31,7 +31,7 @@ def test_dashboard_binds_another_port_and_publishes_actual_address(tmp_path, mon
             server.stop()
 
 
-def test_combination_endpoint_and_assets_are_available_without_trading(tmp_path):
+def test_only_lightweight_partner_assets_are_available_without_trading(tmp_path):
     import urllib.error
     import urllib.request
     from arb_research.live.dashboard import DashboardServer
@@ -41,28 +41,27 @@ def test_combination_endpoint_and_assets_are_available_without_trading(tmp_path)
     try:
         server.start()
         base = f"http://127.0.0.1:{server.port}"
-        with opener.open(base + "/api/combinations?mode=all&limit=1", timeout=3) as response:
-            data = json.load(response)
-        assert data["total"] == data["meta"]["totalPairs"] == 3240
-        assert len(data["rows"]) == 1 and data["meta"]["status"] == "waiting"
-        r = data["rows"][0]
-        assert r["capital"] == 4094
-        assert r["returnRate"] == r["currentDrawdown"] == r["maxDrawdown"] == r["maxMarketLoss"] == r["maxNetLoss"] == 0
-        assert not journal.exists()
-        for asset in ("research.css", "combinations.js", "inventory-rules.js"):
+        with opener.open(base + '/api/partners/legacy', timeout=2) as response:
+            ids = json.load(response)['inventory']
+        assert len(ids) == 81 and not journal.exists()
+        for asset in ("research.css", "partners.js", "inventory-rules.js"):
             with opener.open(base + "/" + asset, timeout=2) as response:
                 assert response.status == 200 and len(response.read()) > 100
         with opener.open(base + "/api/inventory-rules", timeout=2) as response:
             book = json.load(response)
-        assert len(book['rules']) == 81 and book['fingerprint'] == data['meta']['fingerprint']
+        assert len(book['rules']) == 81 and set(book['rules']) == set(ids)
         assert '首次换向' in str(book['rules']['T084_EG_60']) or '方向相反' in str(book['rules']['T084_EG_60'])
         with opener.open(base + "/", timeout=2) as response:
             html = response.read().decode()
-        assert html.index('/inventory-rules.js') < html.index('/inventory.js') < html.index('/combinations.js')
+        assert html.index('/inventory-rules.js') < html.index('/inventory.js') < html.index('/partners.js')
         assert not journal.exists()
-        with pytest.raises(urllib.error.HTTPError) as error:
-            opener.open(base + "/api/combinations?limit=invalid", timeout=2)
-        assert error.value.code == 400
+        assert 'panel-combinations' not in html and '批次全量对照' not in html
+        for endpoint, body in [('/api/combinations?mode=all', None), ('/combinations.js', None),
+                               ('/api/combination-policy', b'{}')]:
+            with pytest.raises(urllib.error.HTTPError) as error:
+                opener.open(base + endpoint, data=body, timeout=2)
+            assert error.value.code == 404
+        assert server.partners.thread is None
     finally:
         server.stop()
 

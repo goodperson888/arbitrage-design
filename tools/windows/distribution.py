@@ -24,6 +24,7 @@ FILES = {
         "arbitrage-research/configs/research/live_paper_monitor_v1.json",
         "arbitrage-research/configs/research/paper_batches_v1.json",
         "arbitrage-research/src/arb_research/live/candidates/inventory_registry.json",
+        "arbitrage-research/src/arb_research/live/candidates/t121.json",
         "arbitrage-research/src/arb_research/live/candidates/new_methods_registry.py",
         "arbitrage-research/src/arb_research/live/static/vendor/echarts-5.6.0.min.js",
         "arbitrage-research/src/arb_research/live/static/vendor/echarts-LICENSE.txt",
@@ -70,6 +71,9 @@ def select_files(names: list[str]) -> list[tuple[str, str]]:
         if ((relative.name.startswith(".env") and relative.name != ".env.example")
                 or relative.suffix in {".pem", ".key", ".pfx", ".p12"}):
             raise ValueError(f"Unexpected credential file: {name}")
+        if name in {'arbitrage-research/src/arb_research/live/combinations.py',
+                    'arbitrage-research/src/arb_research/live/static/combinations.js'}:
+            continue  # Exhaustive comparisons are only used by offline benchmarks.
         if name in FILES:
             selected.append((name, FILES[name]))
         elif (any(relative.is_relative_to(root) for root in SOURCE_ROOTS)

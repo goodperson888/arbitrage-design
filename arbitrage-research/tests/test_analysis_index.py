@@ -48,7 +48,7 @@ def test_selected_account_uses_committed_history_and_lazy_v2_upgrade(tmp_path):
     assert actual == expected
 
 
-def test_isolated_http_workers_resume_pause_and_exit(tmp_path):
+def test_isolated_account_worker_resumes_and_exits_without_combination_worker(tmp_path):
     path = tmp_path / 'accounts.ndjson'
     rows = ledger([-1, 2, -1, -2, 5])
     write_rows(path, rows)
@@ -73,24 +73,19 @@ def test_isolated_http_workers_resume_pause_and_exit(tmp_path):
             combination_sources=[config], isolate_analysis=True)
         try:
             server.start()
-            assert request('analysis-status')['combinations']['demo']['phase'] == 'idle'
+            assert 'combinations' not in request('analysis-status')
             data = ready(url)
             assert data['metrics']['pnl'] == 3
             assert (data['meta']['resumeMode'] == 'indexed') == restart
-            assert not server.combination_process.process
-            combo = ready('combinations?source=demo&mode=all')
-            assert combo['meta']['policy'] == 'demand'
-            assert combo['meta']['settlements'] == 5
-            for policy in ('paused', 'continuous', 'demand'):
-                result = request('combination-policy', dict(source='demo', policy=policy))
-                assert result['policy'] == policy and result['active'] == (policy != 'paused')
+            assert not hasattr(server, 'combination_process')
+            assert server.partners.thread is None
             status = request('analysis-status')
-            assert status['accounts']['inventory']['pid'] != status['combinations']['demo']['pid']
+            assert status['accounts']['inventory']['pid'] == server.account_process.process.pid
             assert status['accounts']['inventory']['backlogBytes'] == 0
         finally:
             server.stop()
         assert path.read_bytes() == before
-        assert server.account_process.process.returncode == server.combination_process.process.returncode == 0
+        assert server.account_process.process.returncode == 0
 
 
 def test_no_fill_does_not_invalidate_unaffected_pairs():
@@ -391,11 +386,11 @@ def test_http_progress_does_not_wait_for_any_history_lock(tmp_path):
     server = DashboardServer(lambda: {}, port=0, inventory_journal=journal)
     server.start()
     try:
-        with server.combinations.lock, server.paper_analytics["inventory"].lock, server.paper_quality.lock:
+        with server.partners.lock, server.paper_analytics["inventory"].lock, server.paper_quality.lock:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(f"http://127.0.0.1:{server.port}/api/analysis-status", timeout=1) as response:
                 progress = json.load(response)
-        assert progress["combinations"]["inventory"]["readBytes"] == 0
+        assert "combinations" not in progress
         assert progress["accounts"]["inventory"]["indexFormat"] == "sqlite-v2"
         assert progress["quality"]["status"] == "waiting"
     finally:

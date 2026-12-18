@@ -258,7 +258,6 @@ def test_http_routes_resolve_only_registered_sources_and_use_current_batch_rules
             pass
     monkeypatch.setattr(dashboard, "LocalHTTPServer", FakeHTTPServer)
     monkeypatch.setattr(dashboard.PaperAnalyticsObserver, "start", lambda self, **kwargs: None)
-    monkeypatch.setattr(dashboard.CombinationObserver, "start", lambda self, **kwargs: None)
     monkeypatch.delenv("ARB_WEB_READY_FILE", raising=False)
     rows = ledger([-1, 2], source="legacy", sizing="fixed", capital="100")
     legacy = tmp_path / "legacy.ndjson"
@@ -299,8 +298,6 @@ def test_http_routes_resolve_only_registered_sources_and_use_current_batch_rules
         assert book["rules"]["CUSTOM"]["name"] == "独立批次规则"
         assert book["fingerprint"] == "batch-fp"
         assert get("/api/inventory-rules?source=missing")["status"] == 404
-        combination = get("/api/combinations?mode=all&page=2&pageSize=10")["body"]
-        assert combination["page"] == 2 and combination["pageSize"] == 10
-        assert combination["totalPages"] == 324
+        assert server.partners.thread is None
     finally:
         server.stop()

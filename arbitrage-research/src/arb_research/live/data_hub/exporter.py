@@ -51,6 +51,10 @@ def export_package(paper_dir, data_root, directory, identity, selected, check, p
                 entries.append(dict(stream=stream, period=period, category=category,
                                     sha256=sha, bytes=len(payload), rows=rows))
 
+            if 5 in selected['periods']:
+                from .candle_export import export_candles
+                count += export_candles(paper_dir,selected,cursor_db,profile,changes,put,check)
+
             for index, source in enumerate(sources):
                 check()
                 item = source.item

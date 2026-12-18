@@ -105,6 +105,7 @@ async def run(args: argparse.Namespace) -> None:
             data_root=data_root or ROOT / "data",
             audit_reports_dir=args.audit_reports_dir,
             view_provider=monitor.get_state,
+            candle_manager=monitor.paper_batches,
             health_provider=monitor.get_health,
             execution_health_provider=monitor.get_execution_health,
             isolate_analysis=True,

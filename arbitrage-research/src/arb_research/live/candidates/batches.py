@@ -58,6 +58,11 @@ def load_definitions(path: Path | None) -> list[dict]:
         if not isinstance(label, str) or not 1 <= len(label) <= 120:
             raise ValueError("批次名称需要1至120个字符")
         profile = batch.get('executionProfile')
+        if batch.get('catalog') == 't121-v1':
+            if key != 't121-v1' or version != key or set(batch)-{'id','label','enabled','definitionVersion','catalog'}:
+                raise ValueError('T121 仅支持冻结的独立批次')
+            result.append(dict(batchId=key,label=label,catalog=key,definitionVersion=version))
+            continue
         if profile not in (None, 'v2-fok-v1'):
             raise ValueError('未知纸上成交条件版本')
         retry = batch.get('retryPolicy')
@@ -178,13 +183,28 @@ def _validate_parameters(spec):
 class PaperBatchManager:
     def __init__(self, directory: Path, config_path: Path | None, started_us: int):
         self.engines, self.errors, self.definitions = {}, {}, []
+        self.candle = None
         self.directory, self.config_path = directory, config_path
         self.feature_lock = threading.RLock()
         self.features, self.feature_snapshot, self.feature_grid = None, {}, None
         from .retry_policy import SignalCache
         self.retry_signals = SignalCache()
         try:
-            self.definitions = load_definitions(config_path)
+            definitions = load_definitions(config_path)
+            self.definitions = [d for d in definitions if d.get('catalog')!='t121-v1']
+            # Keep large grouped accounts outside the generic rankings, snapshots
+            # and quadratic pairing pipeline. They have their own indexed view.
+            if len(self.definitions)!=len(definitions):
+                try:
+                    from .candle_engine import CandleEngine
+                    path = directory/'t121-v1'
+                    if path.is_symlink():
+                        raise ValueError('T121 目录不能是符号链接')
+                    path.mkdir(parents=True,exist_ok=True)
+                    self._manifest(path,next(d for d in definitions if d.get('catalog')=='t121-v1'),started_us)
+                    self.candle = CandleEngine(path,started_us)
+                except Exception as exc:
+                    self.errors['t121-v1'] = f'{type(exc).__name__}: {exc}'
         except (OSError, ValueError, TypeError, KeyError) as exc:
             self.errors["configuration"] = f"{type(exc).__name__}: {exc}"
         for definition in self.definitions:
@@ -239,6 +259,11 @@ class PaperBatchManager:
                           ensure_ascii=False, indent=2, allow_nan=False)
 
     def accept_bar(self, bar, received_us):
+        if self.candle and 't121-v1' not in self.errors:
+            try:
+                self.candle.candles.accept(bar,received_us)
+            except Exception as exc:
+                self.errors['t121-v1'] = f'{type(exc).__name__}: {exc}'
         if self.features is not None:
             with self.feature_lock:
                 self.features.accept_bar(bar, received_us)
@@ -249,6 +274,11 @@ class PaperBatchManager:
                 self.features.accept_trade(event)
 
     def tick(self, market, books, feed, data, labels, now, full_books=None):
+        if self.candle and 't121-v1' not in self.errors:
+            try:
+                self.candle.tick(market,books,feed,labels,now)
+            except Exception as exc:
+                self.errors['t121-v1'] = f'{type(exc).__name__}: {exc}'
         if self.features is not None:
             try:
                 with self.feature_lock:
@@ -300,13 +330,17 @@ class PaperBatchManager:
         return any(d.get('executionProfile') == 'v2-fok-v1' for d in self.definitions)
 
     def open_markets(self):
-        return [market for engine in self.engines.values() for market in engine.open_markets()]
+        markets = [market for engine in self.engines.values() for market in engine.open_markets()]
+        return markets + (self.candle.open_markets() if self.candle else [])
 
     def journal_sources(self):
         return {key: engine.journal for key, engine in self.engines.items()}
 
     def combination_sources(self):
+        configs = {d['batchId']:d for d in self.definitions}
         return [dict(source=key, journal=engine.journal, definitions=list(engine.specs.values()),
+                     executionProfile=configs[key].get('executionProfile'),
+                     retryPolicy=configs[key].get('retryPolicy'),
                      fingerprint=engine.fingerprint, label=engine.batch_label,
                      executionDelayMs=getattr(engine, "execution_delay_ms", 300))
                 for key, engine in self.engines.items()]
@@ -350,7 +384,7 @@ class PaperBatchManager:
 
     def close(self):
         errors = []
-        for engine in self.engines.values():
+        for engine in [*self.engines.values(), *([self.candle] if self.candle else [])]:
             try:
                 engine.close()
             except Exception as exc:

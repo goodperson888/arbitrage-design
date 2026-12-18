@@ -12,8 +12,9 @@
   let sizing = "fixed";
   let page = 1, pageSize = 30, sourceIndex = 0;
   const UI = window.PaperUI;
-  const tabs = [get("tab-original"), get("tab-strategies"), get("tab-combinations"), get("tab-quality"), get("tab-live-comparison"), get("tab-data-hub")];
-  const sources = [get("tab-inventory"), get("tab-candidates")];
+  const routes=['#original','#strategies','#partners','#quality','#live-comparison','#data-hub'];
+  const tabs=routes.map(route=>get('tab-'+route.slice(1)));
+  const sources = [get("tab-inventory"), get("tab-candidates"), get("tab-t121")].filter(Boolean);
   function selectTab(index, focus = false, updateHash = true) {
     tabs.forEach((tab, i) => {
       tab.setAttribute("aria-selected", String(i === index));
@@ -27,7 +28,7 @@
       get(tab.getAttribute("aria-controls")).hidden = i !== sourceIndex;
     });
     if (index !== 1 || sourceIndex !== 1) hideHelp();
-    if (updateHash) history.replaceState(null, "", index === 1 ? ["#inventory", "#candidates"][sourceIndex] : ["#original", "", "#combinations", "#quality", "#live-comparison", "#data-hub"][index]);
+    if (updateHash) history.replaceState(null, "", index === 1 ? ["#inventory", "#candidates", "#t121"][sourceIndex] : routes[index]);
     window.dispatchEvent(new CustomEvent("monitor-tab-change"));
   }
   tabs.forEach((tab, index) => {
@@ -43,14 +44,15 @@
     tab.addEventListener("click", () => select());
     tab.addEventListener("keydown", (event) => {
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-      event.preventDefault(); sourceIndex = event.key === "Home" ? 0 : event.key === "End" ? 1 : 1 - index;
+      event.preventDefault(); sourceIndex = event.key === "Home" ? 0 : event.key === "End" ? sources.length-1 : (index + (event.key === "ArrowRight" ? 1 : -1) + sources.length) % sources.length;
       selectTab(1); sources[sourceIndex].focus();
     });
   });
   const restoreRoute = () => {
-    const hash = location.hash;
-    sourceIndex = hash === "#candidates" ? 1 : 0;
-    selectTab(["#inventory", "#candidates", "#strategies"].includes(hash) ? 1 : hash === "#combinations" ? 2 : hash === "#quality" ? 3 : hash === "#live-comparison" ? 4 : hash === "#data-hub" ? 5 : 0, false, false);
+    const hash = location.hash === '#combinations' ? '#partners' : location.hash;
+    if (hash !== location.hash) history.replaceState(null, '', hash);
+    sourceIndex = hash === "#candidates" ? 1 : hash === "#t121" ? 2 : 0;
+    selectTab(["#inventory", "#candidates", "#strategies", "#t121"].includes(hash) ? 1 : Math.max(0,routes.indexOf(hash)), false, false);
   };
   // Defer until all help state is initialized, including deep links on reload.
   queueMicrotask(restoreRoute);

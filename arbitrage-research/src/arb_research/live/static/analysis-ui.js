@@ -69,17 +69,15 @@
   }
   function diagnostics(data) {
     const rows = [];
-    for (const [group, title] of [['accounts', '账户'], ['combinations', '组合']]) {
-      for (const [key, p] of Object.entries(data[group] || {})) {
-        const phase = phaseOf(p), reading = phase === 'reading';
-        const note = p.error || p.indexError || (p.threadAlive === false ? '统计线程已退出' :
-          reading && p.lastProgressSeconds >= 30 ? `${Math.floor(p.lastProgressSeconds)} 秒未读取新记录` :
-          p.indexMode === 'indexed' ? '已复用索引' : p.phase === 'idle' ? '尚未启动' : '—');
-        const cells = [`${title} · ${data.labels?.[key] || key}`, labels[phase] || '等待', p.pid || '—',
-          `${bytes(p.readBytes)} / ${bytes(p.totalBytes)}`, bytes(p.backlogBytes),
-          reading && p.bytesPerSecond ? `${bytes(p.bytesPerSecond)}/秒` : '—', bytes(p.committedBytes), bytes(p.indexBytes), note];
-        rows.push(`<tr>${cells.map(value => `<td>${esc(value)}</td>`).join('')}</tr>`);
-      }
+    for (const [key, p] of Object.entries(data.accounts || {})) {
+      const phase = phaseOf(p), reading = phase === 'reading';
+      const note = p.error || p.indexError || (p.threadAlive === false ? '统计线程已退出' :
+        reading && p.lastProgressSeconds >= 30 ? `${Math.floor(p.lastProgressSeconds)} 秒未读取新记录` :
+        p.indexMode === 'indexed' ? '已复用索引' : p.phase === 'idle' ? '尚未启动' : '—');
+      const cells = [`账户 · ${data.labels?.[key] || key}`, labels[phase] || '等待', p.pid || '—',
+        `${bytes(p.readBytes)} / ${bytes(p.totalBytes)}`, bytes(p.backlogBytes),
+        reading && p.bytesPerSecond ? `${bytes(p.bytesPerSecond)}/秒` : '—', bytes(p.committedBytes), bytes(p.indexBytes), note];
+      rows.push(`<tr>${cells.map(value => `<td>${esc(value)}</td>`).join('')}</tr>`);
     }
     return rows.join('');
   }
@@ -120,7 +118,7 @@
     async function refresh() {
       const details = [...document.querySelectorAll("[data-account-source]")].filter(node => !node.closest("[hidden], details:not([open])"));
       const open = document.getElementById('analysis-diagnostics')?.open;
-      if (busy || document.hidden || !(open || visible("panel-combinations") || visible("panel-quality") || details.length)) return;
+      if (busy || document.hidden || !(open || visible("panel-quality") || details.length)) return;
       busy = true;
       try {
         last = await readJSON("/api/analysis-status", { timeoutMs: 4000 });
