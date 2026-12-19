@@ -136,6 +136,11 @@ class EntryTrace:
             if indicator.get('barEndUs'):
                 detail.update(barEndUs=indicator['barEndUs'], barReceivedUs=indicator.get('receivedUs'))
             observed = key == 'signal' or (kind == 'attempt' and row['decisionUs'] == row['atUs'])
+            proof = (context.get('bookProofs') or {}).get(side)
+            if proof and observed:
+                detail.setdefault('decisionBook', proof)
+            if proof and kind in ('no_fill', 'filled'):
+                detail['executionBook'] = proof
             for name, value in dict(ask=row.get('referenceAsk') if observed else None,
                     cap=pending.get('cap'), score=features.get('score'), synced=row.get('clockSynced')).items():
                 if value is not None:

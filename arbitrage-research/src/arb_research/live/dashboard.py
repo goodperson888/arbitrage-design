@@ -381,7 +381,8 @@ class DashboardServer:
                             loss_page=int(value("lossPage", "1")), loss_page_size=int(value("lossPageSize", "50")),
                             trade_page=int(value("tradePage", "1")), trade_page_size=int(value("tradePageSize", "50")),
                             round_page=int(value("roundPage", "1")), round_page_size=int(value("roundPageSize", "50")),
-                            curve_limit=int(value("curveLimit", "400")), display_accounts=display_accounts, defer=value("async") == "1")
+                            curve_limit=int(value("curveLimit", "400")), display_accounts=display_accounts,
+                            compact=value('compact') == '1', defer=value("async") == "1")
                     except (ValueError, KeyError) as exc:
                         self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
                         return
@@ -448,11 +449,15 @@ class DashboardServer:
             def do_POST(self) -> None:  # noqa: N802
                 if data_hub_http.post(self, data_hub):
                     return
-                if self.path not in {"/api/book-audit", "/api/book-audit/cancel", "/api/live-comparison/link", "/api/live-comparison/unlink", '/api/partners/legacy-cache'}:
+                replay = self.path == '/api/live-comparison/replay'
+                if not replay and self.path not in {"/api/book-audit", "/api/book-audit/cancel", "/api/live-comparison/link", "/api/live-comparison/unlink", '/api/partners/legacy-cache'}:
                     self.send_error(404)
                     return
                 try:
                     if not self._local_request():
+                        return
+                    if replay and self.client_address[0] not in ('127.0.0.1', '::1'):
+                        self._send(b'{"error":"local replay only"}', 'application/json', 403)
                         return
                     request_label = "实盘对照" if self.path.startswith("/api/live-comparison/") else "校对"
                     if self.path == '/api/partners/legacy-cache':
@@ -463,7 +468,7 @@ class DashboardServer:
                     if self.headers.get_content_type() != "application/json":
                         raise ValueError(f"{request_label}请求必须为JSON")
                     length = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < length <= 8192:
+                    if not 0 < length <= (4*1024*1024 if replay else 8192):
                         raise ValueError(f"{request_label}请求大小无效")
                     body = json.loads(self.rfile.read(length))
                     if self.path == '/api/partners/legacy-cache':
@@ -471,7 +476,10 @@ class DashboardServer:
                         self._send(json.dumps(payload, ensure_ascii=False).encode(), 'application/json')
                         return
                     if self.path.startswith("/api/live-comparison/"):
-                        if self.path.endswith("/link"):
+                        if replay:
+                            from .reconciliation.history import exported
+                            payload = exported(comparison.data_dir, body)
+                        elif self.path.endswith("/link"):
                             if not isinstance(body, dict) or set(body) != {"path"} or not isinstance(body["path"], str):
                                 raise ValueError("连接实盘日志仅接受本机数据目录path")
                             payload = comparison.link(body["path"])

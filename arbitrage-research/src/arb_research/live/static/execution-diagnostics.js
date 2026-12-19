@@ -55,7 +55,7 @@
     const incomplete = h.complete === false || Number(h.dropped) > 0 || Number(h.errors) > 0 || Number(h.invalid) > 0;
     return `${incomplete ? `<p class="paper-detail-error" role="alert">诊断不完整：队列丢弃 ${num(h.dropped, 0)}，错误 ${num(h.errors, 0)}，无效事件 ${num(h.invalid, 0)}，乱序帧 ${num(h.outOfOrderSnapshots, 0)}。${esc(h.error || "请结合覆盖范围查看")}</p>` : ""}${(data.groups || []).map(groupMarkup).join("") || '<p>此账户尚无升级后被识别的机会。原有收益仍以原账本为准。</p>'}<h4>尝试明细 · 共${num(data.total, 0)}次（含订单意图）</h4>${(data.items || []).map(itemMarkup).join("")}`;
   }
-  root.ExecutionDiagnostics = { mount, markup, finite, groupMarkup, itemMarkup };
+  root.ExecutionDiagnostics = { mount, markup, finite, groupMarkup, itemMarkup, paperViewVersion: 1, ready: typeof document === 'undefined' };
   if (typeof module !== "undefined") module.exports = root.ExecutionDiagnostics;
   if (typeof document === "undefined") return;
   const states = new WeakMap();
@@ -77,7 +77,7 @@
       node.querySelector('[data-execution-page]').textContent = `第${state.page} / ${state.pages}页`;
       node.querySelector('[data-execution-jump]').value = state.page;
       node.querySelector('[data-execution-jump]').max = state.pages;
-      message.textContent = '已读取已保存证据。可点击刷新查看后续新增记录，不扫描旧交易账本。';
+      message.textContent = data.status === 'not_started' ? '可点击「刷新诊断」检查新记录。' : '已读取已保存证据。可点击刷新查看后续新增记录，不扫描旧交易账本。';
     } catch (error) {
       if (states.get(node) === state && node.isConnected && node.open) message.textContent = error.name === 'AbortError' ? '读取已取消或超时，可点击刷新重试。' : `读取失败：${error.message}`;
     } finally {
@@ -104,4 +104,5 @@
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && event.target.matches?.('[data-execution-jump]')) event.target.closest('[data-execution-diagnostics]').querySelector('[data-execution-action="go"]').click();
   });
+  root.ExecutionDiagnostics.ready = true;
 })(typeof globalThis !== "undefined" ? globalThis : window);

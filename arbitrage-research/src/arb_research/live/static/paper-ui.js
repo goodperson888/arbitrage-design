@@ -203,21 +203,64 @@
     return `<p class="candidate-note">近期成交与结算预览 · 仅显示最近记录中的本账户事件，同一订单可能有两条记录。</p>${table(['北京时间', '事件', '市场与方向', '金额'], rows, '')}`;
   }
 
+  // These are independent, lazy views. A script failure must never masquerade
+  // as an account with no records or prevent the other view from mounting.
+  const inspections = [
+    { key: 'PaperEntries', file: 'paper-entries.js', title: '入场与未成交记录', selector: '[data-paper-entries]' },
+    { key: 'ExecutionDiagnostics', file: 'execution-diagnostics.js', title: '执行质量 · 成交筛选与买入后走势', selector: '[data-execution-diagnostics]' },
+  ];
+  const scriptErrors = new Map();
+  function inspectionMount(tool, source, account) {
+    const fail = reason => `<p class="paper-detail-error" role="status" data-tool-error="${tool.key}">${esc(tool.title)} · ${tool.file}：${esc(reason)}。这不代表没有记录，请刷新页面；仍未恢复请按 Ctrl+F5 并确认使用同一完整版本。</p>`;
+    const api = root[tool.key];
+    if (!api) return fail(scriptErrors.get(tool.file) || '脚本未加载或未成功执行');
+    if (api.paperViewVersion !== 1 || typeof api.mount !== 'function') return fail('与账户详情的组件版本不匹配');
+    if (!api.ready) return fail('脚本初始化未完成');
+    try {
+      const html = api.mount(source, account);
+      return typeof html === 'string' && html.trim() ? html : fail('未生成查看入口');
+    } catch (error) { return fail(`生成查看入口失败：${error.message || '未知错误'}`); }
+  }
+
+  // Check only on an existing visible-account status update. Never open a
+  // panel, read the journal or start another poll to diagnose presentation.
+  function checkInspections(node) {
+    const hint = node.nextElementSibling;
+    if (!hint?.hasAttribute('data-inspection-check') || !node.getClientRects().length) return;
+    const parent = node.parentElement;
+    const hidden = inspections.filter(tool => {
+      if (parent.querySelector(`[data-tool-error="${tool.key}"]`)) return false;
+      const summary = parent.querySelector(`${tool.selector} > summary`);
+      return !summary?.getClientRects().length || getComputedStyle(summary).visibility === 'hidden';
+    }).map(tool => tool.title).join('、');
+    if (hint.dataset.problem !== hidden) {
+      hint.dataset.problem = hidden;
+      hint.hidden = !hidden;
+      hint.textContent = hidden ? `${hidden} · 入口被隐藏或移除。请先刷新页面；仍未恢复可用无痕窗口检查扩展影响。` : '';
+    }
+  }
+
   function accountMount(source, a, events = []) {
     const key = `${source}:${a.id}`;
     const recent = events.filter(e => e.accountId === a.id && ['FILLED','SETTLED'].includes(e.type)).reverse();
     const snapshot = `<div class="paper-preview"><p class="candidate-note">当前账户快照 · 已结算 ${money(a.pnl)} · ${num(a.wins, 0)} 胜 ${num(a.losses, 0)} 负 · 最大回撤 ${num(a.maxDrawdown, 3)}U · 可用 ${num(a.cash, 3)}U</p><div class="paper-live-events">${recentMarkup(recent)}</div></div>`;
-    return `${snapshot}<section class="paper-account-detail" data-persist-key="${esc(key)}" data-account-source="${esc(source)}" data-account-id="${esc(a.id)}" aria-label="完整纸上账本分析"><p role="status">正在读取完整账本分析…</p></section>${root.PaperEntries?.mount(source, a.id) || ''}${root.ExecutionDiagnostics?.mount(source, a.id) || ''}`;
+    const tools = inspections.map(tool => inspectionMount(tool, source, a.id)).join('');
+    return `${snapshot}<section class="paper-account-detail" data-persist-key="${esc(key)}" data-account-source="${esc(source)}" data-account-id="${esc(a.id)}" aria-label="完整纸上账本分析"><p class="paper-detail-error" role="status">正在查询本账户的历史统计…</p><div data-analysis-progress>${root.AnalysisUI?.progressMarkup({}, '本批次历史同步') || ''}</div></section><p hidden data-inspection-check data-persist-key="inspection:${esc(key)}" class="paper-detail-error" role="status"></p>${tools}`;
   }
 
   function table(headers, rows, empty) {
     return `<div class="table-scroll" tabindex="0"><table class="candidate-table"><thead><tr>${headers.map((v) => `<th>${v}</th>`).join("")}</tr></thead><tbody>${rows.join("") || `<tr><td colspan="${headers.length}">${empty}</td></tr>`}</tbody></table></div>`;
   }
 
+  function pendingNotice(meta) {
+    if (meta.status === 'error') return '账本统计已暂停，原因见下方。上方为实时账户快照。';
+    if (meta.detailPending) return '正在为本账户整理曲线与连亏明细。';
+    if (meta.status === 'ready') return '等待该账户的首条账本记录。';
+    return '下方进度覆盖本批次所有账户。读到本账户记录后会先展示已核对的历史。';
+  }
   function analyticsMarkup(data, node) {
     if (data.meta?.accountPending) {
-      const notice = data.meta.detailPending ? '正在整理曲线与连亏明细。' : data.meta.status === 'ready' ? '等待该账户的首条账本记录。' : '下方进度覆盖本批次所有账户。读到本账户记录后会先展示已核对的历史。';
-      return `<div class="paper-tail-events">${recentMarkup(data.recentEvents)}</div><p class="paper-detail-error" role="status">${notice}</p><div data-analysis-progress>${root.AnalysisUI?.progressMarkup(data.meta.progress, "本批次历史同步") || ""}</div>`;
+      return `<div class="paper-tail-events">${recentMarkup(data.recentEvents)}</div><p class="paper-detail-error" role="status"></p><div data-analysis-progress></div>`;
     }
     const m = data.metrics || {}, fixed = m.sizing === "fixed" || node.dataset.accountId.endsWith(":fixed");
     const key = `account:${node.dataset.accountSource}:${node.dataset.accountId}`;
@@ -237,6 +280,21 @@
 
   const accountRequests = new WeakMap();
   const accountTimers = new WeakMap();
+  function accountProgress(node, status) {
+    checkInspections(node);
+    if (status.progressDelayed || status.error || status.threadAlive === false || !status.pid || !status.committedBytes) return;
+    const ds = node.dataset;
+    const changed = ds.pid && Number(ds.pid) !== status.pid;
+    ds.pid = status.pid;
+    if (ds.busy === 'true' || ds.retrying) return;
+    // The existing status poll tells us when the SQLite transaction became
+    // visible. Do not fetch the same complete chart every five seconds.
+    if (changed || status.committedBytes !== Number(ds.cursor) || (ds.analysisReady === 'partial' && status.phase === 'ready')) {
+      loadAccount(node, true);
+    } else if (ds.analysisReady === 'true' && status.phase === 'ready' && status.totalBytes === status.committedBytes) {
+      ds.fetchedAt = Date.now();
+    }
+  }
   function retryAccount(node, delay) {
     clearTimeout(accountTimers.get(node));
     accountTimers.set(node, setTimeout(() => {
@@ -244,58 +302,65 @@
     }, delay));
   }
   async function loadAccount(node, force = false) {
-    if (!node?.isConnected || node.closest("[hidden], details:not([open])") || (!force && node.dataset.busy === "true")) return;
+    if (!node?.isConnected || document.hidden || node.closest("[hidden], details:not([open])") || (!force && node.dataset.busy === "true")) return;
     if (!force && Date.now() - finite(node.dataset.fetchedAt) < 5000) return;
     clearTimeout(accountTimers.get(node));
     accountRequests.get(node)?.abort();
     const request = new AbortController(); accountRequests.set(node, request);
     node.dataset.busy = "true";
-    const params = new URLSearchParams({ source: node.dataset.accountSource, accountId: node.dataset.accountId, lossPage: node.dataset.lossPage || 1, roundPage: node.dataset.roundPage || 1, tradePage: node.dataset.tradePage || 1, lossPageSize: 30, tradePageSize: 30, roundPageSize: 30, async: "1" });
+    const params = new URLSearchParams({ source: node.dataset.accountSource, accountId: node.dataset.accountId, lossPage: node.dataset.lossPage || 1, roundPage: node.dataset.roundPage || 1, tradePage: node.dataset.tradePage || 1, lossPageSize: 30, tradePageSize: 30, roundPageSize: 30, async: "1", compact: '1' });
     try {
       const url = `/api/paper-analytics?${params}`;
       let data;
       if (root.AnalysisUI) data = await root.AnalysisUI.readJSON(url, { signal: request.signal });
       else { const response = await fetch(url, { cache: "no-store", signal: request.signal }); data = await response.json(); if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`); }
       if (!node.isConnected || accountRequests.get(node) !== request) return;
-      if (data.meta?.accountPending && node.dataset.analysisReady) {
-        node.dataset.analysisReady = 'partial';
-        const status = node.querySelector(".paper-detail-error");
-        if (status) { status.hidden = false; status.textContent = "后台正在更新；当前保留上次分析结果，请按其截止时间理解。"; }
-        retryAccount(node, 1000);
-        return;
-      }
-      patch(node, analyticsMarkup(data, node));
+      delete node.dataset.retrying;
+      node.querySelector('[data-account-retry]')?.remove();
+      node.dataset.cursor = data.meta?.sourceBytes ?? data.meta?.progress?.committedBytes ?? 0;
+      node.dataset.fetchedAt = Date.now();
+      // The first saved slice can arrive just after the tail preview. Do not
+      // wait two seconds for it merely because that preview was already cached.
+      const fast = data.meta?.detailPending || data.meta?.previewPending ||
+        (data.meta?.accountPending && data.meta.status !== 'ready' && !node.dataset.analysisReady && data.meta.progress?.totalBytes > 0);
+      const count = fast ? finite(node.dataset.pollCount) + 1 : 0;
+      node.dataset.pollCount = count;
+      const keepPrevious = data.meta?.accountPending && node.dataset.analysisReady;
+      if (keepPrevious) node.dataset.analysisReady = 'partial';
+      else patch(node, analyticsMarkup(data, node));
       if (!data.meta?.accountPending) {
         node.dataset.analysisReady = data.meta?.complete === false ? 'partial' : 'true';
         let progress = node.querySelector("[data-analysis-progress]");
         if (!progress) { progress = document.createElement("div"); progress.dataset.analysisProgress = ""; node.prepend(progress); }
-        progress.innerHTML = root.AnalysisUI?.progressMarkup(data.meta?.progress, "本批次历史同步") || "";
       }
+      root.AnalysisUI?.showAccountProgress(node, data.meta?.progress);
       const status = node.querySelector(".paper-detail-error");
       if (status) {
         status.hidden = data.meta?.complete !== false;
-        if (!data.meta?.accountPending) status.textContent = data.meta?.complete === false ? `以下统计仅截至 ${stamp(data.meta.lastUs)}（北京时间），后续记录仍在同步。上方为实时账户。` : "";
+        if (data.meta?.accountPending) status.textContent = pendingNotice(data.meta) + (keepPrevious ? ' 保留上次统计，请留意截止时间。' : '');
+        else status.textContent = data.meta?.complete === false ? `以下统计仅截至 ${stamp(data.meta.lastUs)}（北京时间），后续记录仍在同步。上方为实时账户。` : "";
       }
+      if (data.meta?.accountPending) {
+        const delay = fast && count <= 2 ? 200 : fast && count <= 5 ? 600 : 2000;
+        if (data.meta.status !== 'error') retryAccount(node, data.meta.status === 'ready' && !fast ? 5000 : delay);
+        return;
+      }
+      delete node.dataset.pollCount;
       const chartNode = node.querySelector("[data-chart-key]");
       if (chartNode) renderChart(chartNode, chartNode.dataset.chartKey, data.curve || [], { capital: data.metrics?.initialCapital ?? data.metrics?.capital });
-      node.dataset.fetchedAt = Date.now();
-      if (data.meta?.accountPending) {
-        const fast = data.meta.detailPending || data.meta.previewPending;
-        const count = fast ? finite(node.dataset.pollCount) + 1 : 0;
-        node.dataset.pollCount = count;
-        retryAccount(node, fast && count <= 2 ? 200 : 2000);
-      } else {
-        delete node.dataset.pollCount;
-        if (data.meta?.complete === false) retryAccount(node, 5000);
-      }
+      if (data.meta?.complete === false) retryAccount(node, 5000);
       root.PaperQuality?.refreshAccounts(node);
     } catch (error) {
-      if (accountRequests.get(node) !== request) return;
-      const message = `完整账本分析暂不可用：${error.message}。上方账户状态仍可查看；不会用最近事件冒充全程统计。`;
+      if (!node.isConnected || accountRequests.get(node) !== request) return;
+      if (node.dataset.analysisReady) node.dataset.analysisReady = 'partial';
+      const reason = error.message.replace(/，稍后自动重试$/, '');
+      const message = `本次详情未更新：${reason}。${node.dataset.analysisReady ? '保留上次统计，请留意截止时间。' : '上方为实时账户快照。'}5 秒后自动重试。`;
       const status = node.querySelector(".paper-detail-error");
       if (status) { status.hidden = false; status.textContent = message; }
-      else node.innerHTML = `<p role="status">${esc(message)}</p><button type="button" data-account-retry>重新读取</button>`;
+      if (!node.querySelector('[data-account-retry]')) status?.insertAdjacentHTML('afterend', '<button type="button" data-account-retry>立即重试</button>');
+      node.dataset.retrying = 'true';
       node.dataset.fetchedAt = Date.now();
+      retryAccount(node, 5000);
     } finally { if (accountRequests.get(node) === request) { node.dataset.busy = "false"; accountRequests.delete(node); } }
   }
 
@@ -324,6 +389,12 @@
     }
   }
   if (typeof document !== "undefined") {
+    root.addEventListener('error', event => {
+      const url = event.filename || event.target?.src;
+      if (!url) return;
+      const tool = inspections.find(item => url.split('?')[0].endsWith(`/${item.file}`));
+      if (tool) scriptErrors.set(tool.file, event.filename ? '脚本执行失败' : '脚本加载失败');
+    }, true);
     document.addEventListener("toggle", (event) => { if (event.target.matches?.("details[open]")) { refreshAccounts(event.target); refreshRules(event.target); } }, true);
     document.addEventListener("click", (event) => {
       const button = event.target.closest("button"); if (!button) return;
@@ -335,7 +406,8 @@
     root.addEventListener("resize", () => charts.forEach(({ chart }) => chart.resize()));
     root.addEventListener("monitor-tab-change", () => { charts.forEach(({ chart }) => chart.resize()); refreshAccounts(); });
   }
-  const api = { esc, num, money, stamp, pct, accountMetrics, matchesFilters, paginate, filterMarkup, readFilters, bindFilters, batchDisplayLabel, updateFilterContext, pagerMarkup, bindPager, patch, renderChart, summaryMarkup, accountMount, refreshAccounts, refreshRules };
+  const api = { esc, num, money, stamp, pct, accountMetrics, matchesFilters, paginate, filterMarkup, readFilters, bindFilters, batchDisplayLabel, updateFilterContext, pagerMarkup, bindPager, patch, renderChart, summaryMarkup, accountMount, accountProgress, refreshAccounts, refreshRules };
   root.PaperUI = api;
+  root.document?.getElementById?.('paper-ui-check')?.setAttribute('hidden', '');
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

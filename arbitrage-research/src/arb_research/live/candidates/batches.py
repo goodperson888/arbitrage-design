@@ -6,6 +6,9 @@ Only signal types supported by the live feature engine can be registered here.
 from __future__ import annotations
 
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from time import perf_counter
 from ..state_views import BATCH_METADATA
 import hashlib
 import json
@@ -43,7 +46,7 @@ def load_definitions(path: Path | None) -> list[dict]:
     templates = {spec["id"]: spec for spec in REGISTRY["strategies"]}
     result, seen = [], set()
     for batch in payload["batches"]:
-        if not isinstance(batch, dict) or set(batch) - {"id", "label", "enabled", "definitionVersion", "strategies", "catalog", "executionDelaysMs", "executionProfile", "retryPolicy"}:
+        if not isinstance(batch, dict) or set(batch) - {"id", "label", "enabled", "definitionVersion", "strategies", "catalog", "executionDelaysMs", "executionProfile", "retryPolicy", "bookPolicy"}:
             raise ValueError("纸上批次含未知字段")
         key = identifier(batch.get("id"), "批次ID")
         if key in seen or key in {"existing-inventory", "existing-legacy", "inventory", "legacy"}:
@@ -58,6 +61,11 @@ def load_definitions(path: Path | None) -> list[dict]:
         if not isinstance(label, str) or not 1 <= len(label) <= 120:
             raise ValueError("批次名称需要1至120个字符")
         profile = batch.get('executionProfile')
+        if 'bookPolicy' in batch:
+            from ..paper_rest import POLICY
+            if (batch['bookPolicy'] != POLICY or version != POLICY or batch.get('catalog') != REGISTRY['version']
+                    or key != 'rest-fok-inventory-v1' or batch.get('retryPolicy') is not None):
+                raise ValueError('REST备用只支持独立的原81首次FOK对照')
         if batch.get('catalog') == 't121-v1':
             if key != 't121-v1' or version != key or set(batch)-{'id','label','enabled','definitionVersion','catalog'}:
                 raise ValueError('T121 仅支持冻结的独立批次')
@@ -77,6 +85,8 @@ def load_definitions(path: Path | None) -> list[dict]:
             definition = dict(batchId=key, label=label, definitionVersion=version,
                 executionProfile=profile, executionDelayMs=300, executionModelVersion='v2-fok-v1-delay300',
                 strategies=deepcopy(REGISTRY['strategies']))
+            if batch.get('bookPolicy'):
+                definition['bookPolicy'] = batch['bookPolicy']
             if retry:
                 definition['retryPolicy'] = retry
             result.append(definition)
@@ -184,6 +194,9 @@ class PaperBatchManager:
     def __init__(self, directory: Path, config_path: Path | None, started_us: int):
         self.engines, self.errors, self.definitions = {}, {}, []
         self.candle = None
+        self._writes = ThreadPoolExecutor(max_workers=3, thread_name_prefix='paper-journal')
+        self._tick_lock = threading.Lock()
+        self.last_timing = {}
         self.directory, self.config_path = directory, config_path
         self.feature_lock = threading.RLock()
         self.features, self.feature_snapshot, self.feature_grid = None, {}, None
@@ -228,6 +241,8 @@ class PaperBatchManager:
                     from .venue_engine import VenueInventoryEngine, VenueNewMethodEngine
                     engine_class = VenueNewMethodEngine if definition.get('catalog') == 'new-methods-v1' else VenueInventoryEngine
                     extra['execution_delay_ms'] = definition['executionDelayMs']
+                    if definition.get('bookPolicy'):
+                        extra['book_policy'] = definition['bookPolicy']
                 if definition.get('retryPolicy'):
                     from .retry_engine import RetryInventoryEngine, RetryNewMethodEngine
                     engine_class = RetryNewMethodEngine if definition.get('catalog') == 'new-methods-v1' else RetryInventoryEngine
@@ -273,12 +288,23 @@ class PaperBatchManager:
             with self.feature_lock:
                 self.features.accept_trade(event)
 
-    def tick(self, market, books, feed, data, labels, now, full_books=None):
+    def tick(self, market, books, feed, data, labels, now, full_books=None, *, reserve_books=None):
+        # Keep the signal cache and diagnostic callbacks serial. Only overlap
+        # independent disk writes. No outstanding order/tick queue: every
+        # journal must finish before the next capture or close.
+        with self._tick_lock, ExitStack() as stack:
+            self._tick(market, books, feed, data, labels, now, full_books, reserve_books, stack)
+
+    def _tick(self, market, books, feed, data, labels, now, full_books, reserve_books, stack):
+        timing, updates, submitted = {}, {}, set()
+        started = perf_counter()
         if self.candle and 't121-v1' not in self.errors:
             try:
                 self.candle.tick(market,books,feed,labels,now)
             except Exception as exc:
                 self.errors['t121-v1'] = f'{type(exc).__name__}: {exc}'
+        timing['t121-v1'] = perf_counter()-started
+        started = perf_counter()
         if self.features is not None:
             try:
                 with self.feature_lock:
@@ -295,8 +321,37 @@ class PaperBatchManager:
                 # Feature errors affect the new family only. Original workers
                 # and template cohorts keep their own data and accounting.
                 self.errors["new-method-features"] = f"{type(exc).__name__}: {exc}"
+        timing['features'] = perf_counter()-started
+
+        def finish(engine, future, start):
+            key = engine.batch_id
+            try:
+                future.result()
+                engine.coverage['lastTickMs'] = (perf_counter()-start)*1000
+                engine.public_state = dict(engine.state(), **updates[key])
+            except Exception as exc:
+                self.errors[key] = engine.failure = f'{type(exc).__name__}: {exc}'
+                engine.public_state = dict(engine.public_state, failure=engine.failure)
+
+        def submit(engine, start):
+            # Retain this engine's RLock on the tick thread until its immutable
+            # event batch is durable. No other thread can tick/close it.
+            stack.enter_context(engine.lock)
+            submitted.add(engine.batch_id)
+            stack.callback(finish, engine, self._writes.submit(engine._flush), start)
+
+        def report():
+            key = max(timing, key=timing.get)
+            self.last_timing = dict(slowestBatch=key, slowestBatchMs=round(timing[key]*1000, 2),
+                journalWaitMs=round((perf_counter()-wait_started)*1000, 2))
+
+        stack.callback(report)
+        wait_started = perf_counter()
         for key, engine in self.engines.items():
             if key not in self.errors:
+                started = perf_counter()
+                updates[key] = {}
+                engine.defer_flush = submit
                 try:
                     if getattr(engine, "execution_group_id", None):
                         if "new-method-features" in self.errors:
@@ -307,7 +362,7 @@ class PaperBatchManager:
                                         engine._no_fill(account, now, '特征模块异常，取消待执行模拟订单')
                             engine.tick(market, full_books if full_books is not None else books,
                                         feed, dict(featureError=message), labels, now)
-                            engine.public_state["runtimeError"] = message
+                            updates[key]['runtimeError'] = message
                             continue
                         engine.tick(market, full_books if full_books is not None else books,
                                     feed, self.feature_snapshot, labels, now)
@@ -318,12 +373,19 @@ class PaperBatchManager:
                                         spotSamples=len(snapshot.get("spots", [])),
                                         tradeSamples=len(snapshot.get("trades", [])),
                                         snapshotUs=snapshot.get("atUs"))
-                        engine.public_state["featureCoverage"] = coverage
-                        engine.public_state["indicators"] = dict(status="live" if coverage["sigmaReady"] else "warming")
+                        updates[key].update(featureCoverage=coverage,
+                            indicators=dict(status="live" if coverage["sigmaReady"] else "warming"))
                     else:
-                        engine.tick(market, books, feed, data, labels, now)
+                        selected = (reserve_books or {}) if getattr(engine, 'book_policy', None) else books
+                        engine.tick(market, selected, feed, data, labels, now)
                 except Exception as exc:
                     self.errors[key] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    engine.defer_flush = None
+                    if updates[key] and key not in submitted:
+                        engine.public_state = dict(engine.public_state, **updates[key])
+                    timing[key] = perf_counter()-started
+        wait_started = perf_counter()
 
     @property
     def needs_execution_metadata(self):
@@ -383,6 +445,11 @@ class PaperBatchManager:
                     historyReplay=False, sharedObservations=True)
 
     def close(self):
+        with self._tick_lock:
+            self._writes.shutdown(wait=True)
+            self._close()
+
+    def _close(self):
         errors = []
         for engine in [*self.engines.values(), *([self.candle] if self.candle else [])]:
             try:

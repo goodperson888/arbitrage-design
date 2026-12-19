@@ -72,6 +72,15 @@
       "retryPolicy": "resume"
     },
     {
+      "id": "rest-fok-inventory-v1",
+      "label": "WS优先 · REST备用首次FOK · 原81条",
+      "enabled": false,
+      "definitionVersion": "paper-rest-fok-v1",
+      "catalog": "inventory-paper-v1",
+      "executionProfile": "v2-fok-v1",
+      "bookPolicy": "paper-rest-fok-v1"
+    },
+    {
       "id": "example-new-batch",
       "label": "新增批次示例（默认关闭）",
       "enabled": false,

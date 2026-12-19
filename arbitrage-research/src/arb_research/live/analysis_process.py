@@ -4,12 +4,14 @@ One account worker, never one per strategy. Only the launcher supplies paths.
 No listening ports, order interfaces, or write access through the protocol.
 """
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+import gc
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import threading
+from time import monotonic
 
 
 def _wire(value):
@@ -32,6 +34,9 @@ class AnalysisProcess:
         self.process = None
         self.closed = False
         self.timer = None
+        self.progress_lock = threading.Lock()
+        self.last_progress = {}
+        self.inflight = None
 
     def register(self, source, journal):
         self.config[source] = dict(journal=str(Path(journal).resolve()))
@@ -62,6 +67,8 @@ class AnalysisProcess:
                                          str(Path(__file__).resolve().parents[2])],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=flags)
                 self.process = proc
+                with self.progress_lock:
+                    self.last_progress.clear()
                 request = dict(request, init=self.config)
         proc.stdin.write(_wire(request))
         proc.stdin.flush()
@@ -73,11 +80,31 @@ class AnalysisProcess:
             raise ValueError(reply['error'])
         return reply['result']
 
+    def _run(self, request):
+        # A timed-out caller may leave a running pipe exchange behind. Record
+        # even late replies, but never cache a financial result as progress.
+        with self.progress_lock:
+            self.inflight = request['op'], monotonic()
+        try:
+            result = self._exchange(request)
+            if request['op'] == 'status':
+                samples = result
+            else:
+                sample = result.get('meta', {}).get('progress')
+                samples = {request['source']: sample} if sample else {}
+            with self.progress_lock:
+                for source, sample in samples.items():
+                    self.last_progress[source] = monotonic(), sample
+            return result
+        finally:
+            with self.progress_lock:
+                self.inflight = None
+
     def call(self, operation, source='', timeout=8, **params):
         if not self.slots.acquire(blocking=False):
             raise ValueError('统计队列繁忙，请稍后重试')
         try:
-            task = self.pool.submit(self._exchange, dict(op=operation, source=source, params=params))
+            task = self.pool.submit(self._run, dict(op=operation, source=source, params=params))
         except RuntimeError as exc:
             self.slots.release()
             raise ValueError('统计进程已停止') from exc
@@ -91,16 +118,27 @@ class AnalysisProcess:
             raise ValueError('统计进程暂不可用，请稍后重试') from exc
 
     def progress(self, warm=False):
-        states, error = {}, None
+        states = {}
         if self.process is not None or warm:
             try:
                 states = self.call('status', timeout=1.2)
             except ValueError as exc:
-                error = str(exc)
+                # This is a transport/queue delay, not a replay error. Never
+                # substitute a zero cursor or imply that the observer stopped.
+                with self.progress_lock:
+                    previous = dict(self.last_progress)
+                    op, since = self.inflight or (None, None)
+                now = monotonic()
+                for key, spec in self.config.items():
+                    stamp, sample = previous.get(key, (None, None))
+                    states[key] = dict(sample or dict(phase='delayed', totalBytes=_size(Path(spec['journal']))),
+                        progressDelayed=True, delayReason=str(exc), workerOperation=op,
+                        operationSeconds=round(now - since, 1) if since is not None else None,
+                        sampleAgeSeconds=round(now - stamp, 1) if stamp is not None else None,
+                        bytesPerSecond=None, remainingSeconds=None)
         for key, spec in self.config.items():
             if key not in states:
-                states[key] = dict(phase='error' if error else 'idle', active=False, error=error,
-                                   totalBytes=_size(Path(spec['journal'])))
+                states[key] = dict(phase='idle', active=False, error=None, totalBytes=_size(Path(spec['journal'])))
         return states
 
     def stop(self):
@@ -148,6 +186,12 @@ class RemoteReader:
 def serve():
     from .paper_analytics import PaperAnalyticsObserver
     readers = {}
+    # Only in the disposable analytics child. Encoding a single owner's 200
+    # evidence records creates thousands of short-lived acyclic lists; allow
+    # them to go out of scope before scanning the entire long-lived index.
+    young, middle, old = gc.get_threshold()
+    if 0 < young < 20_000:
+        gc.set_threshold(20_000, middle, old)
     if os.name == 'posix':
         os.nice(5)
 

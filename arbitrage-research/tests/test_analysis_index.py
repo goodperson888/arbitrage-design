@@ -507,3 +507,148 @@ def test_staggered_warmup_slows_down_when_live_loop_is_behind(tmp_path):
         assert called.wait(2) and reader.progress()['throttled']
     finally:
         reader.stop()
+
+
+def test_slow_pipe_keeps_last_measured_progress_without_inventing_zero_or_failure(tmp_path, monkeypatch):
+    from arb_research.live.analysis_process import AnalysisProcess
+    worker = AnalysisProcess()
+    journal = tmp_path / 'accounts.ndjson'
+    journal.write_bytes(b' ' * 5000)
+    worker.register('inventory', journal)
+    worker.register('other', journal)
+    sample = dict(phase='reading', readBytes=2000, totalBytes=5000, committedBytes=1700,
+                  percent=40, bytesPerSecond=100, remainingSeconds=30, pid=42)
+    entered, release = threading.Event(), threading.Event()
+
+    def exchange(req):
+        if req['op'] == 'query':
+            entered.set()
+            assert release.wait(5)
+            return {'meta': {'progress': dict(sample, readBytes=3000)}, 'metrics': {'pnl': 42}}
+        return {'inventory': sample}
+
+    monkeypatch.setattr(worker, '_exchange', exchange)
+    try:
+        assert worker.progress(warm=True)['inventory'] == sample
+        with ThreadPoolExecutor(max_workers=1) as clients:
+            query = clients.submit(worker.call, 'query', 'inventory')
+            try:
+                assert entered.wait(1)
+                states = worker.progress(warm=True)
+                slow = states['inventory']
+                assert slow['progressDelayed'] and slow['workerOperation'] == 'query'
+                assert slow['phase'] == 'reading' and not slow.get('error')
+                assert (slow['readBytes'], slow['committedBytes'], slow['percent']) == (2000, 1700, 40)
+                assert slow['remainingSeconds'] is None and slow['bytesPerSecond'] is None
+                assert states['other']['phase'] == 'delayed' and states['other']['totalBytes'] == 5000
+                assert 'readBytes' not in states['other'] and states['other']['sampleAgeSeconds'] is None
+            finally:
+                release.set()
+            query.result(2)
+        assert worker.last_progress['inventory'][1] == dict(sample, readBytes=3000)
+        assert worker.progress(warm=True)['inventory'] == sample  # no sticky warning on recovery
+    finally:
+        worker.stop()
+
+
+def test_compact_detail_keeps_finances_and_paged_orders_without_reading_diagnostic_tail(tmp_path, monkeypatch):
+    from arb_research.live import analysis_index
+    path = tmp_path / 'accounts.ndjson'
+    rows = ledger([1, -1, 3, -1, -2, 4], gaps=(1,))
+    key = rows[0]['accountId']
+    for row in rows:
+        if row['type'] == 'FILLED':
+            row['executionEvidence'] = {'flags': ['diagnostic-marker'], 'status': 'observed_anomaly'}
+    write_rows(path, rows)
+    reader = PaperAnalyticsObserver(path, 'inventory')
+    reader.isolated = True
+    reader.refresh()
+    full = reader.query(key, trade_page=2, trade_page_size=2)
+    assert full['executionDiagnostics'] and full['trades'][0]['executionEvidence']
+    checked = analysis_index.checked
+
+    def no_tail(body, digest):
+        assert not (body.startswith('["deque"') and 'diagnostic-marker' in body)
+        return checked(body, digest)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(analysis_index, 'checked', no_tail)
+        compact = reader.query(key, trade_page=2, trade_page_size=2, compact=True)
+    assert 'diagnostic-marker' not in json.dumps(compact)
+    for field in ('metrics', 'curve', 'rounds', 'lossRuns', 'tradesPage', 'executionCounts'):
+        assert compact[field] == full[field]
+    assert compact['trades'] == [{k: v for k, v in row.items() if k != 'executionEvidence'} for row in full['trades']]
+    audit = reader.execution_query(key, trade_page=2, trade_page_size=2)
+    assert audit['executionDiagnostics'] == full['executionDiagnostics'] and audit['trades'] == full['trades']
+
+
+def test_paper_replay_publishes_first_slice_and_skips_unchanged_large_state(tmp_path, monkeypatch):
+    from arb_research.live import paper_analytics as module
+    path = tmp_path / 'accounts.ndjson'
+    rows = ledger([1, -1, 2])
+    key = rows[0]['accountId']
+    write_rows(path, rows)
+    before = path.read_bytes()
+    reader = PaperAnalyticsObserver(path, 'inventory')
+    reader.isolated = True
+    # Simulate one row per isolated slice; first partial cursor, then batch
+    # subsequent rows up to a bounded delta, flush on catch-up.
+    clock = iter(range(1000))
+    with monkeypatch.context() as scoped:
+        scoped.setattr(module, 'perf_counter', lambda: next(clock))
+        scoped.setattr(module, 'CHECKPOINT_SECONDS', 1000)
+        reader.refresh()
+        first = reader.progress()['committedBytes']
+        assert 0 < first < len(before) and reader.status == 'replaying'
+        reader.refresh()
+        assert reader.offset > first and reader.progress()['committedBytes'] == first
+    while reader.status == 'replaying':
+        reader.refresh()
+    with reader.checkpoint.connection() as db:
+        db.executescript('''CREATE TABLE writes(section TEXT);
+            CREATE TRIGGER state_writes AFTER INSERT ON state BEGIN INSERT INTO writes VALUES(new.section); END;''')
+    with path.open('a') as out:
+        out.write(json.dumps(dict(rows[-1], type='ACCOUNT_STATUS')) + '\n')
+    reader.refresh()
+    assert reader.status == 'ready'
+    with reader.checkpoint.connection() as db:
+        writes = {r[0] for r in db.execute('SELECT section FROM writes')}
+    assert 'accounts' in writes and not {'rounds', 'execution_diagnostics'} & writes
+    restored = PaperAnalyticsObserver(path, 'inventory')
+    restored.refresh()
+    assert restored.checkpoint.mode == 'indexed'
+    assert restored.index.rounds[key] == reader.index.rounds[key]
+    assert restored.index.execution_diagnostics[key] == reader.index.execution_diagnostics[key]
+    assert restored.query(key)['metrics']['pnl'] == 2
+
+
+def test_deferred_replay_failure_cannot_be_mistaken_for_partial_or_slow_detail(tmp_path):
+    path = tmp_path / 'accounts.ndjson'
+    rows = ledger([1])
+    write_rows(path, rows)
+    with path.open('ab') as out:
+        out.write(b'{invalid}\n')
+    reader = PaperAnalyticsObserver(path, 'inventory')
+    reader.isolated = True
+    reader.refresh()
+    data = reader.query(rows[0]['accountId'], defer=True, compact=True)
+    assert data['meta']['progress']['phase'] == 'error'
+    assert 'JSONDecodeError' in data['meta']['error']
+    assert not data['meta']['complete'] and 'pnl' not in data['metrics']
+
+
+def test_restored_bytes_do_not_count_towards_paper_read_speed(tmp_path, monkeypatch):
+    from arb_research.live import analysis_index
+    now = [100.0]
+    monkeypatch.setattr(analysis_index.time, 'monotonic', lambda: now[0])
+    path = tmp_path / 'accounts.ndjson'
+    path.write_bytes(b' ' * 5000)
+    store = AnalysisIndex(path, 'paper', {})
+    store.note('restoring_index', 0, 0)
+    now[0] += 5
+    store.note('reading', 4000, 30)
+    now[0] += 2
+    store.note('reading', 4200, 32)
+    measured = store.status()
+    assert measured['bytesPerSecond'] == 100 and measured['remainingSeconds'] == 8
+    assert measured['resumedBytes'] == 4000 and measured['elapsedSeconds'] == 2

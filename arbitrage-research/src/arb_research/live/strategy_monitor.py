@@ -411,6 +411,8 @@ class ResearchPaperMonitor:
         self._connection_id: str | None = None
         self._connection_receive_sequence = 0
         self.stream_delay = StreamDelay()
+        self._ws_work_us = 0
+        self._sell_delay_us = None
         self.rest_checks = {}
         self.active_market: LiveMarket | None = None
         self.known_markets: dict[str, LiveMarket] = {}
@@ -466,6 +468,7 @@ class ResearchPaperMonitor:
         self.execution_diagnostics = None
         self.execution_diagnostics_error = None
         self.execution_metadata = None
+        self.reserve_books = None
         self.inventory_error: str | None = None
         self.inventory_timing = {}
         self.inventory_settlements: dict[str, dict[str, Any]] = {}
@@ -509,6 +512,9 @@ class ResearchPaperMonitor:
                         self.execution_metadata = ExecutionMetadata(lambda value: self.store.append(
                             'execution_metadata', dict(type='EXECUTION_METADATA', **value), value['atUs']),
                             traffic=self.traffic, book_context=self._book_context, book_observer=self._verify_book)
+                        if any(getattr(e, 'book_policy', None) for e in self.paper_batches.engines.values()):
+                            from .paper_rest import ReserveBooks
+                            self.reserve_books = ReserveBooks(self._book_context, self.traffic)
                     def observe_closed_bar(bar, received):
                         self.inventory_indicators.accept_bar(bar, received)
                         try:
@@ -633,6 +639,9 @@ class ResearchPaperMonitor:
         if self.execution_metadata is not None:
             tasks.append(asyncio.create_task(self.execution_metadata.run(
                 self.config.proxy, self._execution_market, self.stop_event, now_us)))
+        if self.reserve_books is not None:
+            tasks.append(asyncio.create_task(self.reserve_books.run(
+                self.config.proxy, self._reserve_market, self.stop_event)))
         if duration_seconds is not None and duration_seconds > 0:
             tasks.append(asyncio.create_task(self._duration_timer(duration_seconds)))
         for task in tasks:
@@ -678,13 +687,29 @@ class ResearchPaperMonitor:
         with self._state_lock:
             market = self.active_market
             return None if market is None else dict(marketId=market.market_id,
-                conditionId=market.condition_id, tokenByOutcome=dict(market.token_by_outcome))
+                conditionId=market.condition_id, tokenByOutcome=dict(market.token_by_outcome), endUs=market.end_us)
+
+    def _reserve_market(self):
+        # A paused control or missing FOK parameters cannot use a response.
+        if self.inventory_error or 'rest-fok-inventory-v1' in self.paper_batches.errors:
+            return None
+        market = self._execution_market()
+        if market and self.execution_metadata.snapshot(market, now_us()).get('status') == 'ready':
+            return market
+        return None
 
     def _book_context(self, token):
         clock = market_clock.snapshot()
         live = self.connection_status == 'live' and token in self.candidate_books_initialized
         asks = self._levels(token, 'ASK') if live else []
+        ask_source, ask_received = self.diagnostic_side_times.get(token, {}).get('ASK', (0, 0))
         return dict(atUs=now_us(), monoUs=time.monotonic_ns()//1000, connection=self._connection_id,
+                    live=self.connection_status == 'live' and not self.stop_event.is_set(),
+                    clockRound=clock.get('syncDiagnostics', {}).get('completedRounds'),
+                    metadataGeneration=getattr(self.execution_metadata, 'generation', 0),
+                    receivedUs=self.book_updated_us.get(token, 0) if live else 0,
+                    askSourceUs=ask_source if live else 0, askReceivedUs=ask_received if live else 0,
+                    clockUncertaintyUs=int((clock['uncertaintyMs'] or 0)*1000),
                     synced=clock['status'] == 'synced', uncertaintyUs=int((clock['uncertaintyMs'] or 0)*1000),
                     market=self.active_market.market_id if self.active_market else None,
                     sequence=self.book_receive_sequence.get(token, 0), watermark=self._book_source_high_water_us.get(token, 0),
@@ -789,6 +814,16 @@ class ResearchPaperMonitor:
                 # A refresh during the original worker must not replace it.
                 batch_feed = feed if self.execution_metadata is None else {
                     **feed, 'executionMetadata': self.execution_metadata.snapshot(definition, current_us)}
+                reserve = None
+                if self.reserve_books is not None:
+                    try:
+                        reserve = self.reserve_books.select(
+                            definition, diagnostic_books, batch_feed['executionMetadata'], current_us)
+                    except Exception as exc:
+                        # An optional control must never interrupt the WS ledgers.
+                        reserve = diagnostic_books
+                        self.reserve_books.cache.clear()
+                        self.reserve_books.status['error'] = dict(atUs=current_us, status=type(exc).__name__)
             try:
                 if self.candidate_feed.observer_error:
                     raise RuntimeError(self.candidate_feed.observer_error)
@@ -801,6 +836,8 @@ class ResearchPaperMonitor:
                                   lockWaitMs=round((clock_mono-started)*1000, 2),
                                   clockShiftMs=round(sample['clockIntervalMs'] - elapsed, 2),
                                   wsStatus=self.connection_status,
+                                  wsMaxWorkMs=round(self._ws_work_us/1000, 3) if self._ws_work_us else None,
+                                  sellSourceLagMs=round(self._sell_delay_us/1000, 3) if self._sell_delay_us is not None else None,
                                   wsMessages=self.counters['receivedMessages'] - last_messages)
                     prev = self.inventory_timing
                     self.inventory_timing = dict(last=sample,
@@ -809,21 +846,42 @@ class ResearchPaperMonitor:
                         lastSlow=sample if elapsed > 300 else prev.get('lastSlow'))
                 last_start, last_us = clock_mono, current_us
                 last_messages = self.counters['receivedMessages']
+                self._ws_work_us, self._sell_delay_us = 0, None
                 engines = [self.inventory_engine, *(self.paper_batches.engines.values() if self.paper_batches else [])]
-                if self.execution_diagnostics is not None:
-                    self.execution_diagnostics.snapshot(definition, diagnostic_books, feed, labels, current_us)
-                    self.execution_diagnostics.context(engines, definition, diagnostic_books, feed, current_us)
-                    self.inventory_engine.rest_checks = dict(self.rest_checks)
-                    self.inventory_engine.last_recovery = self.stream_delay.last
-                    for engine in engines:
-                        engine.loop_sample = self.inventory_timing.get('last')
+                rest_checks, recovery = dict(self.rest_checks), self.stream_delay.last
                 sampled = time.monotonic()
-                await asyncio.to_thread(self.inventory_engine.tick, definition, books, feed, data, labels, current_us)
-                primary = time.monotonic()
-                if self.paper_batches is not None:
-                    await asyncio.to_thread(self.paper_batches.tick, definition, books, batch_feed, data, labels, current_us,
-                                            full_books=full_books)
-                batched = time.monotonic()
+
+                def advance():
+                    # The compressed minute checkpoints used to run on the WS
+                    # event loop. Finish this one captured tick before another.
+                    running = time.monotonic()
+                    if self.execution_diagnostics is not None:
+                        self.execution_diagnostics.snapshot(definition, diagnostic_books, feed, labels, current_us)
+                        regular = [e for e in engines if not getattr(e, 'book_policy', None)]
+                        self.execution_diagnostics.context(regular, definition, diagnostic_books, feed, current_us,
+                                                           decision_books=full_books)
+                        if reserve is not None:
+                            self.execution_diagnostics.context([e for e in engines if getattr(e, 'book_policy', None)],
+                                definition, reserve, feed, current_us)
+                        self.inventory_engine.rest_checks = rest_checks
+                        self.inventory_engine.last_recovery = recovery
+                        for engine in engines:
+                            engine.loop_sample = self.inventory_timing.get('last')
+                    checked = time.monotonic()
+                    self.inventory_engine.tick(definition, books, feed, data, labels, current_us)
+                    primary = time.monotonic()
+                    if self.paper_batches is not None:
+                        self.paper_batches.tick(definition, books, batch_feed, data, labels, current_us,
+                                                full_books=full_books, reserve_books=reserve)
+                    return running, checked, primary, time.monotonic()
+
+                worker = asyncio.create_task(asyncio.to_thread(advance))
+                try:
+                    running, checked, primary, batched = await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    # Don't race final ledger/telemetry close with a worker thread.
+                    await worker
+                    raise
                 with self._state_lock:
                     for key, label in labels.items():
                         if self.inventory_settlements.get(key) == label:
@@ -833,10 +891,13 @@ class ResearchPaperMonitor:
                     await asyncio.to_thread(self.inventory_indicators.checkpoint)
                     checkpoint_grid = grid
                 stages = dict(snapshotMs=round((sampled-clock_mono)*1000, 2),
-                              inventoryMs=round((primary-sampled)*1000, 2),
+                              workerWaitMs=round((running-sampled)*1000, 2),
+                              diagnosticsMs=round((checked-running)*1000, 2),
+                              inventoryMs=round((primary-checked)*1000, 2),
                               batchesMs=round((batched-primary)*1000, 2),
                               checkpointMs=round((time.monotonic()-batched)*1000, 2),
-                              journalMs=round(sum(e.last_flush_ms for e in engines), 2))
+                              journalMs=round(sum(e.last_flush_ms for e in engines), 2),
+                              **getattr(self.paper_batches, 'last_timing', {}))
             except Exception as exc:
                 self.inventory_error = f"新增候选已暂停：{type(exc).__name__}: {exc}"
                 self._record_health("ERROR", self.inventory_error)
@@ -913,6 +974,9 @@ class ResearchPaperMonitor:
     async def _monitor_market_ws(self, market: LiveMarket) -> bool:
         self.connection_status = 'connecting'
         self.stream_delay.windows.clear()
+        if self.reserve_books is not None:
+            self.reserve_books.retain_versions(market, self._book_source_high_water_us)
+            self.reserve_books.cache.clear()
         assets = list(market.token_by_outcome.values())
         token_to_outcome = {token: outcome for outcome, token in market.token_by_outcome.items()}
         subscription = {
@@ -975,6 +1039,7 @@ class ResearchPaperMonitor:
                     self.last_message_us = received_us
                     if message == "PONG":
                         continue
+                    processing = time.monotonic_ns()
                     parsed = json.loads(message)
                     self.counters["receivedMessages"] += 1
                     connection_message_count += 1
@@ -1007,6 +1072,7 @@ class ResearchPaperMonitor:
                                 self.connection_status = 'reconnecting'
                                 self._record_health('WARNING', f"盘口来源持续落后，重订完整快照 {self.stream_delay.last}")
                                 return True
+                    self._ws_work_us = max(self._ws_work_us, (time.monotonic_ns()-processing)//1000)
                 return False
             finally:
                 # Invalidate before the close handshake, not after its timeout.
@@ -1099,7 +1165,8 @@ class ResearchPaperMonitor:
                 )
                 self._try_paper_exits(market, received_us)
             elif event_type == "price_change":
-                source_us = source_timestamp_us(message) or received_us
+                version_us = source_timestamp_us(message)
+                source_us = version_us or received_us
                 accepted = False
                 rejected_by_token: dict[str, bool] = {}
                 for change in message.get("price_changes", []):
@@ -1111,6 +1178,10 @@ class ResearchPaperMonitor:
                         continue
                     accepted = True
                     side = "BID" if str(change.get("side", "")).upper() == "BUY" else "ASK"
+                    if side == 'ASK' and version_us:
+                        lag = received_us-version_us
+                        if self._sell_delay_us is None or lag > self._sell_delay_us:
+                            self._sell_delay_us = lag
                     key = f"{side}:{change['price']}"
                     size = Decimal(str(change["size"]))
                     book = self.books.setdefault(asset_id, {})
@@ -1121,10 +1192,13 @@ class ResearchPaperMonitor:
                         book.pop(key, None)
                     self.book_updated_us[asset_id] = received_us
                     self.book_receive_sequence[asset_id] = self.counters["receivedMessages"]
-                    self.book_source_us[asset_id] = source_timestamp_us(message)
-                    self.diagnostic_side_times.setdefault(asset_id, {})[side] = (source_timestamp_us(message), received_us)
+                    self.book_source_us[asset_id] = version_us
+                    self.diagnostic_side_times.setdefault(asset_id, {})[side] = (version_us, received_us)
                     self._record_price_observation(asset_id, source_us)
-                    self._update_executable_stability(asset_id, received_us)
+                    # A bid-only update cannot change the buy preview. The
+                    # price history still records every original observation.
+                    if side == 'ASK' or asset_id not in self.candidate_books_initialized:
+                        self._update_executable_stability(asset_id, received_us)
                 if not accepted:
                     return
                 self._record_derived_snapshot(market, token_to_outcome, message, received_us)
@@ -1837,7 +1911,9 @@ class ResearchPaperMonitor:
                 "recentSignals": self.recent_signals[-25:],
                 "candidateFeed": (self.candidate_engine.public_state.get("feed", {})
                                   if self.candidate_engine is not None else {}),
-                "paperBookHealth": dict(lastRecovery=self.stream_delay.last, rest=dict(self.rest_checks))
+                "paperBookHealth": dict(lastRecovery=self.stream_delay.last, rest=dict(self.rest_checks),
+                    reserve=dict(requests=self.reserve_books.requests, checks=dict(self.reserve_books.status))
+                    if self.reserve_books else None)
                     if view in ('full', 'inventory') else {},
                 "inventoryTiming": self.inventory_timing if view in ('full', 'inventory') else {},
                 "candidates": ({**self.candidate_engine.public_state, "runtimeError": self.candidate_error}

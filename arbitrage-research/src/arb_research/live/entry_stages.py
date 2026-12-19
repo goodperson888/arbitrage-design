@@ -40,9 +40,14 @@ def record_stage(stage, spec, market, books, feed, data, now, trail, probes):
         return
     side, reason = None, '校时未就绪或已过期'
     if (feed.get('timeSync') or {}).get('status') == 'synced':
-        side, reason, _ = direction(spec, market, feed, data, now, trail)
+        side, reason, feature = direction(spec, market, feed, data, now, trail)
     group = 'directionBlocks'
     if side:
+        if side not in stage.get('firstDirection', {}):
+            from .paper_rest import book_evidence
+            indicator = feature.get('indicator') or {}
+            stage.setdefault('firstEvidence', {})[side] = dict(atUs=now, score=feature.get('score'),
+                atr=indicator.get('atr'), barEndUs=indicator.get('barEndUs'), book=book_evidence(books.get(side)))
         probe = probes.get(f'{spec["id"]}|{side}')
         if probe and probe['atUs'] <= now:
             stage.setdefault('firstProbe', {}).setdefault(side, [probe['atUs'], probe['allowed']])
@@ -79,6 +84,9 @@ def merge_stage(target, stage):
         bucket = target.setdefault(key, {})
         for side, value in stage.get(key, {}).items():
             bucket[side] = min(bucket.get(side, value), value)
+    for side, evidence in stage.get('firstEvidence', {}).items():
+        if evidence['atUs'] == target['firstDirection'].get(side):
+            target.setdefault('firstEvidence', {}).setdefault(side, evidence)
     if 'ages' in stage:
         a, b, c = stage['ages']
         x, y, z = target.get('ages', stage['ages'])
@@ -104,6 +112,8 @@ def summarize(stage, until):
                   directions={s: stage.get(s, 0).bit_count() for s in ('UP', 'DOWN')},
                   firstProbe=stage.get('firstProbe', {}), firstDirection=stage.get('firstDirection', {}),
                   staleAgeMs=stage.get('ages'))
+    if stage.get('firstEvidence'):
+        result['firstEvidence'] = stage['firstEvidence']
     for group in ('directionBlocks', 'probeBlocks'):
         counts = {k: v.bit_count() for k, v in stage.get(group, {}).items() if v}
         result[group] = dict(sorted(counts.items(), key=lambda pair: -pair[1]))

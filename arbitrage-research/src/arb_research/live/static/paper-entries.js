@@ -23,6 +23,16 @@
   function table(head, rows) {
     return `<div class="table-scroll" tabindex="0"><table class="candidate-table"><thead><tr>${head.map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
   }
+  function cost(s) {
+    if (!s?.slowestBatch) return '';
+    return ` · 最慢计算 ${esc(s.slowestBatch)} ${unit(s.slowestBatchMs,'ms')} · 等待写盘及发布 ${unit(s.journalWaitMs,'ms')} · 线程等待 ${unit(s.workerWaitMs,'ms')} · 诊断 ${unit(s.diagnosticsMs,'ms')} · 卖盘增量来源最大落后 ${unit(s.sellSourceLagMs,'ms')} · 本机单帧处理最高 ${unit(s.wsMaxWorkMs,'ms')}`;
+  }
+  function origin(proof, at) {
+    if (!proof) return '未记录';
+    if (proof.freshnessSource === 'missing') return '缺失';
+    const age = t => unit(at && t ? (at-t)/1000 : null,'ms');
+    return proof.freshnessSource === 'clob_rest_snapshot' ? `REST 完整快照 · 服务端年龄 ${age(proof.sourceUs)} · 版本年龄 ${age(proof.rawSourceUs)} · 同侧推送年龄 ${age(proof.wsSourceUs)}` : `WS 推送 · 来源年龄 ${age(proof.sourceUs)}`;
+  }
   function stages(r) {
     const s = r.stages;
     if (!s) return '<p>此记录没有逐秒阶段统计。旧记录或其他执行方式只能查看已有证据，无法还原方向达标次数和缺秒。</p>';
@@ -38,7 +48,7 @@
       ${ages ? `<p>来源过期样本　来源年龄 ${unit(ages[0])}–${unit(ages[1],'ms')} · 接收年龄最高 ${unit(ages[2],'ms')}</p>` : ''}
       ${blocks(s.directionBlocks) ? `<p>方向未达标或无法判断　${blocks(s.directionBlocks)}</p>` : ''}
       ${gaps.length ? `<details><summary>缺记录区间（含两端，未运行时段也可能缺记录）</summary><p>${gaps.join('　')}</p>
-        ${(r.gapSamples||[]).map(g=>`<p>${time(g.atUs,true)} 采样恢复 · 间隔 ${unit(g.intervalMs,'ms')} · 唤醒超时 ${unit(g.wakeLateMs,'ms')} · 等待行情锁 ${unit(g.lockWaitMs,'ms')} · 校时时间与单调时间差 ${unit(g.clockShiftMs,'ms')} · 行情与诊断 ${unit(g.snapshotMs,'ms')} · 原81 ${unit(g.inventoryMs,'ms')} · 其他批次 ${unit(g.batchesMs,'ms')} · 含账本写盘 ${unit(g.journalMs,'ms')} · 指标保存等 ${unit(g.checkpointMs,'ms')} · 推送 ${unit(g.wsMessages,'条')} / ${esc(g.wsStatus)}</p>`).join('')}</details>` : ''}
+        ${(r.gapSamples||[]).map(g=>`<p>${time(g.atUs,true)} 采样恢复 · 间隔 ${unit(g.intervalMs,'ms')} · 唤醒超时 ${unit(g.wakeLateMs,'ms')} · 等待行情锁 ${unit(g.lockWaitMs,'ms')} · 校时时间与单调时间差 ${unit(g.clockShiftMs,'ms')} · 行情与诊断 ${unit(g.snapshotMs,'ms')} · 原81 ${unit(g.inventoryMs,'ms')} · 其他批次 ${unit(g.batchesMs,'ms')} · 账本累计（可重叠） ${unit(g.journalMs,'ms')}${cost(g)} · 指标保存等 ${unit(g.checkpointMs,'ms')} · 推送 ${unit(g.wsMessages,'条')} / ${esc(g.wsStatus)}</p>`).join('')}</details>` : ''}
       ${r.recovery ? `<p>${time(r.recovery.atUs,true)} ${esc(r.recovery.reason)} ${unit(r.recovery.durationMs,'ms')}，已触发重新订阅。</p>` : ''}
       ${Object.values(r.bookChecks || {}).map(b=>`<p>REST 独立核验（仅诊断） ${time(b.atUs,true)} ${esc(b.side)} · ${esc(b.status)}${b.sourceUs ? ` · 版本年龄 ${unit((b.atUs-b.sourceUs)/1000,'ms')} · 快照卖一 ${unit(b.ask)} / 推送卖一 ${unit(b.wsAsk)} · 推送来源年龄 ${unit(b.wsSourceUs ? (b.atUs-b.wsSourceUs)/1000 : null,'ms')}` : ''}</p>`).join('')}`;
   }
@@ -56,9 +66,10 @@
       }).join('')}` : ''}
       ${r.attempts.map((a,i)=>{
         const s=a.loopSample;
-        return (a.barEndUs ? `<p>第${i+1}次决策采用的K线收盘 ${time(a.barEndUs,true)} · 收到 ${a.barReceivedUs ? time(a.barReceivedUs,true) : '未知'}</p>` : '') +
+        return (a.decisionBook || a.executionBook ? `<p>第${i+1}次决策：${origin(a.decisionBook,a.decisionUs)}；执行检查：${origin(a.executionBook,a.atUs)}</p>` : '') +
+          (a.barEndUs ? `<p>第${i+1}次决策采用的K线收盘 ${time(a.barEndUs,true)} · 收到 ${a.barReceivedUs ? time(a.barReceivedUs,true) : '未知'}</p>` : '') +
           (a.plannedDelayMs != null ? `<p>第${i+1}次计划 ${unit(a.plannedDelayMs,'ms')} · 超计划 ${unit(a.schedulerLatenessMs,'ms')} · 盘口接收年龄 ${unit(a.receivedAgeMs,'ms')}${a.sourceAgeMs > 2000 || a.receivedAgeMs > 2000 ? ' · 盘口已超过2秒' : ''}</p>` : '') +
-          (s ? `<p>上轮采样间隔 ${unit(s.intervalMs,'ms')} · 行情与诊断 ${unit(s.snapshotMs,'ms')} · 原81计算 ${unit(s.inventoryMs,'ms')} · 其余批次 ${unit(s.batchesMs,'ms')}（计算中共含账本写盘 ${unit(s.journalMs,'ms')}）· 指标保存等 ${unit(s.checkpointMs,'ms')}</p>` : '');
+          (s ? `<p>上轮采样间隔 ${unit(s.intervalMs,'ms')} · 行情与诊断 ${unit(s.snapshotMs,'ms')} · 原81计算 ${unit(s.inventoryMs,'ms')} · 其余批次 ${unit(s.batchesMs,'ms')}（账本累计可重叠 ${unit(s.journalMs,'ms')}）${cost(s)}· 指标保存等 ${unit(s.checkpointMs,'ms')}</p>` : '');
       }).join('')}
       ${attempts.length ? table(['尝试 / 决策时间','决策卖一 / 限价','执行时限价内深度','盘口年龄 / 执行延迟','本机时差','结果'],attempts) : '<p>没有已保存的下单尝试。</p>'}`;
   }
@@ -66,12 +77,15 @@
     const c = data.counts || {}, fill=c.filled||0, missed=c.unfilled||0;
     const h = data.health || {};
     const warning = h.complete===false || h.invalid || h.dropped || h.errors ? '<p class="paper-detail-error">诊断有缺口，部分场次可能缺少记录。</p>' : '';
+    if (!data.items.length && !Object.keys(c).length) {
+      return warning + '<p>本机此账户在所选时段没有可用的入场记录。请核对北京时间、策略批次和金额模式。未启用诊断或采集中断也会缺记录，不能据此判断没有信号。</p>';
+    }
     const breakdown = Object.entries(data.breakdown || {}).map(([k,v])=>`<tr><td>${esc(groups[k]||k)}</td><td>${v.total}</td><td>${v.known}</td><td>${v.wins}</td><td>${rate(v.wins,v.known)}</td></tr>`);
     return warning + `<p>所选时段 · 已成交 ${fill} 场　有机会未成交 ${missed} 场　成交率 ${rate(fill,fill+missed)}　数据异常 ${c.anomaly||0} 场　无法判定 ${c.unknown||0} 场</p>
       ${breakdown.length ? `<details><summary>按主要原因看方向正确率</summary>${table(['成交或未成交原因','场次','已有结果','方向正确','正确率'],breakdown)}<p>每场只计一次，重试成功归入成交。未成交只比较方向，不计收益或连亏。状态和原因筛选只影响下方明细。</p></details>` : ''}
       ${data.items.length ? data.items.map(r=>`<details class="entry-event"><summary><strong>${time(r.startUs)}　${esc(states[r.status])}</strong><span>${esc(r.side)} · ${unit(r.budget,'U')} · 尝试 ${r.attempts.length} 次</span><span>${esc(r.reason)}${r.stages ? ` · 达标 ${unit(r.stages.directions.UP + r.stages.directions.DOWN)} 次 · 缺 ${unit(r.stages.missing)} 秒` : ''}</span><span>${r.won==null?'—':r.won?'方向正确':'方向错误'}</span></summary>${detail(r)}</details>`).join('') : '<p>未找到匹配记录。可选择「全部场次」查看普通检查。升级前或采集中断的场次可能无法判定。</p>'}`;
   }
-  root.PaperEntries = {mount, markup};
+  root.PaperEntries = {mount, markup, paperViewVersion: 1, ready: typeof document === 'undefined'};
   if (typeof module !== 'undefined') module.exports = root.PaperEntries;
   if (typeof document === 'undefined') return;
   const active = new WeakMap();
@@ -98,7 +112,7 @@
       get('[data-move=next]').disabled = data.page >= data.totalPages;
       msg.textContent = '';
     } catch (e) {
-      if (active.get(node)===controller && node.open) msg.textContent = `暂时无法读取本机记录，请刷新重试。${esc(e.message)}`;
+      if (active.get(node)===controller && node.open) msg.textContent = `本机记录读取失败：${e.name === 'AbortError' ? '请求超时' : e.message}。请点「查询 / 刷新」重试。`;
     } finally { clearTimeout(timer); }
   }
   document.addEventListener('toggle', e=>{
@@ -117,4 +131,5 @@
     const page=move==='go' ? Math.trunc(Number(node.querySelector('[data-jump]').value)) : Number(node.dataset.page)+(move==='prev'?-1:1);
     load(node, Math.max(1,page||1));
   });
+  root.PaperEntries.ready = true;
 })(globalThis);

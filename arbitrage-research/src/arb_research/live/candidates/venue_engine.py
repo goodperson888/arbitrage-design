@@ -15,7 +15,7 @@ from .new_methods_engine import NewMethodEngine
 class VenueExecution:
     new_methods = False
 
-    def __init__(self, *args, execution_delay_ms=300, execution_identity_extra=None, **kwargs):
+    def __init__(self, *args, execution_delay_ms=300, execution_identity_extra=None, book_policy=None, **kwargs):
         if execution_delay_ms not in (300, 1000):
             raise ValueError('执行对照只支持300毫秒或1秒')
         self.execution_delay_ms = execution_delay_ms
@@ -29,6 +29,9 @@ class VenueExecution:
         comparable = [{k: v for k, v in spec.items() if k != 'executionDelayMs'} for spec in specs]
         self.opportunity_group = hashlib.sha256(json.dumps(comparable, sort_keys=True).encode()).hexdigest()
         identity = dict(orders.POLICY, delayMs=execution_delay_ms)
+        self.book_policy, self.selected_books = book_policy, {}
+        if book_policy:
+            identity['bookPolicy'] = book_policy
         identity.update(execution_identity_extra or {})
         kwargs['execution_identity'] = identity
         if self.new_methods:
@@ -38,6 +41,13 @@ class VenueExecution:
     def tick(self, market, books, feed, data, labels, now):
         with self.lock:
             self.execution_context = (feed.get('executionMetadata') or {}, market, now)
+            if self.book_policy:
+                self.selected_books = books
+                if market and not self.closed and not self.failure and now//1_000_000 != self.last_grid:
+                    for side, book in books.items():
+                        if book.get('freshnessSource') == 'clob_rest_snapshot' and fresh(book, now):
+                            key = f'reserve{side}Seconds'
+                            self.coverage[key] = self.coverage.get(key, 0) + 1
             return super().tick(market, books, feed, data, labels, now)
 
     def _quote_budget(self, levels, budget, cap, *, now=None):
@@ -156,6 +166,15 @@ class VenueExecution:
                     executionOrder=plan, slippage=a['position']['slippage'], **fill, executionEvidence=evidence)
 
     def _event(self, kind, now, account=None, **details):
+        if self.book_policy and kind in ('PROBE_SEEN', 'ATTEMPT', 'FILLED', 'NO_FILL', 'RESIZE_REJECTED'):
+            from ..paper_rest import book_evidence
+            side = details.get('side') or ((account or {}).get('pending') or {}).get('side')
+            if not details.get('marketId') or details['marketId'] == (self.execution_context[1] or {}).get('marketId'):
+                details['bookProof'] = book_evidence(self.selected_books.get(side))
+                if kind == 'ATTEMPT' and account and account.get('pending'):
+                    account['pending']['decisionProof'] = details['bookProof']
+                if details.get('executionEvidence'):
+                    details['executionEvidence']['bookProof'] = details['bookProof']
         if kind == 'RESIZE_REJECTED' and account is not None:
             code = self.quote_error.code if self.quote_error else 'insufficient_depth'
             reason = str(self.quote_error) if self.quote_error else '当前含费预算在策略限价内深度不足，不补单'
@@ -164,6 +183,8 @@ class VenueExecution:
                 stepBefore=account['step'], stepAfter=account['step'])
             details.update(reason=reason, rejectionCode=code, stepBefore=account['step'], stepAfter=account['step'])
         super()._event(kind, now, account, **details)
+        if self.book_policy:
+            self.buffer[-1]['metadata']['bookPolicy'] = self.book_policy
         self.buffer[-1]['metadata'].update(executionModelVersion=self.venue_model,
             feeModelVersion='market-rate-exponent-v1', executionDelayMs=self.execution_delay_ms,
             executionProfile=orders.PROFILE)
@@ -182,6 +203,8 @@ class VenueExecution:
 
     def state(self):
         result = super().state()
+        if self.book_policy:
+            result['bookPolicy'] = self.book_policy
         metadata, _, _ = self.execution_context
         result.update(executionProfile=orders.PROFILE, executionPolicy=dict(orders.POLICY),
             opportunityGroup=self.opportunity_group,

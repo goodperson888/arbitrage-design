@@ -123,3 +123,38 @@ test('missing local chart resource gives a clear degradation message', () => {
   assert.match(node.textContent, /数值摘要与账本表格仍可查看/);
   globalThis.echarts = oldEcharts;
 });
+
+test('account inspection panels fail independently and a subsequent render can recover', () => {
+  const entries = require('../../src/arb_research/live/static/paper-entries.js');
+  const quality = require('../../src/arb_research/live/static/execution-diagnostics.js');
+  const mount = () => UI.accountMount('inventory', { id: 'inventory-paper-v1:T073_A5_NONE:martin11' });
+  try {
+    delete globalThis.PaperEntries;
+    delete globalThis.ExecutionDiagnostics;
+    const missing = mount();
+    assert.match(missing, /入场与未成交记录.*paper-entries\.js.*不代表没有记录.*Ctrl\+F5/);
+    assert.match(missing, /执行质量.*execution-diagnostics\.js.*刷新/);
+    globalThis.ExecutionDiagnostics = quality;
+    for (const [component, reason] of [
+      [{ mount: entries.mount }, /版本不匹配/],
+      [{ ...entries, ready: false }, /初始化未完成/],
+      [{ ...entries, mount: () => '' }, /未生成查看入口/],
+      [{ ...entries, mount() { throw new Error('<bad>'); } }, /生成查看入口失败.*&lt;bad&gt;/],
+    ]) {
+      globalThis.PaperEntries = component;
+      const partial = mount();
+      assert.match(partial, reason);
+      assert.match(partial, /data-execution-diagnostics/);
+      assert.doesNotMatch(partial, /<bad>|data-paper-entries/);
+    }
+  } finally {
+    globalThis.PaperEntries = entries;
+    globalThis.ExecutionDiagnostics = quality;
+  }
+  const normal = mount();
+  assert.match(normal, /data-paper-entries.*data-persist-key="entries:inventory:inventory-paper-v1:T073_A5_NONE:martin11"/);
+  assert.match(normal, /data-persist-key="execution:paper:inventory:inventory-paper-v1:T073_A5_NONE:martin11"/);
+  assert.doesNotMatch(normal, /data-tool-error|Ctrl\+F5/);
+  assert.match(entries.markup({ items: [], counts: {} }), /没有可用的入场记录.*不能据此判断没有信号/);
+  assert.match(entries.markup({ items: [], counts: { idle: 5 } }), /未找到匹配记录.*全部场次/);
+});

@@ -375,6 +375,7 @@
           <p id="inventory-outcomes" role="status"></p>
           <p id="inventory-coverage" class="candidate-note">等待覆盖记录</p>
           <div id="inventory-error" class="error-banner" role="alert" hidden></div>
+          <div id="paper-ui-check" class="error-banner" role="status">正在加载账户详情组件。若本提示一直存在，paper-ui.js 可能未加载或版本不一致，入场与未成交记录、执行质量入口可能缺失。请按 Ctrl+F5 强制刷新，确认使用同一完整解压目录。</div>
         </article>
         <div id="inventory-categories" class="monitor-tabs inventory-categories" role="tablist" aria-label="候选策略分类"></div>
         <div id="inventory-group-panel" role="tabpanel" aria-label="全部分类">
@@ -476,6 +477,21 @@
           <p id="lc-error" class="paper-detail-error" role="alert" hidden></p>
           <div id="lc-warnings" class="lc-warnings"></div>
           <div id="lc-execution-diagnostics"></div>
+        </article>
+        <article class="panel">
+          <div class="panel-heading"><h2>同场决策回放</h2><span class="mode-badge">不参与收益配对</span></div>
+          <p class="candidate-note">已关联时，从保存的检查和逐秒快照增量读取已结束场次。按下方实例与日期筛选，最近 24 组，不限配对状态。缺测不等于未触发，预检和理论探测不等于发单。</p>
+          <div id="lc-rounds"></div>
+          <details data-fold="lc-import"><summary>另一台电脑？用 V2 脱敏入场报告核对原81</summary>
+            <p class="candidate-note">在纸上运行机本机打开。手动选择对应策略和金额模式，报告只送至本机服务临时分析，不保存、不绑定实例。脱敏事件只代表同场证据。</p>
+            <form id="lc-replay" class="lc-filters">
+              <label>原81策略 ID<input name="rule" placeholder="例如 T073_A5_NONE" required maxlength="64"></label>
+              <label>金额模式<select name="sizing"><option value="martin11">11级倍投</option><option value="fixed">固定金额</option></select></label>
+              <label>V2 entryHistory 报告<input name="report" type="file" accept=".json,.txt" required></label>
+              <button type="submit">回放报告</button>
+            </form>
+            <p id="lc-replay-progress" role="status" class="candidate-note"></p><div id="lc-report"></div>
+          </details>
         </article>
         <article class="panel">
           <h2>筛选对照记录</h2>

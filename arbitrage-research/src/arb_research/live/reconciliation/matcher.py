@@ -261,7 +261,7 @@ def _rejections(snapshot):
                 continue
             attempts[key].append(pending)
         elif event.get("type") == "RISK_REJECTED":
-            rejected[key].append(details)
+            rejected[key].append(dict(details, atUs=event.get('atUs')))
     result = []
     for key, values in rejected.items():
         if len(values) != 1 or len(attempts[key]) != 1:
@@ -275,7 +275,7 @@ def _rejections(snapshot):
         if rejection.get("market") and not _same_market(m, market(rejection["market"])):
             continue
         result.append(dict(instanceId=key[0], decisionId=key[1], market=m, side=side,
-                           reasons=rejection.get("reasons") or []))
+                           reasons=rejection.get("reasons") or [], atUs=rejection.get('atUs')))
     return result
 
 

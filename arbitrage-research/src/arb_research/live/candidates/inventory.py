@@ -53,6 +53,7 @@ class InventoryEngine:
                 execution=execution_identity), sort_keys=True).encode()).hexdigest()
         self.accounts, self.recent, self.buffer = {}, deque(maxlen=80), []
         self.last_flush_ms = 0
+        self.defer_flush = None
         self.last_rejections = {}
         self.probes, self.labels, self.reasons = {}, {}, {}
         self.last_market = None
@@ -403,6 +404,9 @@ class InventoryEngine:
                 periodic = new_grid and grid % 60 == 0
                 if self.buffer or periodic:
                     self._checkpoint(now)
+                    if self.defer_flush is not None:
+                        self.defer_flush(self, started)
+                        return
                     self._flush()
                     self.coverage['lastTickMs'] = (perf_counter() - started) * 1000
                     self.public_state = self.state()

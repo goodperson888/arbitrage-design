@@ -8,10 +8,12 @@ BATCH_METADATA = ("batchId", "label", "executionDelayMs", "executionGroupId", "d
                   "fingerprint", "version", "enabled", "failure", "runtimeError", "observedAtUs",
                   "comparisonAccounts", "executionProfile", "executionPolicy", "executionMetadata",
                   "executionModelVersion", "exportSupported", "exportDisabledReason",
-                  "retryPolicy", "retryPolicyLabel", "retryIdentity", "opportunityGroup")
+                  "retryPolicy", "retryPolicyLabel", "retryIdentity", "opportunityGroup", "bookPolicy")
 
 
 def execution_method(batch):
+    if batch.get('bookPolicy') == 'paper-rest-fok-v1':
+        return 'reserve'
     if batch.get('executionProfile'):
         return batch.get('retryPolicy') or 'fok'
     return 'slow' if batch.get('executionDelayMs') == 1000 else 'base'
@@ -73,7 +75,7 @@ def project_state(state, view="overview", source="inventory"):
     elif view == "inventory":
         if source.startswith('rank:'):
             _, method, sizing, rules = source.split(':', 3)
-            if method not in ('base', 'slow', 'fok', 'continuous', 'resume') or sizing not in ('fixed', 'martin11'):
+            if method not in ('base', 'slow', 'fok', 'continuous', 'resume', 'reserve') or sizing not in ('fixed', 'martin11'):
                 raise ValueError('无效的执行方式或金额模式')
             expanded = set(rules.split(',')) if rules else set()
             result['candidateInventory'] = _ranking(state.get('candidateInventory', {}), method, sizing, expanded)

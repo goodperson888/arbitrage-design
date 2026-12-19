@@ -197,6 +197,8 @@ def _candidate_execution(order: dict, book: Book) -> tuple[dict | None, list[str
         metadata = row.get("metadata", {})
         expected = order.get("validatedBatchExecutionFingerprint")
         if metadata.get("executionProfile") == venue_fok.PROFILE:
+            if (row.get('bookProof') or {}).get('freshnessSource') == 'clob_rest_snapshot':
+                return None, ['rest_execution_not_replayable_from_ws']
             delay = metadata.get("executionDelayMs")
             if not expected or type(delay) is not int or delay not in (300, 1000) or (
                     metadata.get("executionModelVersion") != f"{venue_fok.PROFILE}-delay{delay}" or

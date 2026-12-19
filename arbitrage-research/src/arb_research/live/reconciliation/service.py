@@ -10,7 +10,8 @@ from pathlib import Path
 import threading
 import time
 
-from .matcher import LABELS, compare, number
+from .matcher import LABELS, compare, number, _rejections
+from .history import DecisionHistory
 from .sources import PaperJournalReader, read_v2, resolve_v2_path
 
 
@@ -82,6 +83,7 @@ class LiveComparisonObserver:
         self.generation = 0
         self.readers = {}
         self.rows = []
+        self.history, self.rounds = DecisionHistory(), []
         self.instances = []
         self.meta = self._empty_meta()
         if self.directory is not None:
@@ -150,6 +152,7 @@ class LiveComparisonObserver:
             self.generation += 1
             generation = self.generation
             self.path = resolved
+            self.history, self.rounds = DecisionHistory(), []
             self.readers = {key: PaperJournalReader(value) for key, value in self.paper_journals.items()}
             self.rows, self.instances = [], []
             self.meta = dict(self._empty_meta(), status="waiting")
@@ -161,6 +164,7 @@ class LiveComparisonObserver:
             self._save_path(None)
             self.generation += 1
             self.path = None
+            self.history, self.rounds = DecisionHistory(), []
             self.rows, self.instances, self.readers = [], [], {}
             self.meta = self._empty_meta()
         return self.query()
@@ -177,6 +181,7 @@ class LiveComparisonObserver:
                 if not self.readers:
                     self.readers = {key: PaperJournalReader(value) for key, value in self.paper_journals.items()}
                 readers = dict(self.readers)
+                history = self.history
             try:
                 if _snapshot is not None and _snapshot[:2] != (path, generation):
                     with self.lock:
@@ -185,11 +190,24 @@ class LiveComparisonObserver:
                     return
                 snapshot = _snapshot[2] if _snapshot is not None else read_v2(path)
                 sources, paper_coverage = {}, {}
+                # Only journals actually named by an instance's provenance can
+                # participate in compare(). Never scan unrelated control ledgers.
+                needed = {snapshot['bundles'].get(i.get('contentHash'), {}).get('provenance', {}).get('source')
+                          for i in snapshot['instances'].values()}
                 for source, reader in readers.items():
+                    if source not in needed:
+                        continue
                     sources[source], paper_coverage[source] = reader.read()
                 rows, instances = compare(snapshot, sources)
                 live_coverage = dict(snapshot["coverage"], **_limits(rows, "live"))
                 warnings = list(snapshot["coverage"]["warnings"])
+                try:
+                    rounds = history.read(path, self.data_dir, instances, rows, _rejections(snapshot))
+                    if history.invalid:
+                        warnings.append(f'同场回放已排除 {history.invalid} 条无效或无法核对身份的证据')
+                except Exception as exc:
+                    rounds = []
+                    warnings.append(f'同场回放暂不可用：{type(exc).__name__}；不影响逐单对照')
                 for source, coverage in paper_coverage.items():
                     warnings.extend(f"{source}：{message}" for message in coverage["warnings"])
                 unknown = [inst for inst in instances if not inst["coverageKnown"]]
@@ -208,6 +226,7 @@ class LiveComparisonObserver:
                 with self.lock:
                     if generation == self.generation:
                         self.rows, self.instances, self.meta = rows, instances, meta
+                        self.rounds = rounds
             except Exception as exc:
                 with self.lock:
                     if generation == self.generation:
@@ -242,10 +261,12 @@ class LiveComparisonObserver:
                     continue
                 selected.append(row)
             total = len(selected)
+            rounds = [r for r in self.rounds if (not instance_id or instance_id == r['instanceId'])
+                      and (lower is None or lower <= r['startUs']) and (upper is None or r['startUs'] < upper)]
             total_pages = max(1, math.ceil(total / page_size))
             page = min(page, total_pages)
             return deepcopy(dict(link=dict(linked=path is not None, path=str(path) if path else "", readOnly=True),
-                meta=meta, instances=instances,
+                meta=meta, instances=instances, rounds=rounds[:24], roundCount=len(rounds),
                 filters=dict(instanceId=instance_id, **{"from": date_from, "to": date_to}, status=status),
                 summary=_summary(selected), rows=selected[(page - 1) * page_size:page * page_size],
                 total=total, page=page, pageSize=page_size, totalPages=total_pages))

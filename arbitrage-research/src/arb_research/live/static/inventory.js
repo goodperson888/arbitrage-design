@@ -129,7 +129,8 @@
   let latest, group = "all", sizing = "martin11", cohortId = "all", method = "base", page = 1, pageSize = 30, renderedGroups = "", renderedRows = "";
   const expanded = new Set();
   const methods = { base: '原模拟 · 300毫秒', fok: 'V2首次FOK', continuous: '连续满足重试', resume: '恢复后重试', slow: '原模拟 · 1秒（新方法）' };
-  const methodOf = b => b.retryPolicy || (b.executionProfile ? 'fok' : Number(b.executionDelayMs) === 1000 ? 'slow' : 'base');
+  methods.reserve = 'WS优先 · REST备用首次FOK（原81）';
+  const methodOf = b => b.bookPolicy === 'paper-rest-fok-v1' ? 'reserve' : b.retryPolicy || (b.executionProfile ? 'fok' : Number(b.executionDelayMs) === 1000 ? 'slow' : 'base');
   window.inventoryStateSource = () => `rank:${method}:${sizing}:${[...expanded].join(',')}`;
   function refresh() { if (window.dispatchEvent) window.dispatchEvent(new CustomEvent('monitor-tab-change')); }
   const labels = { ACCOUNT_STARTED: "账户启用", ATTEMPT: "生成订单意图", ORDER_ENCODED: "FOK份额编码", FILLED: "成交", NO_FILL: "未成交", RESIZE_REJECTED: "金额深度不足", SETTLED: "结算", DATA_GAP: "数据断档", TRIGGER_SEEN: "触发信号", WINDOW_ENDED: "跟随窗口结束", BANKROLL_STOP: "余额停止", RETRY_STARTED: "本场重试观察开始", RETRY_PAUSED: "条件失效暂停", RETRY_RESUMED: "条件恢复", RETRY_ENDED: "本场重试结束" };
@@ -172,13 +173,14 @@
   $("inventory-source").addEventListener("change", () => {
     cohortId = $("inventory-source").value;
     if (cohortId === 'inventory' && method === 'slow') method = 'base';
+    if (!['all','inventory'].includes(cohortId) && method === 'reserve') method = 'base';
     group = 'all'; page = 1; expanded.clear(); renderedGroups = '';
-    if (latest) render(latest);
+    refresh(); if (latest) render(latest);
   });
   $("inventory-execution").addEventListener("change", () => {
     const value = $("inventory-execution").value;
     method = Object.hasOwn(methods, value) ? value : methodOf(latest.paperBatches.batches.find(b => b.batchId === value) || {});
-    page = 1; expanded.clear(); if (latest) render(latest);
+    page = 1; expanded.clear(); refresh(); if (latest) render(latest);
   });
   UI.bindFilters("inventory", (action) => {
     if (action === 'reset') { group = 'all'; renderedGroups = ''; }
@@ -220,6 +222,7 @@
   function comparisonTable(c, rule) {
     const peers = ledgers(latest).filter(b => familyOf(b) === familyOf(c));
     const keys = ['base', ...(isNewMethods(c) ? ['slow'] : []), 'fok', 'continuous', 'resume'];
+    if (peers.some(b => methodOf(b) === 'reserve')) keys.push('reserve');
     const rows = keys.map(key => {
       const b = peers.find(b => methodOf(b) === key);
       const a = (b?.accounts || b?.comparisonAccounts || []).find(a => a.rule === rule && a.sizing === sizing);
@@ -245,10 +248,12 @@
 
   function detailMarkup(c, selected) {
     const source = c.batchId;
-    if (latest.stateView && !latest.stateView.source.split(':')[3]?.split(',').includes(selected)) {
-      return '<p role="status">正在加载本策略的独立执行对照…</p>';
-    }
     const a = (c.accounts || []).find((x) => x.rule === selected && x.sizing === sizing);
+    if (latest.stateView && !latest.stateView.source.split(':')[3]?.split(',').includes(selected)) {
+      // Start the independent history read in parallel with the richer SSE
+      // projection. The persistent account node survives its arrival.
+      return `<p role="status">正在加载本策略的独立执行对照…</p>${a?.id ? UI.accountMount(source, a) : ''}`;
+    }
     const d = (c.definitions || []).find((x) => x.id === selected);
     if (!a || !d) return "";
     const h = d.historical || {}, p = a.position, up = a.byOutcome?.UP || {}, down = a.byOutcome?.DOWN || {};
@@ -289,6 +294,7 @@
     };
     setOptions($('inventory-source'), options, cohortId);
     setOptions($('inventory-execution'), Object.entries(methods).filter(([id]) => id !== 'slow' || cohortId !== 'inventory')
+      .filter(([id]) => id !== 'reserve' || ['all','inventory'].includes(cohortId))
       .map(([id,label]) => ({id,label})), method);
     const selected = books.filter(b => methodOf(b) === method && (cohortId === 'all'
       ? ['inventory', 'new-methods-20261206'].includes(familyOf(b)) : familyOf(b) === cohortId));
@@ -317,6 +323,7 @@
         allAccounts.push(UI.accountMetrics({...a, source, batchId: source, batchLabel: name}, b.observedAtUs || state.generatedAtUs));
       }
       const v = b.coverage || {};
+      if (b.bookPolicy && b.accounts?.length) coverage.push(`REST 备用被选作盘口样本：UP ${num(v.reserveUPSeconds || 0,0)} 秒 · DOWN ${num(v.reserveDOWNSeconds || 0,0)} 秒（不代表下单或成交）`);
       coverage.push(!b.accounts?.length ? `${name} · ${b.failure || b.runtimeError || '无账户数据'}` :
         `${name} · ${stamp(b.firstRecordedUs)} 至 ${stamp(b.observedAtUs)} · 已记录${num(v.ticks,0)}秒 · 双边新鲜${num(v.freshBothBookSeconds,0)}秒 · 漏秒${num(v.missedSeconds,0)} · 断档${num(v.gaps,0)}次${state.generatedAtUs - b.observedAtUs > 60000000 ? ' · 最后记录超过60秒' : ''}`);
     }
@@ -326,9 +333,14 @@
     $('inventory-source-description').textContent = `${sourceName} · ${methods[method]} · 每条策略仅展示所选金额模式的独立账户。按各自启用时间统计，不回填历史成交。`;
     $('inventory-health').textContent = `Binance ${statuses[feed.status] || '等待行情'} · 校时${statuses[feed.timeSync?.status] || '等待'} · 多周期指标${statuses[indicator.status] || '等待'}${indicator.error ? ` · ${indicator.error}` : ''}${selected.some(b => b.executionProfile) ? ` · ${metadataText(meta)}` : ''}`;
     const slow = state.inventoryTiming?.lastSlow;
-    if (slow) coverage.push(`本次运行采样间隔超过300ms共${state.inventoryTiming.slowCount}次，最近 ${stamp(slow.atUs)} · 间隔${slow.intervalMs}ms · 原81计算${slow.inventoryMs}ms · 其他批次${slow.batchesMs}ms · 其中账本写盘${slow.journalMs}ms`);
+    if (slow) coverage.push(`本次运行采样间隔超过300ms共${state.inventoryTiming.slowCount}次，最近 ${stamp(slow.atUs)} · 间隔${slow.intervalMs}ms · 原81计算${slow.inventoryMs}ms · 其他批次${slow.batchesMs}ms · 各账本写盘累计${slow.journalMs}ms（可重叠）`);
     const gap = state.inventoryTiming?.lastGap, health = state.paperBookHealth;
+    if (method === 'reserve') {
+      coverage.push(selected.length ? '独立账本：卖盘推送新鲜时不挑价；缺失或过期才用已核验完整快照。仍按含费预算、整单和原风控检查。' : '未启用。需在纸上批次配置中开启 rest-fok-inventory-v1 并重启，会增加公开盘口查询流量。');
+      if (health?.reserve) coverage.push([`本次备用查询 ${health.reserve.requests} 次`, ...Object.entries(health.reserve.checks).map(([s,x]) => `${s} ${stamp(x.atUs)} ${x.status}`)].join(' · '));
+    }
     if (gap) coverage.push(`最近缺采 ${stamp(gap.atUs)} · 跳过${gap.missedSeconds}秒 · 唤醒超时${gap.wakeLateMs}ms · 校时时间与单调时间差${gap.clockShiftMs}ms · 推送${gap.wsMessages}条`);
+    if (gap?.slowestBatch) coverage.push(`缺采前最慢计算 ${gap.slowestBatch} ${gap.slowestBatchMs}ms · 等待写盘及发布 ${gap.journalWaitMs}ms · 锁等待 ${gap.lockWaitMs}ms · 工作线程等待 ${gap.workerWaitMs}ms · 诊断 ${gap.diagnosticsMs}ms · 指标存盘 ${gap.checkpointMs}ms`);
     if (health?.lastRecovery) coverage.push(`行情恢复重订${health.lastRecovery.count}次 · 最近 ${stamp(health.lastRecovery.atUs)} · ${health.lastRecovery.reason}，持续${health.lastRecovery.durationMs}ms`);
     const checks = Object.values(health?.rest || {});
     if (checks.length) coverage.push('最近完整盘口核验（仅诊断） · ' + checks.map(x=>`${stamp(x.atUs)} ${x.side} ${x.status}`).join(' · '));

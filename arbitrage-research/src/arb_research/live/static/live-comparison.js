@@ -5,7 +5,7 @@
   const UI = root.PaperUI || (typeof require === "function" ? require("./paper-ui.js") : {});
   const { esc, stamp } = UI;
   const statusLabels = { matched: "已配对", account_mismatch: "账户状态不同", insufficient_evidence: "缺少证据", paper_only: "仅纸上", live_only: "仅实盘", pending: "未决", ambiguous: "无法唯一配对" };
-  const orderLabels = { pending: "等待结果", filled: "已成交", settled: "已结算", no_fill: "未成交", rejected: "已拒绝", canceled: "已取消", cancelled: "已取消", unknown: "状态未知", partial_filled: "部分成交" };
+  const orderLabels = { anomaly: "数据异常", idle: "未触发或受限", blocked: "有信号未提交", ongoing: "本场进行中", pending: "等待结果", filled: "已成交", settled: "已结算", no_fill: "未成交", rejected: "已拒绝", canceled: "已取消", cancelled: "已取消", unknown: "状态未知", partial_filled: "部分成交" };
   const confidenceLabels = { decision_id: "同源决策标识配对", candidate: "候选关联，非同源影子", unmatched: "尚无对应记录", ambiguous: "存在多条候选，不能唯一配对" };
   const evidenceLabels = { budget: "本笔预算", step: "下注档位", initialCapital: "账户初始本金", quantity: "成交份额", vwap: "成交VWAP", fee: "费用", cost: "成本", pnl: "已结算净收益", decisionUs: "决策时间", executionUs: "实际成交时间", paperFill: "纸上成交证据", definitionHash: "规则指纹", sourceHash: "核心指纹" };
   const finite = (value) => value != null && typeof value !== "boolean" && String(value).trim() !== "" && Number.isFinite(Number(value));
@@ -140,7 +140,51 @@
     return { refresh, link: (path) => mutate("link", { path: String(path || "").trim() }), unlink: () => mutate("unlink", {}), snapshot,
       invalidate: () => { ++version; activeRead?.abort(); activeRead = null; loading = false; emit(); } };
   }
-  const api = { finite, number, amount, signed, classification, statusLabels, delta, summaryMarkup, scopeMarkup, detailMarkup, rowsMarkup, validateFilters, createController };
+  const phaseNames = { signal:'信号', probe:'探测', resize:'金额调整', intent:'订单意图', preflight:'预检', observe:'观察', risk:'风控', retry:'重试', hold:'等待', unknown:'旧记录',
+    missing:'盘口缺失', stale:'过期', empty:'空卖盘', below_min:'低于下限', above_cap:'高于上限', in_range:'价内', market_stream:'WS 推送', clob_rest_snapshot:'REST 完整快照',
+    ORDER_SUBMITTING:'进入发送阶段', ORDER_ACK:'收到回执', FILL_CONFIRMED:'确认成交', ATTEMPT:'订单意图', RISK_REJECTED:'风控拒绝', RESIZE_REJECTED:'调整拒绝', PROBE_SEEN:'理论探测' };
+  const listFacts = (o, format = String) => Object.entries(o || {}).map(([k,v]) => `${phaseNames[k] || k} ${format(v)}`).join(' · ') || '未记录';
+  function bookFacts(book = {}, at) {
+    const age = (k) => {
+      const a = book[k+'AgeUs'] ?? (finite(at) && finite(book[k+'Us']) ? at-book[k+'Us'] : null);
+      return finite(a) ? `${number(a/1000,3)}ms` : '—';
+    };
+    return [phaseNames[book.freshnessSource] || '来源未知', phaseNames[book.state], `卖一 ${book.bestAsk ?? '—'}`,
+      `来源年龄 ${age('source')} / 接收 ${age('received')}`, book.freshnessSource === 'clob_rest_snapshot' && `原版本 ${age('rawSource')} / WS ${age('wsSource')}`,
+      book.cap && `限价 ${book.cap} 内可见 ${book.availableShares ?? '—'} 份（不保证成交）`].filter(Boolean).join(' · ');
+  }
+  function roundsMarkup(rows = []) {
+    if (!rows.length) return '<p class="candidate-note">当前无已核对的场次。可关联历史数据库，或在下方单独回放脱敏报告。</p>';
+    const instant = us => finite(us) ? `${stamp(us)}.${String(Number(us)%1000000).padStart(6,'0')}` : '—';
+    const probe = (v) => `${instant(v[0])}（EMA ${v[1] === true ? '通过' : v[1] === false ? '未通过' : '结果未知'}）`;
+    return rows.map(r => {
+      const p = r.paper || {}, t = r.trace || {}, a = p.attempt || {}, o = r.order || {};
+      const first = p.firstEvidence?.[t.side] || Object.values(p.firstEvidence || {})[0];
+      const sample = p.sample || first;
+      const paperBook = sample?.book || a.decisionBook;
+      const facts = [
+        ['已保存样本', finite(p.samples) ? `窗口 ${p.samples}/${p.expected} · 缺 ${p.missing} 秒` : '无阶段计数', r.observationSeconds ? `有逐秒证据 ${r.observationSeconds} 秒（非全量）` : '仅事件，无逐秒证据'],
+        ['首见方向', listFacts(p.firstDirection, stamp), listFacts(r.firstDirection, stamp)],
+        ['首个 1U 探测', listFacts(p.firstProbe, probe), listFacts(r.firstProbe, probe)],
+        ['本次 1U 报价', '见方向后的拦截记录', t.probeQuotePassed === false ? '理论报价深度不足' : t.probeQuotePassed === true ? '理论报价通过，非发单' : '无回调证据'],
+        ['费率系数 / 指数', '以所选纸上规则为准', `${t.feeRate ?? '—'} / ${t.feeExponent ?? '—'}`],
+        ['核对时刻', r.sameSecond || '同秒证据不足', `${t.secondsOnly ? stamp(t.atUs) : instant(t.atUs)} ${t.side || '—'} · ${phaseNames[t.stage] || '阶段未知'}`],
+        ['盘口样本', paperBook ? `${p.sample ? '同秒' : first ? '首次方向' : '决策'} ${stamp(sample?.atUs || a.decisionUs)} · ${bookFacts(paperBook,sample?.atUs || a.decisionUs)}` : '缺少原始盘口证据',bookFacts(t.book,t.atUs)],
+        ['分数 / ATR（各自样本）',`${number(sample?.score,6)} / ${number(sample?.atr,6)}`,`${number(t.score,6)} / ${number(t.atr,6)}`],
+        ['拦截 / 状态（秒）',listFacts(p.probeBlocks && Object.keys(p.probeBlocks).length ? p.probeBlocks : p.directionBlocks),listFacts(r.bookStates)],
+        ['档位 / 预算',`${finite(p.step) ? Number(p.step)+1 : '—'} / ${amount(p.budget)}`,`${t.level ?? '—'} / ${amount(t.budget)} · ${t.amountMode === 'principal' ? '本金' : t.amountMode === 'total' ? '含费' : '口径不明'}`],
+        ['检查与风控',p.reason || '缺少账户记录', listFacts(r.phases)],
+        ['纸上决策 / V2 提交',`${stamp(p.ledger?.decisionUs || a.decisionUs)} · ${orderStatus(p.ledger?.status || a.status || p.status)}`,r.order ? `${stamp(o.submittedUs)} · ${orderStatus(o.status)}` : '无唯一归属订单'],
+        ['成交 / 回执', `模拟成交 ${instant(p.ledger?.executionUs || (a.status === 'filled' ? a.atUs : null))}`, `回执 ${instant(o.acknowledgedUs)} · 确认 ${instant(o.confirmedUs)}`],
+        ['执行证据', a.executionBook ? bookFacts(a.executionBook,a.atUs) : '未记录',listFacts(r.events,stamp)]
+      ];
+      if (Object.keys(r.marketEvents || {}).length) facts.push(['报告同场事件','不绑定账户',listFacts(r.marketEvents,stamp)]);
+      const label = `${stamp(r.startUs)} · ${r.strategyId} · ${r.mode === 'live' ? '实盘' : r.mode === 'observe' ? '观察' : '模式未知'} · ${t.side || '方向未记录'}`;
+      return `<details data-fold="${esc(`round:${r.instanceId}:${r.mode}:${r.startUs}`)}"><summary>${esc(label)}<span class="lc-sub">${esc(r.reasons?.join('；') || '证据不足，展开查看')}</span></summary>
+        <p class="lc-caution">${esc((r.warnings || []).join('；'))}</p><div class="table-scroll"><table class="candidate-table lc-fact-table"><thead><tr><th>核对项</th><th>纸上 · ${esc(r.sizing)}</th><th>V2 · ${esc(r.instanceId || '脱敏报告')}</th></tr></thead><tbody>${facts.map(([k,x,y])=>`<tr><th>${esc(k)}</th><td>${esc(x)}</td><td>${esc(y)}</td></tr>`).join('')}</tbody></table></div></details>`;
+    }).join('');
+  }
+  const api = { roundsMarkup, finite, number, amount, signed, classification, statusLabels, delta, summaryMarkup, scopeMarkup, detailMarkup, rowsMarkup, validateFilters, createController };
   root.LiveComparison = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (typeof document === "undefined" || !document.getElementById("panel-live-comparison")) return;
@@ -150,7 +194,38 @@
   const visible = () => !get("panel-live-comparison").hidden && !document.hidden;
   const parameters = () => ({ instanceId: get("lc-instance").value, from: get("lc-from").value, to: get("lc-to").value, status: get("lc-filter-status").value, page, pageSize });
   function error(message) { get("lc-error").hidden = !message; get("lc-error").textContent = message || ""; }
+  get('lc-replay')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const form = e.currentTarget, button = form.querySelector('button'), status = get('lc-replay-progress');
+    const file = form.elements.report.files[0], strategyId = form.elements.rule.value.trim(), sizing = form.elements.sizing.value;
+    button.disabled = true; status.textContent = '正在读取脱敏报告…'; get('lc-report').replaceChildren();
+    try {
+      if (!['localhost','127.0.0.1','[::1]'].includes(location.hostname)) throw new Error('请在纸上运行机本机打开页面');
+      if (!file || file.size > 32*1024*1024) throw new Error('请选择不超过32 MiB的报告');
+      const report = JSON.parse(await file.text());
+      if (report.application !== 'arbitrage-live-v2' || report.reportType !== 'entryHistory' || !Array.isArray(report.slots) || !report.slots.length || report.slots.length > 288) throw new Error('需要 V2 entryHistory 报告，最多288场');
+      const rows = [];
+      for (let i=0; i<report.slots.length; i+=8) {
+        status.textContent = `正在核对 ${i+1}–${Math.min(i+8,report.slots.length)} / ${report.slots.length} 场…`;
+        const {application,reportType,schemaVersion} = report;
+        const body = JSON.stringify({strategyId,sizing,report:{application,reportType,schemaVersion,slots:report.slots.slice(i,i+8)}});
+        if (new Blob([body]).size > 4*1024*1024) throw new Error('报告过大，请缩小导出范围');
+        const response = await fetch('/api/live-comparison/replay',{method:'POST',headers:{'Content-Type':'application/json'},body,signal:AbortSignal.timeout(20000)});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || '读取失败');
+        rows.push(...data.rounds);
+      }
+      status.textContent = `已核对 ${report.slots.length} 场 · ${strategyId} · ${sizing}。脱敏报告不参与逐单统计。`;
+      get('lc-report').innerHTML = roundsMarkup(rows);
+    } catch (error) { status.textContent = `回放失败：${error.message}，请检查后重试。`; }
+    finally { button.disabled = false; }
+  });
   function render(data) {
+    if (get('lc-rounds')) {
+      const count = data.rounds?.length || 0;
+      const body = roundsMarkup(data.rounds);
+      UI.patch(get('lc-rounds'), count > 3 ? `<details data-fold="lc-history"><summary>展开最近 ${count} 组（当前筛选共 ${number(data.roundCount,0)} 组）</summary>${body}</details>` : body);
+    }
     lastData = data; lastReadAt = Date.now(); error(data.meta?.error || "");
     const linked = data.link?.linked === true, states = { unlinked: "尚未关联实盘数据", waiting: "已关联，等待可读取记录", ready: "已读取", incomplete: "证据或覆盖不完整", error: "读取异常，结果可能已过期" };
     get("lc-status").textContent = `${states[data.meta?.status] || "读取状态尚未确认"}${linked && data.link.path ? ` · ${data.link.path}` : ""} · 最近读取 ${stamp(data.meta?.refreshedAtUs)}（北京时间）${data.meta?.refreshing ? " · 后台正在整理，请稍后刷新" : ""}。仅本页可见时每10秒读取。`;

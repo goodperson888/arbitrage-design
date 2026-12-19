@@ -241,3 +241,17 @@ test('actual comparison view loads a visible deep link, preserves expansion on r
   events.get('monitor-tab-change')(); intervals[0](); await new Promise(setImmediate);
   assert.equal(calls.length, 2);
 });
+
+test('decision replay distinguishes missing callbacks, depth, EMA, receipt and anonymous events', () => {
+  const row = { strategyId:'<unsafe>', sizing:'martin11', mode:'live', startUs:1797640500000000,
+    reasons:['<script>'], trace:{atUs:1797640711000000, stage:'probe', side:'DOWN', feeRate:'0.07', feeExponent:'1',
+      book:{state:'in_range',freshnessSource:'clob_rest_snapshot',availableShares:'1.1',cap:'.50',rawSourceAgeUs:7000000}},
+    firstProbe:{DOWN:[1797640711000000,false]}, marketEvents:{ORDER_SUBMITTING:1797640711000000},
+    paper:{missing:18, samples:222, expected:240, status:'anomaly'} };
+  const old = LC.roundsMarkup([row]);
+  assert.match(old,/无回调证据/); assert.doesNotMatch(old,/理论报价深度不足|<script>|<unsafe>/);
+  assert.match(old,/EMA 未通过/); assert.match(old,/不绑定账户/); assert.match(old,/进入发送阶段/);
+  assert.match(old,/可见 1.1 份/); assert.match(old,/0.07 \/ 1/); assert.match(old,/缺 18 秒/);
+  row.trace.probeQuotePassed=false;
+  assert.match(LC.roundsMarkup([row]), /理论报价深度不足/);
+});

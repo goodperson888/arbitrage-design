@@ -6,7 +6,7 @@ the entire history on restart. Only the original NDJSON journal is authoritative
 """
 from collections import Counter, OrderedDict, deque
 from collections.abc import MutableMapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 import hashlib
 import json
@@ -40,7 +40,7 @@ class AnalysisViews:
         self.lock, self.views, self.resources = threading.Lock(), OrderedDict(), {}
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="analysis-detail")
 
-    def get(self, key, calculate, *, resource=None):
+    def get(self, key, calculate, *, resource=None, wait_seconds=0):
         with self.lock:
             future = self.views.get(key)
             if future is None:
@@ -65,7 +65,11 @@ class AnalysisViews:
                 self.views[key] = future
                 self.resources[key] = resource
             self.views.move_to_end(key)
-        if not future.done():
+        # A fast, indexed read can finish in the first HTTP response. Never
+        # hold the view lock or queue up a second calculation while waiting.
+        if wait_seconds and not future.done():
+            wait([future], timeout=wait_seconds)
+        if not future.done() or future.cancelled():
             return False, None
         try:
             return True, future.result()
@@ -159,6 +163,7 @@ class AnalysisIndex:
         self.reader = threading.local()
         self.progress_lock = threading.Lock()
         self.progress = dict(phase="waiting", readBytes=0, totalBytes=0, events=0)
+        self.phase_started = None
         self.started = self.base_offset = None
         self.samples = deque(maxlen=125)
         self.advanced = None
@@ -275,12 +280,17 @@ class AnalysisIndex:
                 raise ValueError("Missing combination pair state")
             state = {field: Counter() if kind == "counter" else {} if kind == "mapping" else None for field, kind in layout.items()}
             with self.connection() as db:
-                for section, key, body, digest in db.execute("SELECT section,key,body,digest FROM state"):
+                total = db.execute('SELECT count(*) FROM state').fetchone()[0] if self.kind == 'paper' else 0
+                if total:
+                    self._step('restore', 0, total)
+                for i, (section, key, body, digest) in enumerate(db.execute("SELECT section,key,body,digest FROM state"), 1):
                     value = checked(body, digest)
                     if layout[section] in {"mapping", "counter"}:
                         state[section][_unpack(json.loads(key))] = value
                     else:
                         state[section] = value
+                    if total and (i % 16 == 0 or i == total):
+                        self._step('restore', i, total)
         except sqlite3.DatabaseError as exc:
             if getattr(exc, "sqlite_errorcode", 0) not in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
                 raise
@@ -343,7 +353,7 @@ class AnalysisIndex:
                         rows[start:start + 256])
 
     @contextmanager
-    def account_snapshot(self, key):
+    def account_snapshot(self, key, *, compact=False):
         """One read transaction includes the cursor, account, totals and paged trades."""
         owner = encode(key)
         with self.connection() as db:
@@ -351,6 +361,8 @@ class AnalysisIndex:
             header = checked(*db.execute('SELECT body,digest FROM metadata WHERE id=1').fetchone())
             state = {}
             for section, kind in header['layout'].items():
+                if compact and section == 'execution_diagnostics':
+                    continue  # Evidence is fetched separately when the user expands it.
                 scalar = kind == 'value'
                 row = db.execute('SELECT body,digest FROM state WHERE section=? AND key=?',
                                  (section, encode('value') if scalar else owner)).fetchone()
@@ -383,7 +395,7 @@ class AnalysisIndex:
     def due(self, ready=False):
         return True  # Small deltas commit with their cursor, not a 60-second full dump.
 
-    def save(self, offset, state, *, force=False, accounts=None, pairs=None, rows=(), meta=None):
+    def save(self, offset, state, *, force=False, accounts=None, pairs=None, rows=(), meta=None, changed=None):
         if offset <= 0:
             return False
         self.prepare()
@@ -396,7 +408,12 @@ class AnalysisIndex:
             layout[field] = "counter" if isinstance(value, Counter) else "mapping" if isinstance(value, dict) else "value"
             if isinstance(value, dict):
                 keys = value.keys() if first or accounts is None else pairs if field == "pairs" else accounts
-                for key in keys or ():
+                if not first and changed and field in changed:
+                    keys = changed[field]
+                heavy = self.kind == 'paper' and field in ('rounds', 'execution_diagnostics')
+                for i, key in enumerate(keys or ()):
+                    if heavy and i % 8 == 0:
+                        self._step(field, i, len(keys))
                     # Removed active rounds must disappear in the same transaction.
                     entries.append(record(field, key, value[key]) if key in value else (field, encode(key), None, None))
             else:
@@ -404,7 +421,9 @@ class AnalysisIndex:
         with self.pending_lock:
             pending = dict(self.pending)
         trades = []
-        for (owner, market), value in pending.items():
+        for i, ((owner, market), value) in enumerate(pending.items()):
+            if self.kind == 'paper' and i % 256 == 0:
+                self._step('trades', i, len(pending))
             body = encode(value)
             trades.append((owner, market, body, hashlib.sha256(body.encode()).hexdigest()))
         summaries = []
@@ -419,6 +438,8 @@ class AnalysisIndex:
             source = dict(identity=[stat.st_dev, stat.st_ino], mtimeNs=stat.st_mtime_ns, anchor=self._anchor(handle, offset))
         header = dict(model=self.model, offset=offset, source=source, layout=layout, meta=meta or {})
         body = encode(header)
+        if self.kind == 'paper':
+            self._step('sqlite')
         with self.connection() as db, db:
             db.executemany("INSERT OR REPLACE INTO state VALUES(?,?,?,?)", (r for r in entries if r[2] is not None))
             db.executemany("DELETE FROM state WHERE section=? AND key=?", (r[:2] for r in entries if r[2] is None))
@@ -503,10 +524,22 @@ class AnalysisIndex:
             result["limit"] = size
         return result
 
+    def _step(self, step, done=None, total=None):
+        # Report actual work within slow phases, not a made-up byte rate.
+        with self.progress_lock:
+            self.progress.update(indexStep=step, stepDone=done, stepTotal=total)
+
     def note(self, phase, offset, events, **extra):
         now = time.monotonic()
         with self.progress_lock:
-            if self.started is None or (phase == "reading" and self.progress["phase"] == "ready"):
+            if phase != self.progress['phase'] or self.phase_started is None:
+                self.phase_started = now
+                for name in ('indexStep', 'stepDone', 'stepTotal'):
+                    self.progress.pop(name, None)
+            # Restoring a saved cursor is not journal throughput: counting the
+            # restored prefix would briefly suggest a bogus multi-GB/s ETA.
+            if self.started is None or (phase == 'reading' and (self.progress['phase'] == 'ready' or
+                    (self.kind == 'paper' and self.progress['phase'] == 'restoring_index'))):
                 self.started, self.base_offset = now, offset
                 self.samples.clear()
             if not self.samples or offset != self.progress['readBytes']:
@@ -519,6 +552,8 @@ class AnalysisIndex:
         with self.progress_lock:
             result = dict(self.progress)
             now = time.monotonic()
+            if self.kind == 'paper' and self.phase_started is not None and result['phase'] != 'ready':
+                result['phaseSeconds'] = round(now - self.phase_started, 1)
             elapsed = now - self.started if self.started else 0
             base = self.base_offset or 0
             sample_time, sample_offset = next((point for point in self.samples if now - point[0] <= 60), (now, 0))

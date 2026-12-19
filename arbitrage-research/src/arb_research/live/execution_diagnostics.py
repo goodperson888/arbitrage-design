@@ -29,7 +29,7 @@ class PaperExecutionDiagnostics:
         self.market, self.books, self.feed, self.now = market, books, feed, now
         self.observer.snapshot(market, books, feed, now, labels)
 
-    def context(self, engines, market, books, feed, now):
+    def context(self, engines, market, books, feed, now, *, decision_books=None):
         # Two independent account workers must never overwrite each other's
         # decision context. Only the two top quotes are needed for baselines.
         try:
@@ -39,6 +39,9 @@ class PaperExecutionDiagnostics:
             context = dict(market=market, books=reference, clockSynced=feed.get('timeSync', {}).get('status') == 'synced',
                            localAheadMs=feed.get('timeSync', {}).get('localAheadMs'),
                            clockGeneration=feed.get('timeSync', {}).get('generation'))
+            from .paper_rest import book_evidence
+            decision = books if decision_books is None else decision_books
+            context['bookProofs'] = {s: book_evidence(b) for s, b in decision.items()}
             for engine in engines:
                 engine.diagnostic_context = context
                 engine.entry_trace.advance(market, now)
