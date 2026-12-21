@@ -10,6 +10,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from .dashboard_assets import dashboard_asset
 from .state_views import previous_overview
 
 _listener = None
@@ -69,14 +70,13 @@ class StartupDashboard:
                     if path == "/api/health":
                         payload = service
                     body, kind = json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8"
-                elif data_dir is not None and path in {"/", "/index.html", "/monitor.css", "/research.css",
-                        "/data-hub.css", "/paper-ui.js", "/analysis-ui.js", "/state-poller.js", "/monitor.js", "/candidates.js",
-                        "/inventory.js", "/partners.js", "/t121.js", "/inventory-rules.js", "/data-quality.js",
-                        "/live-comparison.js", "/data-hub.js", "/vendor/echarts-5.6.0.min.js"}:
-                    name = "index.html" if path == "/" else path.lstrip("/")
-                    body = (Path(__file__).parent / "static" / name).read_bytes()
-                    kind = "text/html; charset=utf-8" if name.endswith(".html") else (
-                        "text/css; charset=utf-8" if name.endswith(".css") else "text/javascript; charset=utf-8")
+                elif data_dir is not None and path == "/api/traffic":
+                    # No previous-session counters. An open panel retries on the
+                    # same socket after the full dashboard takes over.
+                    body = b'{"restoring":true,"workers":[],"shared":false,"rows":[]}'
+                    kind = "application/json; charset=utf-8"
+                elif data_dir is not None and (asset := dashboard_asset(path)) is not None:
+                    body, kind = asset
                 elif path in {"/", "/index.html"}:
                     body, kind = PAGE.encode(), "text/html; charset=utf-8"
                 else:

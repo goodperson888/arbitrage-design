@@ -60,3 +60,38 @@ def test_progress_falls_back_when_preferred_port_is_occupied():
         first.stop()
         if second:
             second.stop()
+
+
+def test_early_page_serves_all_scripts_and_traffic_recovers_without_reload(tmp_path):
+    import re
+    from arb_research.live.traffic import DownloadMeter
+
+    meter = DownloadMeter()
+    startup = StartupDashboard('127.0.0.1', 0, data_dir=tmp_path)
+    url = f'http://127.0.0.1:{startup.port}'
+    dashboard = None
+    try:
+        page = get(url).decode()
+        assets = set(re.findall(r'(?:src|href)="(/[^" ]+\.(?:js|css))"', page))
+        assert {'/traffic.js', '/paper-entries.js', '/execution-diagnostics.js', '/state-poller.js'} <= assets
+        early = {name: get(url + name) for name in assets}
+        assert all(early.values()) and b'/api/traffic' in early['/traffic.js']
+        assert 'Ctrl + F5' in page
+        restoring = json.loads(get(url + '/api/traffic'))
+        assert restoring['restoring'] and not restoring['rows']
+        with pytest.raises(urllib.error.HTTPError) as err:
+            get(url + '/vendor/../monitor.js')
+        assert err.value.code == 503
+        meter.add('BINANCE', 123456)
+        dashboard = DashboardServer(lambda: {}, port=startup.port, data_dir=tmp_path,
+                                    health_provider=lambda: {'traffic': meter.snapshot()})
+        dashboard.start(startup=startup)
+        assert early == {name: get(url + name) for name in assets}
+        first = json.loads(get(url + '/api/traffic'))
+        assert first['rows'][0]['total'] == 123456 and not first.get('restoring')
+        meter.add('BINANCE', 555)
+        assert json.loads(get(url + '/api/traffic'))['rows'][0]['total'] == 124011
+    finally:
+        if dashboard:
+            dashboard.stop()
+        startup.stop()

@@ -10,6 +10,7 @@ import threading
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
+from .dashboard_assets import dashboard_asset
 from .legacy_pair_cache import LegacyPairCache
 from .analysis_process import AnalysisProcess
 from .paper_analytics import PaperAnalyticsObserver
@@ -19,9 +20,6 @@ from .strategy_export import export_strategy
 from .reconciliation.service import LiveComparisonObserver
 from .data_hub.service import DataHub
 from .data_hub import http as data_hub_http
-
-
-STATIC_DIR = Path(__file__).with_name("static")
 
 
 class LocalHTTPServer(ThreadingHTTPServer):
@@ -433,18 +431,11 @@ class DashboardServer:
                         state = {**state, "gateMonitor": gate_state}
                     self._send(json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode(), "application/json")
                     return
-                name = "index.html" if self.path in {"/", "/index.html"} else self.path.lstrip("/")
-                if name not in {"index.html", "monitor.css", "monitor.js", "analysis-ui.js", "state-poller.js", "traffic.js", "candidates.js", "inventory.js", "research.css", "inventory-rules.js", "paper-ui.js", "data-quality.js", "live-comparison.js", "execution-diagnostics.js", "paper-entries.js", "data-hub.js", "data-hub.css", "t121.js", "partners.js", "vendor/echarts-5.6.0.min.js", "vendor/echarts-LICENSE.txt"}:
+                asset = dashboard_asset(url.path)
+                if asset is None:
                     self.send_error(404)
                     return
-                path = STATIC_DIR / name
-                content_type = {
-                    ".html": "text/html; charset=utf-8",
-                    ".css": "text/css; charset=utf-8",
-                    ".js": "text/javascript; charset=utf-8",
-                    ".txt": "text/plain; charset=utf-8",
-                }[path.suffix]
-                self._send(path.read_bytes(), content_type)
+                self._send(*asset)
 
             def do_POST(self) -> None:  # noqa: N802
                 if data_hub_http.post(self, data_hub):
