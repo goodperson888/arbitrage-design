@@ -94,7 +94,7 @@
     return /[\u4e00-\u9fff]/.test(String(id)) ? String(id) : `新增观察批次（第${index + 1}批）`;
   }
 
-  function updateFilterContext(prefix, rows, fixed) {
+  function updateFilterContext(prefix, rows, fixed, principal = false) {
     const failure = document.getElementById(`${prefix}-failures`);
     failure.disabled = fixed;
     failure.title = fixed ? "固定1U没有11档失败概念；最长连亏仍可筛选" : "失败账户保留在完整账本中";
@@ -111,7 +111,7 @@
     }
     const excluded = rows.filter((a) => finite(a.failures) > 0).length;
     document.getElementById(`${prefix}-filter-status`).textContent = fixed
-      ? "固定1U：每笔预算1U，没有11档失败概念；回撤和最长连亏照常统计。筛选覆盖完整当前来源账户。"
+      ? `固定1U：${principal ? "每笔本金1U，手续费另计" : "每笔预算1U"}，没有11档失败概念；回撤和最长连亏照常统计。筛选覆盖完整当前来源账户。`
       : `当前来源共有${rows.length}本账户，其中${excluded}本有11档失败记录。默认隐藏失败和停止账户；“清空条件 · 查看全部”可恢复全部样本。筛选覆盖完整列表。`;
   }
 
@@ -266,7 +266,7 @@
     const key = `account:${node.dataset.accountSource}:${node.dataset.accountId}`;
     const histogram = Object.entries(data.lossRunSummary?.countsByLength || {}).map(([length, count]) => `${num(length, 0)}连亏 × ${num(count, 0)}段`).join(" · ");
     const runRows = (data.lossRuns || []).map((r) => `<tr><td>${stamp(r.startTs ?? r.startUs)}</td><td>${stamp(r.endTs ?? r.endUs)}</td><td>${num(r.length, 0)}笔</td><td>${money(-Math.abs(finite(r.lossU)))}</td><td>${r.accountStopped ? "账户已停止（末段）" : r.open ? "进行中" : "已结束"}${r.crossesGap ? ` · 跨明确断档${num(r.gapCount, 0)}次` : r.possibleGap ? " · 可能跨断档（检查点区间）" : ""}</td></tr>`);
-    const trades = (data.trades || []).map((t) => `<tr><td>${stamp(t.executionUs ?? t.entryTs ?? t.atUs ?? t.entryUs)}${t.retry ? `<br>首机会 ${stamp(t.retry.firstOpportunityUs)} · 第${num(t.retry.attemptNo, 0)}次提交<br>${esc(({ first: "首次即成交", continuous: "连续满足时重试成交", resumed: "条件恢复后成交" })[t.retry.group] || "重试观察")}` : ""}</td><td>${esc(t.marketId)}</td><td>${esc(t.side)}</td><td>${num(t.cost ?? t.budget, 3)}U</td><td>${t.pnl == null ? "待结算" : money(t.pnl)}</td></tr>`);
+    const trades = (data.trades || []).map((t) => `<tr><td>${stamp(t.executionUs ?? t.entryTs ?? t.atUs ?? t.entryUs)}${t.retry ? `<br>首机会 ${stamp(t.retry.firstOpportunityUs)} · 第${num(t.retry.attemptNo, 0)}次提交<br>${esc(({ first: "首次即成交", continuous: "连续满足时重试成交", resumed: "条件恢复后成交" })[t.retry.group] || "重试观察")}` : ""}</td><td>${esc(t.marketId)}</td><td>${esc(t.side)}</td><td>${num(t.cost ?? t.budget, 3)}U${t.principalPlan ? `<br>编码本金 ${num(t.principalPlan.principal,2)}U ＋ 预留 ${num(t.principalPlan.feeReserve,2)}U${t.principalPlan.minimumWarning ? '<br>低于标注份额，假设平台接受' : ''}` : ''}</td><td>${t.pnl == null ? "待结算" : money(t.pnl)}</td></tr>`);
     const roundLabels = { unfinished: "进行中", completed: "赢单重置", gap: "断档中断", failure: "11档失败", stop: "余额停止", win: "赢单重置" };
     const rounds = (data.rounds || []).map((r) => `<tr><td>${stamp(r.startTs ?? r.startUs)}</td><td>${stamp(r.endTs ?? r.endUs)}</td><td>${esc(r.reason ?? roundLabels[r.kind] ?? r.kind ?? r.type ?? "—")}</td><td>${num(r.trades ?? r.length, 0)}</td><td>${money(r.pnl)}</td></tr>`);
     const pages = (kind, page) => page ? `<div class="paper-detail-pages"><span>第${page.page} / ${Math.max(1, page.totalPages)}页 · 共${num(page.total, 0)}条</span><button type="button" data-account-page="${kind}" data-page="${page.page - 1}" ${page.page <= 1 ? "disabled" : ""}>上一页</button><button type="button" data-account-page="${kind}" data-page="${page.page + 1}" ${page.page >= page.totalPages ? "disabled" : ""}>下一页</button></div>` : "";

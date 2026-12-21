@@ -185,8 +185,11 @@ def test_default_config_starts_separate_81_and_63_signal_cohorts_and_keeps_old_m
     try:
         assert not manager.errors and manager.needs_execution_metadata
         aligned = [e for e in manager.engines.values() if e.public_state.get('executionProfile') and not e.public_state.get('retryPolicy')]
-        assert [len(e.specs) for e in aligned] == [81, 63]
-        assert sum(len(e.accounts) for e in aligned) == 288
+        for profile in ('v2-fok-v1', 'v2-fok-principal-v2'):
+            group = [e for e in aligned if e.profile == profile]
+            assert [len(e.specs) for e in group] == [81, 63]
+            assert sum(len(e.accounts) for e in group) == 288
+        assert len({e.fingerprint for e in aligned}) == 4
         for key, content in manifests.items():
             assert (tmp_path/'batches'/key/'manifest.json').read_bytes() == content
         state = dict(paperBatches=manager.state())

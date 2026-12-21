@@ -81,12 +81,29 @@
   function isNewMethods(batch = {}, definition = {}) {
     return Boolean(batch.newFamily || batch.family === "new_methods" || definition.family === "new_methods" || definition.mode === "NEW" || /^new-methods-20261206(?:-|$)/.test(batch.batchId || ""));
   }
+  const principalMode = b => b?.executionProfile === 'v2-fok-principal-v2';
+  const principalNote = '新版按固定本金模拟，手续费另计，2047U 不保证覆盖全部 11 档；假设最低编码本金 1U。低于盘口最小份额的成交以平台接受为前提，非实盘确认。';
+  function strictBlock(spec, meta) {
+    // Only fixed-cap families admit a bound before a signal. T093 is dynamic.
+    if (!spec || spec.family === 'T093' || typeof spec.strictCap !== 'boolean' || meta?.status !== 'ready') return '';
+    const sides = ['UP','DOWN'].map(side => meta.limits?.[side]);
+    const bounds = sides.map(b => {
+      const tick = Number(b?.tickSize), minimum = Number(b?.minShares);
+      if (!([.1,.01,.005,.0025,.001,.0001].includes(tick) && Number.isFinite(minimum) && minimum > 0)) return null;
+      const cap = (Math.round(.5 / tick) - Number(spec.strictCap)) * tick;
+      return cap * minimum > 1 + 1e-9 ? {cap, minimum} : null;
+    });
+    if (!bounds.every(Boolean)) return '';
+    const amounts = [...new Set(bounds.map(({cap, minimum}) => `限价 ${cap.toFixed(4).replace(/0{1,2}$/, '')} × ${minimum} 份 = ${Number((cap*minimum).toFixed(6))}U`))];
+    return `旧版严格检查：本场双侧首档 1U 均无法通过。${amounts.join(' / ')}（尚未计费）。拒绝不升档，重试也无法跨过门槛。`;
+  }
   function executionRows(batch = {}, account = {}) {
-    if (batch.executionProfile !== "v2-fok-v1") return "";
+    if (!principalMode(batch) && batch.executionProfile !== "v2-fok-v1") return "";
     const metadata = batch.executionMetadata || {}, order = account.position?.executionOrder || account.pending?.executionOrder;
     const rules = order?.rules || metadata, rejection = account.lastExecutionRejection;
     const state = { ready: "已就绪", waiting: "等待参数", expired: "参数已过期", failed: "读取失败" }[metadata.status] || "等待参数";
     return `<tr><th>本批次执行条件</th><td>FOK整单成交或零成交 · 限价内足额深度 · 无额外80%余量 · 无独立最大滑点限制</td></tr>
+      ${principalMode(batch) ? `<tr><th>金额口径</th><td>${principalNote}${order ? ` 编码本金 ${esc(order.principal)}U ＋ 费用预留 ${esc(order.feeReserve)}U，合计上限 ${esc(order.budget)}U。` : ''}</td></tr>` : ''}
       <tr><th>公开执行参数</th><td>${esc(state)} · 费率参数${esc(rules.rate ?? "—")} / 指数${esc(rules.exponent ?? "—")}${order ? ` · 价格步长${esc(rules.tickSize)} · 最小${esc(rules.minShares)}份 · 原编码${esc(order.shares)}份` : ""}${metadata.reason ? ` · ${esc(metadata.reason)}` : ""}</td></tr>
       <tr><th>最近执行拒绝</th><td>${rejection ? `${esc(rejection.reason)} · 档位${Number(rejection.stepBefore) + 1}→${Number(rejection.stepAfter) + 1}（未推进）` : "暂无执行拒绝"}。未成交不计胜负、不扣本金。</td></tr>
       ${rejection?.rules ? `<tr><th>拒绝时的参数</th><td>${esc(rejection.side)} · 步长 ${esc(rejection.rules.tickSize)} · 最小 ${esc(rejection.rules.minShares)}份 · 费率系数 ${esc(rejection.rules.rate)} / 指数 ${esc(rejection.rules.exponent)}</td></tr>` : ''}`;
@@ -97,7 +114,7 @@
     const n = (v, d = 0) => v == null ? "—" : Number(v).toLocaleString("zh-CN", { maximumFractionDigits: d });
     const at = (us) => us ? new Date(Number(us) / 1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "—";
     const phase = { active: "等待新盘口或执行", paused: "条件失效，等待恢复", ended: "本场重试结束", filled: "本场已成交" }[r?.phase] || "等待本场首次信号";
-    return `<p class="candidate-note">${esc(batch.retryPolicyLabel)} · ${esc(phase)} · 有效条件检查${n(s.checks)}次 · 已编码提交${n(s.submissions)}次 · 明确零成交${n(s.zeroFills)}次 · 成交${n(s.filledMarkets)}场</p>
+    return `<p class="candidate-note">${esc(batch.retryPolicyLabel)} · ${esc(phase)} · 有效条件检查${n(s.checks)}次 · ${principalMode(batch) ? "已模拟编码" : "已编码提交"}${n(s.submissions)}次 · ${principalMode(batch) ? "编码后未模拟成交" : "明确零成交"}${n(s.zeroFills)}次 · 成交${n(s.filledMarkets)}场</p>
       <details data-fold="${esc(batch.batchId + ':' + account.id)}:retry"><summary>重试进度与成交归因</summary><p class="candidate-note">同方向重新验证全部条件，至少间隔1秒且有新盘口才再次尝试。未成交不计胜负、不升档；本场最多成交一单。深度或编码检查被拒${n(s.rejectedChecks)}次，与提交后零成交分开统计。</p>
       <div class="table-scroll"><table class="candidate-table"><tbody>
       <tr><th>本次机会</th><td>${r ? `${esc(r.marketId)} · ${esc(r.side)} · 第${n(r.segment)}段 · 已提交${n(r.attempts)}次${r.lastReason ? ` · ${esc(r.lastReason)}` : ""}` : "尚未出现有效机会"}</td></tr>
@@ -118,7 +135,7 @@
     }).join("");
     return `<details data-fold="${esc(batch.opportunityGroup + ':' + rule + ':' + sizing)}:opportunities"><summary>首次机会 / 连续重试 / 条件恢复对照</summary><p class="candidate-note">各批次独立记账，从各自启用时开始观察；启用时间不同会影响样本数。新方法重试版从检查点起逐秒重新计算，是独立规则。</p><div class="table-scroll"><table class="candidate-table"><thead><tr><th>机会规则</th><th>成交 / 胜负</th><th>胜率</th><th>已结算净收益</th><th>最长连亏</th><th>最大回撤</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
   }
-  const exportAPI = { exportMount, exportFilename, downloadStrategy, handleExport, batchLabel, observationCohorts, executionLabel, resolveCohortSource, isNewMethods, executionRows, retryRows, opportunityComparison };
+  const exportAPI = { exportMount, exportFilename, downloadStrategy, handleExport, batchLabel, observationCohorts, executionLabel, resolveCohortSource, isNewMethods, strictBlock, executionRows, retryRows, opportunityComparison };
   root.InventoryStrategyExport = exportAPI;
   if (typeof module !== "undefined" && module.exports) module.exports = exportAPI;
   if (typeof document === "undefined" || !$("inventory-rows")) return;
@@ -128,9 +145,11 @@
   const UI = window.PaperUI;
   let latest, group = "all", sizing = "martin11", cohortId = "all", method = "base", page = 1, pageSize = 30, renderedGroups = "", renderedRows = "";
   const expanded = new Set();
-  const methods = { base: '原模拟 · 300毫秒', fok: 'V2首次FOK', continuous: '连续满足重试', resume: '恢复后重试', slow: '原模拟 · 1秒（新方法）' };
+  const methods = { base: '原模拟 · 300毫秒', slow: '原模拟 · 1秒（新方法）',
+    'principal-fok': '新版 · 本金首次FOK', 'principal-continuous': '新版 · 本金连续满足重试', 'principal-resume': '新版 · 本金恢复后重试',
+    fok: '旧版严格 · V2首次FOK', continuous: '旧版严格 · 连续满足重试', resume: '旧版严格 · 恢复后重试' };
   methods.reserve = 'WS优先 · REST备用首次FOK（原81）';
-  const methodOf = b => b.bookPolicy === 'paper-rest-fok-v1' ? 'reserve' : b.retryPolicy || (b.executionProfile ? 'fok' : Number(b.executionDelayMs) === 1000 ? 'slow' : 'base');
+  const methodOf = b => principalMode(b) ? `principal-${b.retryPolicy || 'fok'}` : b.bookPolicy === 'paper-rest-fok-v1' ? 'reserve' : b.retryPolicy || (b.executionProfile ? 'fok' : Number(b.executionDelayMs) === 1000 ? 'slow' : 'base');
   window.inventoryStateSource = () => `rank:${method}:${sizing}:${[...expanded].join(',')}`;
   function refresh() { if (window.dispatchEvent) window.dispatchEvent(new CustomEvent('monitor-tab-change')); }
   const labels = { ACCOUNT_STARTED: "账户启用", ATTEMPT: "生成订单意图", ORDER_ENCODED: "FOK份额编码", FILLED: "成交", NO_FILL: "未成交", RESIZE_REJECTED: "金额深度不足", SETTLED: "结算", DATA_GAP: "数据断档", TRIGGER_SEEN: "触发信号", WINDOW_ENDED: "跟随窗口结束", BANKROLL_STOP: "余额停止", RETRY_STARTED: "本场重试观察开始", RETRY_PAUSED: "条件失效暂停", RETRY_RESUMED: "条件恢复", RETRY_ENDED: "本场重试结束" };
@@ -211,7 +230,7 @@
     const limits = Object.entries(m.limits || {}).map(([s, b]) => `${s} 步长 ${b.tickSize} / 最小 ${b.minShares}份`);
     return `本场FOK参数 · 费率系数 ${m.rate} / 指数 ${m.exponent} · ${limits.join(' · ')} · 采集于 ${stamp(m.atUs)}`;
   }
-  const rejectionLabels = { minimum_shares:'低于最小份额', insufficient_depth:'深度不足', metadata_unavailable:'参数不可用',
+  const rejectionLabels = { minimum_principal:'低于假设最低本金', reserve_balance:'余额不足以覆盖手续费预留', minimum_shares:'低于最小份额', insufficient_depth:'深度不足', metadata_unavailable:'参数不可用',
     metadata_stale:'参数过期或晚于决策', invalid_metadata:'参数无效', unsupported_tick:'步长不支持', rules_changed:'执行参数变化',
     encoding_precision:'编码精度', budget_exceeded:'超过预算', fok_not_filled:'FOK未能整单成交', execution_rejected:'执行检查未通过' };
   function rejectionSummary(rows) {
@@ -221,7 +240,9 @@
   }
   function comparisonTable(c, rule) {
     const peers = ledgers(latest).filter(b => familyOf(b) === familyOf(c));
-    const keys = ['base', ...(isNewMethods(c) ? ['slow'] : []), 'fok', 'continuous', 'resume'];
+    const hasPrincipal = peers.some(principalMode);
+    const keys = ['base', ...(isNewMethods(c) ? ['slow'] : []),
+      ...(hasPrincipal ? ['principal-fok','principal-continuous','principal-resume'] : []), 'fok', 'continuous', 'resume'];
     if (peers.some(b => methodOf(b) === 'reserve')) keys.push('reserve');
     const rows = keys.map(key => {
       const b = peers.find(b => methodOf(b) === key);
@@ -231,7 +252,7 @@
       if (!a) return `<tr>${name}<td colspan="6">${esc(error || (b ? '无账户数据' : '未配置该对照'))}</td></tr>`;
       const settled = Number(a.wins || 0) + Number(a.losses || 0);
       const r = a.lastExecutionRejection, meta = b.executionMetadata;
-      const notes = [error, a.reason, r && !a.reason?.includes(r.reason) && `最近拒绝 ${stamp(r.atUs)} · ${r.reason}`, rejectionSummary([a]),
+      const notes = [error, a.conditionalFills && `其中 ${num(a.conditionalFills,0)} 笔低于标注份额，假设平台接受`, a.reason, r && !a.reason?.includes(r.reason) && `最近拒绝 ${stamp(r.atUs)} · ${r.reason}`, rejectionSummary([a]),
         a.retryStats && `检查被拒 ${a.retryStats.rejectedChecks}次，编码后零成交 ${a.retryStats.zeroFills}次`,
         b.executionProfile && meta?.status !== 'ready' && metadataText(meta)].filter(Boolean);
       return `<tr>${name}<td>${stamp(a.startedUs)}<br>至 ${stamp(b.observedAtUs)}</td>
@@ -240,7 +261,10 @@
         <td>${notes.map(esc).join('<br>') || '暂无原因记录'}</td></tr>`;
     }).join('');
     const meta = peers.find(b => b.executionProfile && b.executionMetadata)?.executionMetadata;
+    const blocked = peers.some(b => b.executionProfile === 'v2-fok-v1') && strictBlock(c.definitions?.find(d => d.id === rule), meta);
     return `<section class="execution-comparison"><h4>执行方式对照${isNewMethods(c) ? ' · 同一策略的300毫秒 / 1秒对照' : ''}</h4>
+      ${blocked ? `<p class="execution-warning"><strong>${esc(blocked)}</strong></p>` : ''}
+      ${hasPrincipal ? `<p class="candidate-note">${principalNote} 原有账户不变，不自动补资。</p>` : ''}
       ${meta ? `<p class="candidate-note">${esc(metadataText(meta))}。最小份额取自本场盘口，用作模拟检查，历史拒绝以当时记录为准。</p>` : ''}
       <p class="candidate-note">每行独立记账，观察期可能不同。未成交不计胜负，不推进档位。新方法重试从检查点起逐秒重验条件。</p>
       <div class="table-scroll" tabindex="0"><table class="candidate-table"><thead><tr><th>方式</th><th>启用 / 截止（北京）</th><th>成交 / 未成交</th><th>已结算收益</th><th>最大回撤</th><th>最长连亏</th><th>当前状态与拒绝原因</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
@@ -294,6 +318,7 @@
     };
     setOptions($('inventory-source'), options, cohortId);
     setOptions($('inventory-execution'), Object.entries(methods).filter(([id]) => id !== 'slow' || cohortId !== 'inventory')
+      .filter(([id]) => !id.startsWith('principal-') || books.some(b => methodOf(b) === id))
       .filter(([id]) => id !== 'reserve' || ['all','inventory'].includes(cohortId))
       .map(([id,label]) => ({id,label})), method);
     const selected = books.filter(b => methodOf(b) === method && (cohortId === 'all'
@@ -354,6 +379,9 @@
       notes.push(`检查被拒 ${retrySum('rejectedChecks')}次`, `已编码 ${retrySum('submissions')}次`, `编码后零成交 ${retrySum('zeroFills')}次`);
     }
     if (reasons) notes.push(reasons);
+    const principal = selected.some(principalMode);
+    if (principal) notes.push(principalNote, `其中 ${sum('conditionalFills')} 笔低于标注份额`);
+    if (!fills && allAccounts.some(a => a.rejectionCounts?.minimum_shares)) notes.push('旧版严格检查会在模拟提交前拒绝不足份额的订单，不是平台零成交。展开策略查看首档门槛。');
     if (!fills && !noFills && !retrySum('rejectedChecks')) notes.push('尚无成交或明确拒单，查看各账户当前等待条件');
     $('inventory-outcomes').textContent = allAccounts.length ? notes.join(' · ') : '所选方式无可用账户，请检查批次配置与加载状态。';
     const definitions = [...specs.values()];
@@ -365,7 +393,7 @@
       renderedGroups = groupsKey;
     }
     const query = $("inventory-search").value.trim().toLowerCase();
-    UI.updateFilterContext("inventory", allAccounts, sizing === "fixed");
+    UI.updateFilterContext("inventory", allAccounts, sizing === "fixed", principal);
     const filters = UI.readFilters("inventory", sizing === "fixed");
     let shown = allAccounts.filter((a) => (group === "all" || a.group === group) && `${a.rule} ${a.name}`.toLowerCase().includes(query) && UI.matchesFilters(a, filters));
     const order = $("inventory-sort").value;
@@ -382,7 +410,7 @@
       const why = a.lastExecutionRejection;
       const open = expanded.has(a.rule), detailId = `inventory-detail-${a.rule}`;
       const ranges = d?.askMin != null && d?.askMax != null ? `卖一${num(d.askMin)}–${num(d.askMax)} · 余${num(d.maxRemaining)}–${num(d.minRemaining)}s` : "入场条件详见本策略冻结规则";
-      return `<tr class="${open ? "is-expanded" : ""}"><th scope="row"><button type="button" class="inventory-rule" data-rule="${esc(a.rule)}" aria-expanded="${open}" aria-controls="${esc(detailId)}"><span class="row-chevron" aria-hidden="true">›</span>${esc(a.name)}</button><span class="inventory-sub">${esc(a.rule)}${d?.classification === "conditional" ? " · 条件候选" : ""}<br>${esc(ranges)}<br>${esc(a.batchLabel)} · ${methods[method]}</span></th><td>${a.fills}笔<br>${a.wins}胜 / ${a.losses}负</td><td>${a.winRate == null ? "—" : `${num(a.winRate * 100, 1)}%`}</td><td>${money(a.completedPnl)}<br><span class="inventory-sub">${a.completedRounds}轮</span></td><td>${money(a.gapPnl)}</td><td>${money(a.unfinishedPnl)}</td><td>${money(a.pnl)}<span class="inventory-sub">本金收益率 ${UI.pct(a.roiPct)}<br>回撤 ${num(a.maxDrawdown, 3)}U / ${UI.pct(a.maxDrawdownPct)}</span></td><td>${a.maxSegmentLossStreak} / ${a.maxLossStreak}</td><td>${num(a.nextBudget)}U<br>${num(a.maxBudget)}U</td><td>${num(a.noFills,0)}${why ? `<span class="inventory-sub">${esc(rejectionLabels[why.code] || "有拒绝记录")}</span>` : ""}</td><td>${a.failureStopped ? "11档失败停止" : a.stopped ? "余额停止" : p ? `持有${esc(p.side)} · ${num(p.cost)}U` : a.pending ? "待执行" : "等待信号"}<span class="inventory-sub">${esc(error ? "模块暂停" : a.reason)}${why && !a.fills ? `<br>最近拒绝 · ${esc(why.reason)}` : ""}</span></td></tr><tr id="${esc(detailId)}" class="detail-row" ${open ? "" : "hidden"}><td colspan="11">${open && c ? detailMarkup(c, a.rule) : ""}</td></tr>`;
+      return `<tr class="${open ? "is-expanded" : ""}"><th scope="row"><button type="button" class="inventory-rule" data-rule="${esc(a.rule)}" aria-expanded="${open}" aria-controls="${esc(detailId)}"><span class="row-chevron" aria-hidden="true">›</span>${esc(a.name)}</button><span class="inventory-sub">${esc(a.rule)}${d?.classification === "conditional" ? " · 条件候选" : ""}<br>${esc(ranges)}<br>${esc(a.batchLabel)} · ${methods[method]}</span></th><td>${a.fills}笔${a.conditionalFills ? `<span class="inventory-sub">其中条件模拟 ${num(a.conditionalFills,0)}笔</span>` : ""}<br>${a.wins}胜 / ${a.losses}负</td><td>${a.winRate == null ? "—" : `${num(a.winRate * 100, 1)}%`}</td><td>${money(a.completedPnl)}<br><span class="inventory-sub">${a.completedRounds}轮</span></td><td>${money(a.gapPnl)}</td><td>${money(a.unfinishedPnl)}</td><td>${money(a.pnl)}<span class="inventory-sub">本金收益率 ${UI.pct(a.roiPct)}<br>回撤 ${num(a.maxDrawdown, 3)}U / ${UI.pct(a.maxDrawdownPct)}</span></td><td>${a.maxSegmentLossStreak} / ${a.maxLossStreak}</td><td>${num(a.nextBudget)}U${principal ? "本金" : ""}<br>${num(a.maxBudget)}U${principal ? "含预留" : ""}</td><td>${num(a.noFills,0)}${why ? `<span class="inventory-sub">${esc(rejectionLabels[why.code] || "有拒绝记录")}</span>` : ""}</td><td>${a.failureStopped ? "11档失败停止" : a.stopped ? "余额停止" : p ? `持有${esc(p.side)} · ${num(p.cost)}U` : a.pending ? "待执行" : "等待信号"}<span class="inventory-sub">${esc(error ? "模块暂停" : a.reason)}${why && !a.fills && !a.reason?.includes(why.reason) ? `<br>最近拒绝 · ${esc(why.reason)}` : ""}</span></td></tr><tr id="${esc(detailId)}" class="detail-row" ${open ? "" : "hidden"}><td colspan="11">${open && c ? detailMarkup(c, a.rule) : ""}</td></tr>`;
     }).join("") || `<tr><td colspan="11">${allAccounts.length ? '没有匹配账户。搜索、分类和联合条件会保留，可点击“清空条件 · 查看全部”。' : '未加载到所选账户，请查看上方批次状态。'}</td></tr>`;
     if (rows !== renderedRows) {
       const active = $("inventory-rows").contains(document.activeElement) ? document.activeElement : null;

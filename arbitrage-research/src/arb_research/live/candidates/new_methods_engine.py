@@ -118,7 +118,7 @@ class NewMethodEngine(InventoryEngine):
             self._finish_chain(a, 'stop')
             self._event('BANKROLL_STOP', now, a, budget=str(budget))
             return '余额不足下一档，账户停止'
-        fill = self._quote_budget(book['asks'], budget, cap, now=at)
+        fill = self._quote_budget(book['asks'], budget, cap, now=at, side=side)
         if not fill:
             if sequence:
                 return '等待当前注额限价内足额深度的首个秒级机会'
@@ -137,7 +137,7 @@ class NewMethodEngine(InventoryEngine):
         return f'已提交模拟订单，等待{self.execution_delay_ms}毫秒执行'
 
     @staticmethod
-    def _quote_budget(levels, budget, cap, *, now=None):
+    def _quote_budget(levels, budget, cap, *, now=None, side=None):
         return buy_budget(levels, budget, cap)
 
     def _execute(self, a, market, books, feed, now):

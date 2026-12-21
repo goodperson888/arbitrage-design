@@ -358,6 +358,9 @@ class PaperLedgerIndex:
                 decisionUs=position.get("decisionUs"),
                 executionEvidence=row.get("executionEvidence") or position.get("executionEvidence"),
                 releaseUs=None, sequence=self.events)
+            plan = position.get('executionOrder') or {}
+            if plan.get('amountMode') == 'principal':
+                trade['principalPlan'] = {k: plan.get(k) for k in ('principal', 'feeReserve', 'budget', 'minimumWarning')}
             if position.get('retry'):
                 trade['retry'] = position['retry']
             if market in trades and any(trades[market].get(k) != trade[k]

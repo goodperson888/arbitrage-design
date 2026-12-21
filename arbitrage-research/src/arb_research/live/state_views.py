@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 
+from ..execution import principal_fok
+
 
 VIEWS = {"overview", "inventory", "candidates", "full"}
 BATCH_METADATA = ("batchId", "label", "executionDelayMs", "executionGroupId", "definitionVersion",
@@ -15,7 +17,8 @@ def execution_method(batch):
     if batch.get('bookPolicy') == 'paper-rest-fok-v1':
         return 'reserve'
     if batch.get('executionProfile'):
-        return batch.get('retryPolicy') or 'fok'
+        prefix = 'principal-' if batch['executionProfile'] == principal_fok.PROFILE else ''
+        return prefix + (batch.get('retryPolicy') or 'fok')
     return 'slow' if batch.get('executionDelayMs') == 1000 else 'base'
 
 
@@ -37,13 +40,13 @@ def _ranking(batch, method, sizing, expanded):
             else:
                 rows.append({k: a[k] for k in ('rule', 'sizing', 'startedUs', 'fills', 'wins', 'losses',
                     'pnl', 'maxDrawdown', 'maxLossStreak', 'noFills', 'lastExecutionRejection',
-                    'rejectionCounts', 'retryStats', 'reason') if k in a})
+                    'rejectionCounts', 'conditionalFills', 'retryStats', 'reason') if k in a})
         elif selected:
             row = {k: a[k] for k in ('id', 'rule', 'name', 'group', 'sizing', 'startedUs', 'initialCapital',
                 'capLossCycles', 'cash', 'stopped', 'failureStopped', 'fills', 'wins', 'losses', 'winRate',
                 'pnl', 'completedPnl', 'completedRounds', 'gapPnl', 'unfinishedPnl', 'maxDrawdown',
                 'maxSegmentLossStreak', 'maxLossStreak', 'nextBudget', 'maxBudget', 'noFills', 'reason',
-                'rejectionCounts', 'lastExecutionRejection', 'retryStats') if k in a}
+                'rejectionCounts', 'conditionalFills', 'lastExecutionRejection', 'retryStats') if k in a}
             row['pending'] = bool(a.get('pending'))
             if a.get('position'):
                 row['position'] = {k: a['position'].get(k) for k in ('side', 'cost')}
@@ -75,7 +78,8 @@ def project_state(state, view="overview", source="inventory"):
     elif view == "inventory":
         if source.startswith('rank:'):
             _, method, sizing, rules = source.split(':', 3)
-            if method not in ('base', 'slow', 'fok', 'continuous', 'resume', 'reserve') or sizing not in ('fixed', 'martin11'):
+            if method not in ('base', 'slow', 'fok', 'continuous', 'resume', 'reserve',
+                              'principal-fok', 'principal-continuous', 'principal-resume') or sizing not in ('fixed', 'martin11'):
                 raise ValueError('无效的执行方式或金额模式')
             expanded = set(rules.split(',')) if rules else set()
             result['candidateInventory'] = _ranking(state.get('candidateInventory', {}), method, sizing, expanded)

@@ -7,7 +7,7 @@ from ...portable_strategy.liquidity import price_cap
 
 VERSION = 'paper-retry-v1'
 POLICIES = {'continuous': '连续满足时重试', 'resume': '条件恢复后重试'}
-TERMINAL_CODES = {'minimum_shares', 'unsupported_tick', 'invalid_cap',
+TERMINAL_CODES = {'minimum_shares', 'reserve_balance', 'minimum_principal', 'unsupported_tick', 'invalid_cap',
                   'encoding_precision', 'budget_exceeded', 'missing_order_evidence'}
 
 

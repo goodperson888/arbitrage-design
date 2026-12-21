@@ -29,14 +29,14 @@ def test_projections_are_lazy_isolated_and_keep_failed_sources(tmp_path):
             snapshot = dict(candidateInventory=original.public_state, paperBatches=manager.state('inventory', source))
             state = project_state(snapshot, 'inventory', source)
             return [state['candidateInventory'], *state['paperBatches']['batches']]
-        for method in ('base', 'fok', 'continuous', 'resume', 'slow'):
+        for method in ('base', 'fok', 'continuous', 'resume', 'slow', 'principal-fok', 'principal-continuous', 'principal-resume'):
             compact = query(f'rank:{method}:fixed:')
             accounts = [a for b in compact for a in b.get('accounts', [])]
             assert len(accounts) == len({a['rule'] for a in accounts}) == (63 if method == 'slow' else 144)
             assert all(a['sizing'] == 'fixed' and 'byOutcome' not in a for a in accounts)
             assert not any(b.get('comparisonAccounts') for b in compact)
         detailed = query('rank:base:martin11:T070_S1,H092-01')
-        assert sum(len(b.get('comparisonAccounts', [])) for b in detailed) == 7
+        assert sum(len(b.get('comparisonAccounts', [])) for b in detailed) == 13
         assert all(a['sizing'] == 'martin11' and a['rule'] in ('T070_S1', 'H092-01') and 'position' not in a
                    for b in detailed for a in b.get('comparisonAccounts', []))
         assert 'byOutcome' in next(a for a in detailed[0]['accounts'] if a['rule'] == 'T070_S1')

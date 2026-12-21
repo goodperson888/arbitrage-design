@@ -101,6 +101,7 @@ def entry_rows(spec):
 
 
 def build_rulebook(definitions=None, *, execution_profile=None, retry_policy=None):
+    from ...execution import principal_fok, venue_fok
     from .inventory import FINGERPRINT, MODEL, REGISTRY
 
     m = MODEL
@@ -139,7 +140,7 @@ def build_rulebook(definitions=None, *, execution_profile=None, retry_policy=Non
         execution[2] = ('机会与深度', '连续局序列在开场1秒冻结方向，符合账户按当前完整注额等待第一个足额可成交的秒级机会；'
                         '概率、现货响应和成交流类只在固定检查点判断一次，不因后来深度改善补找。'
                         '不同虚拟账户独立使用所见深度，不联合扣减流动性。')
-    if execution_profile == 'v2-fok-v1':
+    if execution_profile in (venue_fok.PROFILE, principal_fok.PROFILE):
         execution[1] = ('FOK执行对照', '按本批次延迟后的盘口检查V2完整含费预算，再按原编码订单的完整份额逐档成交。'
                         '限价向下映射到平台合法价格步长；不足整单则零成交，不自动追价、不补单。')
         execution[3] = ('实时执行参数', '公开CLOB读取本场费率及指数、价格步长和最小份额，最多允许30秒。'
@@ -180,6 +181,20 @@ def build_rulebook(definitions=None, *, execution_profile=None, retry_policy=Non
         execution[0] = ('校时与盘口', '每秒重算当前信号；决策和执行均须校时有效，来源与接收时间在2秒以内。新方法拒绝未来盘口。')
         execution.append(('停止与恢复', '超过入场截止、账户停止、余额不足、最小份额或编码不支持时本场停止。'
                           '检查与拒绝次数只聚合，实际编码、零成交、成交及条件暂停/恢复保留事件证据。'))
+    if execution_profile == principal_fok.PROFILE:
+        execution[1] = ('本金FOK模拟', '限价向下对齐本场步长，按固定本金编码份额。'
+                        '延迟300毫秒后用当时盘口检查完整份额，'
+                        '不追价、不补差额。盘口超过2秒、调度超计划1秒或执行参数变化时不成交。')
+        execution[3] = ('本金与费用', '假设最低编码本金1U，低于盘口最小份额仅作条件模拟，不证明平台接受。'
+                        '按30秒内公开费率与指数另预留费用；余额须覆盖总上限，只扣实际成交成本。')
+        sizing['fixed'][0] = ('下注本金', '每次固定本金1U，手续费另计，不翻倍。')
+        sizing['martin11'][0] = ('下注本金', '本金1、2、4…1024U，逐档另预留费用。初始2047U不保证覆盖全部11档，不自动补资。')
+        if retry_policy:
+            execution[-1] = ('停止与恢复', '超过入场截止、账户停止、余额不足或编码不支持时本场停止。重新报价仍按原档本金预留一次费用。')
+            if not all(s.get('mode') == 'NEW' for s in specs):
+                execution.append(('重试深度', '每次先检查含费1U探测深度，执行时按原编码份额检查。'))
+        elif not all(s.get('mode') == 'NEW' for s in specs):
+            execution[2] = ('机会与深度', '仍以含费1U探测首个机会，再按本档本金检查编码份额；本场该方向不补单。')
     return dict(version='inventory-rulebook-v1', fingerprint=FINGERPRINT,
                 rules=rules,
                 execution=[dict(label=k, text=v) for k, v in execution],

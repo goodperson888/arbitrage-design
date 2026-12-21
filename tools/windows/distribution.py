@@ -39,7 +39,7 @@ for module in (
     '__init__', 'backtest', 'clock_diagnostics', 'fees', 'io', 'market_clock',
     'models', 'orderbook', 'platform_io', 'runtime_control', 'strategy',
     'cross_market/__init__', 'cross_market/collectors', 'cross_market/state',
-    'execution/__init__', 'execution/venue_fok',
+    'execution/__init__', 'execution/venue_fok', 'execution/principal_fok',
     'execution_telemetry/__init__', 'execution_telemetry/contract',
     'execution_telemetry/storage', 'execution_telemetry/observer',
     'experiments/__init__', 'experiments/candidate_stress',

@@ -123,11 +123,19 @@ class RetryExecution:
             self._event('BANKROLL_STOP', now, a, budget=str(budget))
             return '余额不足下一档，账户停止'
         self.quote_error, self.quoted_levels = None, None
-        fill = self._quote_budget(book['asks'], budget, cap, now=now)
+        # Preserve the theoretical 1U depth gate on original-family opportunities.
+        # A low ask can make the encoded order smaller than this probe.
+        check_base = self.principal_mode and not self.new_methods
+        if check_base and not self._quote_budget(book['asks'], D(1), cap, now=now):
+            fill = None
+            waiting = '含费1U探测深度不足，等待新盘口'
+        else:
+            fill = self._quote_budget(book['asks'], budget, cap, now=now, side=side)
+            waiting = '当前注额限价内深度不足，等待新盘口'
         if not fill:
             a['retryStats']['rejectedChecks'] += 1
             state['rejections'] += 1
-            state['lastReason'] = str(self.quote_error) if self.quote_error else '当前注额限价内深度不足，等待新盘口'
+            state['lastReason'] = str(self.quote_error) if self.quote_error else waiting
             return state['lastReason']
         retry = dict(attemptNo=state['attempts']+1, group=policy.fill_group(state),
                      firstOpportunityUs=state['firstOpportunityUs'], firstAsk=state['firstAsk'],

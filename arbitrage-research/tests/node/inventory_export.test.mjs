@@ -280,3 +280,51 @@ test('an engine error stays visible when the selected execution ledger is unavai
   assert.match(node('inventory-error').textContent, /清单与规则不符/);
   assert.match(node('inventory-rows').innerHTML, /未加载到所选账户/);
 });
+
+test('strict first-rung bound requires both known books and a fixed strategy cap', () => {
+  const { strictBlock } = require('../../src/arb_research/live/static/inventory.js');
+  const limit = { tickSize: '.01', minShares: '5' };
+  const meta = { status: 'ready', limits: { UP: limit, DOWN: limit } };
+  assert.match(strictBlock({strictCap: false}, meta), /限价 0.50 × 5 份 = 2.5U/);
+  assert.match(strictBlock({strictCap: true}, meta), /限价 0.49 × 5 份 = 2.45U/);
+  for (const spec of [{}, {strictCap: true, family: 'T093'}]) assert.equal(strictBlock(spec, meta), '');
+  for (const DOWN of [null, {tickSize: '.03', minShares: '5'}, {...limit, minShares: '2'}]) {
+    assert.equal(strictBlock({strictCap: false}, {...meta, limits: {UP: limit, DOWN}}), '');
+  }
+  assert.equal(strictBlock({strictCap: true}, {...meta, status: 'expired'}), '');
+});
+
+test('principal cohorts add execution choices, not strategies, and keep conditional fills distinct', () => {
+  const {window, node, expand} = inventoryView();
+  const rule = 'T073_A7_15m-E';
+  const ledger = {definitions:[{id:rule, name:rule, strictCap:false}], accounts:[{id:'a', name:rule, rule,
+    sizing:'martin11', wins:0, losses:0, fills:0, noFills:0}]};
+  const limit = {tickSize:'.01', minShares:'5'};
+  const executionMetadata = {status:'ready', rate:'.05', exponent:'1', limits:{UP:limit, DOWN:limit}};
+  const batches = [];
+  for (const retryPolicy of [undefined, 'continuous', 'resume']) {
+    for (const principal of [true,false]) {
+      batches.push({...ledger, batchId:`${principal}-${retryPolicy}`, retryPolicy, executionMetadata,
+        executionProfile: principal ? 'v2-fok-principal-v2' : 'v2-fok-v1',
+        accounts:[{...ledger.accounts[0], fills:principal ? 1 : 0, conditionalFills:principal ? 1 : 0,
+          rejectionCounts: principal ? {} : {minimum_shares:27}}]});
+    }
+  }
+  window.renderInventory({candidateInventory:ledger, paperBatches:{batches}});
+  expand(rule);
+  const html = node('inventory-rows').innerHTML;
+  assert.match(html, /双侧首档 1U 均无法通过/);
+  assert.equal(html.match(/其中 1 笔低于标注份额，假设平台接受/g).length, 3);
+  assert.match(html, /非实盘确认/);
+  assert.match(html, /旧版严格 · V2首次FOK/);
+  assert.equal(node('inventory-source').innerHTML.match(/<option/g).length, 2);
+  for (const method of ['principal-fok','principal-continuous','principal-resume']) {
+    assert.ok(node('inventory-execution').innerHTML.includes(method));
+    node('inventory-execution').value = method;
+    node('inventory-execution').listeners.change();
+    assert.equal(window.inventoryStateSource(),`rank:${method}:martin11:`);
+    assert.match(node('inventory-outcomes').textContent, /其中 1 笔低于标注份额/);
+    assert.match(node('inventory-rows').innerHTML, /其中条件模拟 1笔/);
+    assert.match(node('inventory-count').textContent, /匹配1 \/ 1条/);
+  }
+});

@@ -276,7 +276,7 @@ def test_fixed_checkpoint_retry_is_explicit_current_signal_variant_and_shared(tm
         for e in engines: e.close()
 
 
-def test_default_config_is_additive_and_uses_four_isolated_retry_batches(tmp_path):
+def test_default_config_is_additive_and_uses_four_isolated_retry_batches_per_profile(tmp_path):
     config = Path(__file__).parents[1]/'configs/research/paper_batches_v1.json'
     payload = json.loads(config.read_text())
     previous = tmp_path/'previous.json'
@@ -288,10 +288,12 @@ def test_default_config_is_additive_and_uses_four_isolated_retry_batches(tmp_pat
     try:
         assert not manager.errors
         retries = [e for e in manager.engines.values() if e.public_state.get('retryPolicy')]
-        assert len(retries) == 4 and sum(len(e.accounts) for e in retries) == 576
+        for profile in ('v2-fok-v1', 'v2-fok-principal-v2'):
+            group = [e for e in retries if e.profile == profile]
+            assert len(group) == 4 and sum(len(e.accounts) for e in group) == 576
         for path, content in files.items():
             if path.name == 'manifest.json': assert path.read_bytes() == content
-        assert len({e.fingerprint for e in retries}) == 4
+        assert len({e.fingerprint for e in retries}) == 8
         assert all(e.signal_cache is manager.retry_signals for e in retries)
         selected = retries[0].batch_id
         state = manager.state('inventory', selected)

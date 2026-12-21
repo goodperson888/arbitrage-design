@@ -19,6 +19,7 @@ import time
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from ..execution import principal_fok, venue_fok
 from .book_audit_io import InputFile, PrefixReader, check_input, discover, prefix_sha256, rows
 from .book_audit_replay import Replay, coverage_details, execution_check, integer, normalize_order
 from .candidates.governance import EXECUTION_MODEL
@@ -71,7 +72,7 @@ def _connect(path: Path):
           stream TEXT, path TEXT, line INTEGER, body TEXT, identity TEXT UNIQUE);
         CREATE TABLE sessions(at INTEGER, body TEXT);
         CREATE TABLE markets(market TEXT PRIMARY KEY, body TEXT);
-        CREATE TABLE batch_models(family TEXT PRIMARY KEY, fingerprint TEXT);
+        CREATE TABLE batch_models(family TEXT PRIMARY KEY, fingerprint TEXT, profile TEXT);
         CREATE TABLE raw_connection_issues(connection TEXT, code TEXT, PRIMARY KEY(connection,code));
         CREATE TABLE facts(id INTEGER PRIMARY KEY, market TEXT, token TEXT, at INTEGER, body TEXT);
         CREATE TABLE intervals(id INTEGER PRIMARY KEY, market TEXT, token TEXT, start INTEGER,
@@ -97,12 +98,13 @@ def _ingest(db, inputs, start, end, problems):
                 canonical = json.dumps(definition, sort_keys=True, ensure_ascii=False, allow_nan=False)
                 if hashlib.sha256(canonical.encode()).hexdigest() != manifest.get("definitionSha256"):
                     raise ValueError("batch definition hash mismatch")
-                if definition.get("executionProfile") == "v2-fok-v1":
-                    from ..execution.venue_fok import POLICY, PROFILE
+                profile = definition.get('executionProfile')
+                if profile in (venue_fok.PROFILE, principal_fok.PROFILE):
+                    policy = principal_fok.POLICY if profile == principal_fok.PROFILE else venue_fok.POLICY
                     delay = definition.get("executionDelayMs")
-                    if type(delay) is not int or delay not in (300, 1000) or definition.get("executionModelVersion") != f"{PROFILE}-delay{delay}":
+                    if type(delay) is not int or delay not in (300, 1000) or definition.get("executionModelVersion") != f"{profile}-delay{delay}":
                         raise ValueError("unsupported FOK batch execution model")
-                    fingerprint_input = dict(strategies=definition["strategies"], execution=dict(POLICY, delayMs=delay))
+                    fingerprint_input = dict(strategies=definition["strategies"], execution=dict(policy, delayMs=delay))
                     if definition.get('bookPolicy'):
                         from .paper_rest import POLICY as reserve_policy
                         if definition['bookPolicy'] != reserve_policy:
@@ -116,7 +118,7 @@ def _ingest(db, inputs, start, end, problems):
                 else:
                     raise ValueError("unsupported batch execution model")
                 fingerprint = hashlib.sha256(json.dumps(fingerprint_input, sort_keys=True).encode()).hexdigest()
-                db.execute("INSERT OR REPLACE INTO batch_models VALUES (?,?)", (item.stream.removeprefix("manifest/"), fingerprint))
+                db.execute("INSERT OR REPLACE INTO batch_models VALUES (?,?,?)", (item.stream.removeprefix("manifest/"), fingerprint, profile))
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 problems(dict(path=str(item.path), line=0, code="invalid_batch_manifest", detail=str(exc)))
             continue
@@ -334,9 +336,10 @@ def _replay(db, output: Path, start, end, input_reasons):
             order["dateUtc"] = datetime.fromtimestamp(order["executionUs"]/1_000_000, timezone.utc).date().isoformat()
             order["dateBeijing"] = datetime.fromtimestamp(order["executionUs"]/1_000_000, ZoneInfo("Asia/Shanghai")).date().isoformat()
             if stream.startswith("batches/"):
-                batch = db.execute("SELECT fingerprint FROM batch_models WHERE family=?", (stream,)).fetchone()
+                batch = db.execute("SELECT fingerprint,profile FROM batch_models WHERE family=?", (stream,)).fetchone()
                 if batch:
                     order["validatedBatchExecutionFingerprint"] = batch[0]
+                    order["validatedBatchProfile"] = batch[1]
             account = row.get("account", {})
             order["recordedAccount"] = {key: account[key] for key in ("cash", "pnl", "fees", "spent", "step", "lossStreak") if key in account}
             order_id = db.execute("INSERT INTO orders(strategy,market,token,decision,execution,kind,path,line,body) VALUES (?,?,?,?,?,?,?,?,?)",

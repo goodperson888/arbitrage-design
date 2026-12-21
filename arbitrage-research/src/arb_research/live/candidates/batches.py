@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import threading
 
+from ...execution import principal_fok, venue_fok
 from .governance import EXECUTION_MODEL
 from .inventory import InventoryEngine, REGISTRY
 
@@ -63,7 +64,7 @@ def load_definitions(path: Path | None) -> list[dict]:
         profile = batch.get('executionProfile')
         if 'bookPolicy' in batch:
             from ..paper_rest import POLICY
-            if (batch['bookPolicy'] != POLICY or version != POLICY or batch.get('catalog') != REGISTRY['version']
+            if (profile != venue_fok.PROFILE or batch['bookPolicy'] != POLICY or version != POLICY or batch.get('catalog') != REGISTRY['version']
                     or key != 'rest-fok-inventory-v1' or batch.get('retryPolicy') is not None):
                 raise ValueError('REST备用只支持独立的原81首次FOK对照')
         if batch.get('catalog') == 't121-v1':
@@ -71,19 +72,24 @@ def load_definitions(path: Path | None) -> list[dict]:
                 raise ValueError('T121 仅支持冻结的独立批次')
             result.append(dict(batchId=key,label=label,catalog=key,definitionVersion=version))
             continue
-        if profile not in (None, 'v2-fok-v1'):
+        if profile not in (None, venue_fok.PROFILE, principal_fok.PROFILE):
             raise ValueError('未知纸上成交条件版本')
+        if profile == principal_fok.PROFILE and (version != profile or
+                batch.get('catalog') not in (REGISTRY['version'], 'new-methods-v1') or
+                batch.get('executionDelaysMs', [300]) != [300] or
+                (batch.get('catalog') == 'new-methods-v1' and 'executionDelaysMs' not in batch)):
+            raise ValueError('本金FOK须使用独立版本、冻结原81或新63目录及300毫秒延迟')
         retry = batch.get('retryPolicy')
         if retry is not None:
             from .retry_policy import identity
             identity(retry)
-            if profile != 'v2-fok-v1' or batch.get('executionDelaysMs', [300]) != [300]:
+            if not profile or batch.get('executionDelaysMs', [300]) != [300]:
                 raise ValueError('重试观察须使用独立FOK批次及300毫秒延迟')
         if batch.get('catalog') == REGISTRY['version']:
-            if profile != 'v2-fok-v1' or 'strategies' in batch or 'executionDelaysMs' in batch:
+            if not profile or 'strategies' in batch or 'executionDelaysMs' in batch:
                 raise ValueError('原候选全集只支持独立V2成交对照批次')
             definition = dict(batchId=key, label=label, definitionVersion=version,
-                executionProfile=profile, executionDelayMs=300, executionModelVersion='v2-fok-v1-delay300',
+                executionProfile=profile, executionDelayMs=300, executionModelVersion=f'{profile}-delay300',
                 strategies=deepcopy(REGISTRY['strategies']))
             if batch.get('bookPolicy'):
                 definition['bookPolicy'] = batch['bookPolicy']
@@ -237,7 +243,8 @@ class PaperBatchManager:
                         self.features = NewMethodFeatures()
                     extra = dict(execution_delay_ms=definition["executionDelayMs"],
                                  execution_group_id=definition["executionGroupId"])
-                if definition.get('executionProfile') == 'v2-fok-v1':
+                if definition.get('executionProfile'):
+                    extra['execution_profile'] = definition['executionProfile']
                     from .venue_engine import VenueInventoryEngine, VenueNewMethodEngine
                     engine_class = VenueNewMethodEngine if definition.get('catalog') == 'new-methods-v1' else VenueInventoryEngine
                     extra['execution_delay_ms'] = definition['executionDelayMs']
@@ -389,7 +396,7 @@ class PaperBatchManager:
 
     @property
     def needs_execution_metadata(self):
-        return any(d.get('executionProfile') == 'v2-fok-v1' for d in self.definitions)
+        return any(d.get('executionProfile') for d in self.definitions)
 
     def open_markets(self):
         markets = [market for engine in self.engines.values() for market in engine.open_markets()]

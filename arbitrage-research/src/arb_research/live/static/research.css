@@ -255,6 +255,9 @@
 #inventory-filters label[hidden] { display: none; }
 .execution-comparison { margin-block: 12px 20px; }
 .execution-comparison h4 { margin: 0; }
+.execution-comparison .execution-warning { border-left: 3px solid var(--color-accent); padding: 8px 12px; color: var(--color-accent); white-space: normal; }
+.execution-comparison th[scope="row"] { min-width: 134px; white-space: normal; }
+.execution-comparison td:is(:nth-child(4), :nth-child(5)) { white-space: nowrap; }
 .execution-comparison td:last-child { white-space: normal; min-width: 230px; max-width: 390px; overflow-wrap: anywhere; }
 
 .traffic-panel { font-variant-numeric: tabular-nums; padding: 16px; border: 1px solid var(--color-border); border-radius: 12px; background: var(--color-surface); }

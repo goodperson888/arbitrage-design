@@ -10,7 +10,7 @@ from .candidates.engine import buy_budget, fresh, FINGERPRINT, LEGACY_FINGERPRIN
 from .candidates.inventory import FINGERPRINT as INVENTORY_FINGERPRINT
 from .candidates.governance import EXECUTION_MODEL, FEE_MODEL
 from .book_update_policy import decide_book_update, source_timestamp_us
-from ..execution import venue_fok
+from ..execution import principal_fok, venue_fok
 
 
 REASON_DESCRIPTIONS = {
@@ -196,12 +196,15 @@ def _candidate_execution(order: dict, book: Book) -> tuple[dict | None, list[str
     if order["family"].startswith("batches/"):
         metadata = row.get("metadata", {})
         expected = order.get("validatedBatchExecutionFingerprint")
-        if metadata.get("executionProfile") == venue_fok.PROFILE:
+        profile = metadata.get('executionProfile')
+        if 'validatedBatchProfile' in order and profile != order['validatedBatchProfile']:
+            return None, ['batch_execution_model_or_manifest_unverified']
+        if profile in (venue_fok.PROFILE, principal_fok.PROFILE):
             if (row.get('bookProof') or {}).get('freshnessSource') == 'clob_rest_snapshot':
                 return None, ['rest_execution_not_replayable_from_ws']
             delay = metadata.get("executionDelayMs")
             if not expected or type(delay) is not int or delay not in (300, 1000) or (
-                    metadata.get("executionModelVersion") != f"{venue_fok.PROFILE}-delay{delay}" or
+                    metadata.get("executionModelVersion") != f"{profile}-delay{delay}" or
                     metadata.get("feeModelVersion") != "market-rate-exponent-v1"):
                 return None, ["batch_execution_model_or_manifest_unverified"]
             if order.get("fingerprint") != expected:
@@ -233,13 +236,17 @@ def _candidate_fok_execution(order: dict, book: Book) -> tuple[dict | None, list
     try:
         rules = venue_fok.constraints(metadata, position["market"], order["outcome"], order["decisionUs"])
         cap = venue_fok.legal_cap(position["strategyCap"], rules)
-        if plan.get("profile") != venue_fok.PROFILE or plan.get("orderType") != "FOK" or (
+        profile = order['row']['metadata']['executionProfile']
+        if profile == principal_fok.PROFILE:
+            principal_fok.verify(position, rules)
+        elif D(plan['shares']) < D(rules['minShares']):
+            raise ValueError('below strict share minimum')
+        if plan.get("profile") != profile or plan.get("orderType") != "FOK" or (
                 plan["rules"] != rules or position.get("executionRules") != rules or
                 D(plan["cap"]) != cap or D(position["cap"]) != cap or
                 D(plan["budget"]) != D(position["budget"]) or
                 D(plan["takerAmount"]) != D(plan["shares"]) * 1_000_000 or
                 D(plan["makerAmount"]) != D(plan["principal"]) * 1_000_000 or
-                D(plan["shares"]) < D(rules["minShares"]) or
                 not 0 <= order["executionUs"] - int(evidence["executionMetadataAtUs"]) <= 30_000_000):
             raise ValueError("inconsistent signed FOK order")
     except (ArithmeticError, KeyError, TypeError, ValueError):
@@ -247,10 +254,11 @@ def _candidate_fok_execution(order: dict, book: Book) -> tuple[dict | None, list
     clock = int(((evidence.get("timeSync") or {}).get("uncertaintyMs") or 0) * 1000)
     freshness = fresh(dict(sourceUs=book.source, receivedUs=book.updated, clockUncertaintyUs=clock), order["executionUs"])
     fill = None
+    if profile == principal_fok.PROFILE:
+        freshness = freshness and book.source <= order['executionUs']
     if freshness:
-        quote = venue_fok.quote_budget(book.asks(), D(plan["budget"]), cap,
-                                       rate=rules["rate"], exponent=rules["exponent"])
-        if quote:
+        if profile == principal_fok.PROFILE or venue_fok.quote_budget(
+                book.asks(), D(plan["budget"]), cap, rate=rules["rate"], exponent=rules["exponent"]):
             try:
                 fill = venue_fok.fill_fok(book.asks(), plan)
             except venue_fok.OrderRejected:
