@@ -83,6 +83,13 @@ class AnalysisViews:
     def stop(self):
         self.worker.shutdown(wait=False, cancel_futures=True)
 
+    def forget_completed(self, key):
+        with self.lock:
+            future = self.views.get(key)
+            if future and future.done():
+                self.views.pop(key)
+                self.resources.pop(key, None)
+
 
 class DiskTrades(MutableMapping):
     """Account buckets with bounded hot-market cache and transactional writes."""

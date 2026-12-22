@@ -17,9 +17,11 @@ import math
 from pathlib import Path
 import threading
 from time import perf_counter
+from uuid import uuid4
 
 from .analysis_checkpoint import HISTORY_GATE, HISTORY_SLICE_SECONDS, restore_fields
 from .analysis_index import AnalysisIndex, AnalysisViews, encode
+from .round_review import fee_review, summary as round_summary
 
 
 DAY_US = 86_400_000_000
@@ -354,7 +356,7 @@ class PaperLedgerIndex:
             trade = dict(marketId=market, executionUs=int(position.get("executionUs", at)),
                 side=row.get("side"), cost=row.get("cost", position.get("cost", "0")),
                 quantity=row.get("quantity", position.get("quantity", "0")),
-                fee=row.get("fee", position.get("fee", "0")), pnl=None,
+                fee=row.get("fee", position.get("fee")), pnl=None,
                 decisionUs=position.get("decisionUs"),
                 executionEvidence=row.get("executionEvidence") or position.get("executionEvidence"),
                 releaseUs=None, sequence=self.events)
@@ -385,6 +387,9 @@ class PaperLedgerIndex:
             trades[market] = closed
             active = self.active_round.setdefault(key, dict(startTs=closed["executionUs"],
                 endTs=at, trades=0, pnl=0.0, open=True, kind="unfinished"))
+            if closed['won']:
+                active.update(before=active['pnl'], lastCost=closed['cost'], lastFee=closed.get('fee'),
+                              payout=closed['quantity'], lastMarket=market)
             active.update(endTs=at, trades=active["trades"] + 1, pnl=active["pnl"] + float(closed["pnl"]))
         prior_failures = int(previous.get("capLossCycles", 0))
         current_failures = int(account.get("capLossCycles", 0))
@@ -471,6 +476,7 @@ class PaperLedgerIndex:
                        dataGapCount=len(self.gaps[key]) if self.source != "legacy" else None,
                        explicitDataGapCount=len(self.gaps[key]), possibleGapCount=len(self.gap_evidence))
         rounds = [*self.rounds[key]]
+        metrics['recovery'] = round_summary(rounds, account)
         if key in self.active_round:
             rounds.append(dict(self.active_round[key]))
         derived = dict(metrics=metrics, curve=curve, lossRuns=runs, lossRunSummary=run_summary,
@@ -497,9 +503,15 @@ class PaperAnalyticsObserver:
         self.throttled = False
         self.isolated = False
         self.histories = OrderedDict()
+        # Publish only committed versions, never a worker's uncommitted tail.
+        self.published = None
         self.history_lock = threading.Lock()
         self.checkpoint = AnalysisIndex(journal, "paper", dict(version="paper-index-2", source=source))
         self.views = AnalysisViews()
+
+    def _publish(self):
+        self.published = (self.offset, dict(self.index.versions), self.index.gap_version,
+                          self.index.last_us, tuple(sorted(self.index.fingerprints)), self.index.events)
 
     def _checkpoint_state(self):
         return {key: value for key, value in vars(self.index).items() if key not in TRANSIENT}
@@ -522,6 +534,7 @@ class PaperAnalyticsObserver:
                             self.checkpoint.reset("账户分析索引结构不匹配，正在重建")
                         else:
                             self.index, self.offset = restored, cached[0]
+                            self._publish()
                             self.checkpoint.mode = "indexed"
                     self.checkpoint.attach(self.index)
                 stat = self.journal.stat()
@@ -572,6 +585,7 @@ class PaperAnalyticsObserver:
             return
         if self.checkpoint.save(self.offset, self._checkpoint_state(), force=True, accounts=self.index.persist_accounts,
                                 changed=self.index.changed_sections):
+            self._publish()
             self.index.persist_accounts.clear()
             for keys in self.index.changed_sections.values():
                 keys.clear()
@@ -702,6 +716,7 @@ class PaperAnalyticsObserver:
 
     def _committed(self, key, *, evidence=False, **options):
         """Read just this owner from a stable commit, independently of ongoing replay."""
+        started_at = perf_counter()
         with self.history_lock:
             if key not in self.histories:
                 self.checkpoint.ensure_trade_order(encode(key))
@@ -724,27 +739,39 @@ class PaperAnalyticsObserver:
                                 curve=[], lossRuns=[], rounds=[])
                 count = db.execute('SELECT count(*) FROM trade_order WHERE owner=?', (owner,)).fetchone()[0]
                 _, paging = paginate(range(count), options['trade_page'], options['trade_page_size'])
-                view.trade_page = list(self.checkpoint.trade_rows(db, owner, page=paging)), paging
+                view.trade_page = ([] if options.get('overview') and not evidence else
+                                   list(self.checkpoint.trade_rows(db, owner, page=paging))), paging
                 if evidence:
                     return dict(meta=view.read_meta, metrics=dict(accountId=key), trades=view.trade_page[0],
                                 tradesPage=paging, executionDiagnostics=list(reversed(view.execution_diagnostics[key])),
                                 executionCounts=dict(view.execution_counts[key]))
                 history = self.histories.pop(key, None) or AccountHistory()
+                indexed_at = perf_counter()
                 a = view.accounts[key]
                 capital = D(str(a.get('initialCapital') or ('100' if view.source == 'legacy' and a.get('sizing') == 'fixed' else '2047')))
-                history.update(self.checkpoint.trade_rows(db, owner, after=history.events), view.events,
-                               view.gaps[key], capital, int(a.get('startedUs') or view.account_first[key]))
+                version = (view.versions[key], view.gap_version)
+                if getattr(history, 'version', None) != version:
+                    history.update(self.checkpoint.trade_rows(db, owner, after=history.events), view.events,
+                                   view.gaps[key], capital, int(a.get('startedUs') or view.account_first[key]))
+                    history.version = version
+                    history.derived_cache = {}
+                view.cache = history.derived_cache
                 if len(history.trades) != count:
                     raise ValueError('成交索引笔数不符，请重新读取')
                 self.histories[key] = view.history = history
                 while len(self.histories) > 4:
                     self.histories.popitem(last=False)
                 view.trades[key] = history.trades
-            return self.query(key, _frozen=view, **options)
+            result = self.query(key, _frozen=view, **options)
+            result['meta']['timingMs'] = dict(index=round((indexed_at-started_at)*1000, 2),
+                                               aggregate=round((perf_counter()-indexed_at)*1000, 2))
+            return result
 
     def query(self, account_id="", *, page=1, page_size=30, filters=None, sizing="", defer=False,
               loss_page=1, loss_page_size=50, trade_page=1, trade_page_size=50,
-              round_page=1, round_page_size=50, curve_limit=400, display_accounts=None, compact=False, _frozen=None):
+              round_page=1, round_page_size=50, curve_limit=400, display_accounts=None, compact=False, overview=False,
+              known_view='', _frozen=None):
+        overview = bool(compact and overview and account_id)
         self._request()
         if defer:
             if account_id and self.status == 'error':
@@ -770,24 +797,51 @@ class PaperAnalyticsObserver:
             options = dict(page=page, page_size=page_size, filters=filters, sizing=sizing,
                 loss_page=loss_page, loss_page_size=loss_page_size, trade_page=trade_page, trade_page_size=trade_page_size,
                 round_page=round_page, round_page_size=round_page_size, curve_limit=curve_limit, display_accounts=display_accounts,
-                compact=compact)
+                compact=compact, overview=overview)
             display = (display_accounts or {}).get(account_id, {})
             labels = {key: display.get(key) for key in ("batchId", "batchLabel", "name", "definitionVersion",
                 "executionModelVersion", "feeModelVersion", "executionPolicyVersion", "enabledAtUs")}
-            revision = self.checkpoint.header['offset'] if committed else self.index.versions[account_id]
+            published = self.published if committed and self.status == 'ready' else None
+            if published and published[0] != self.checkpoint.header['offset']:
+                published = None
+            revision = (('owner', published[1].get(account_id), published[2]) if published else
+                        ('offset', self.checkpoint.header['offset']) if committed else ('live', self.index.versions[account_id]))
             key = (account_id, revision, self.index.gap_version if not committed else 0, self.status,
                    json.dumps({**options, "display_accounts": labels}, sort_keys=True, default=str))
-            ready, value = self.views.get(key, lambda: self.query(account_id, **options), resource=(account_id, key[-1]),
+            queued = perf_counter()
+            def calculate():
+                start = perf_counter()
+                value = self.query(account_id, **options)
+                value['meta'].setdefault('timingMs', {})['queue'] = round((start-queued)*1000, 2)
+                if compact and published and value['meta'].get('complete'):
+                    value['meta']['viewId'] = uuid4().hex
+                return value
+            ready, value = self.views.get(key, calculate, resource=(account_id, key[-1]),
                                           wait_seconds=.035 if committed and compact else 0)
             if ready:
                 # Financial data stays pinned to its own cursor. Progress is a
                 # live measurement, not the snapshot from a cached calculation.
                 progress = self.progress()
                 value = dict(value, meta=dict(value['meta'], progress=progress))
+                if published and not value['meta'].get('complete'):
+                    # The next append can land between scheduling and reading SQLite.
+                    # A prefix must not stay cached forever under a ready owner key.
+                    self.views.forget_completed(key)
+                if published and value['meta'].get('complete') and published[0] >= value['meta']['sourceBytes']:
+                    # Different accounts can advance the observation clock without changing this ledger.
+                    end = published[3]
+                    value['meta'].update(sourceBytes=published[0], lastUs=end, fingerprints=list(published[4]),
+                                         accountVersion=published[1].get(account_id), events=published[5])
+                    if end and 'observationStartUs' in value['metrics']:
+                        days = max(0, end - value['metrics']['observationStartUs']) / DAY_US
+                        value['metrics'] = dict(value['metrics'], lastObservedAtUs=end, observationEndUs=end,
+                                                observationDays=days, observationSpanDays=days)
                 if self.isolated and value['meta'].get('complete') and progress['totalBytes'] > value['meta']['sourceBytes']:
                     return dict(value, meta=dict(value['meta'], complete=False, status='replaying',
                                 metricScope='indexed_prefix'),
                                 metrics=dict(value['metrics'], metricScope='indexed_prefix'))
+                if compact and known_view and value['meta'].get('complete') and known_view == value['meta'].get('viewId'):
+                    return dict(meta=dict(value['meta'], unchanged=True), metrics=value['metrics'])
                 return value
             return dict(meta=dict(status=self.status, complete=False, accountPending=True,
                 detailPending=True, progress=dict(self.checkpoint.status(), detailPhase="calculating")),
@@ -796,13 +850,13 @@ class PaperAnalyticsObserver:
             if self.isolated and self.checkpoint.header and self.status in ('ready', 'replaying'):
                 return self._committed(account_id, loss_page=loss_page, loss_page_size=loss_page_size,
                     trade_page=trade_page, trade_page_size=trade_page_size, round_page=round_page,
-                    round_page_size=round_page_size, curve_limit=curve_limit, display_accounts=display_accounts, compact=compact)
+                    round_page_size=round_page_size, curve_limit=curve_limit, display_accounts=display_accounts, compact=compact, overview=overview)
             with self.lock:
                 frozen = self._freeze(account_id)
             result = self.query(account_id, page=page, page_size=page_size, filters=filters, sizing=sizing,
                 loss_page=loss_page, loss_page_size=loss_page_size, trade_page=trade_page, trade_page_size=trade_page_size,
                 round_page=round_page, round_page_size=round_page_size, curve_limit=curve_limit,
-                display_accounts=display_accounts, compact=compact, _frozen=frozen)
+                display_accounts=display_accounts, compact=compact, overview=overview, _frozen=frozen)
             self._remember(frozen, account_id)
             return result
         with nullcontext() if _frozen is not None else self.lock:
@@ -855,18 +909,23 @@ class PaperAnalyticsObserver:
             derived = index.derived(account_id)
             loss, loss_paging = paginate(list(reversed(derived["lossRuns"])), loss_page, loss_page_size)
             trades, trade_paging = index.trade_page if hasattr(index, 'trade_page') else paginate(derived["trades"], trade_page, trade_page_size)
-            if compact:
+            audits = []
+            if overview:
+                trades = []
+                meta['overview'] = True
+            elif compact:
+                audits = [fee_review(trade) for trade in trades]
                 trades = [{k: v for k, v in trade.items() if k != 'executionEvidence'} for trade in trades]
             rounds, round_paging = paginate(derived["rounds"], round_page, round_page_size)
             failures, failure_paging = paginate(derived["failures"], loss_page, loss_page_size)
             evidence, evidence_paging = paginate(list(reversed(index.gap_evidence)), loss_page, loss_page_size)
             sampled = index.history.sample(curve_limit) if hasattr(index, 'history') else sample_curve(derived["curve"], ("pnl",), curve_limit)
-            return dict(meta=meta, metrics=public_metrics(derived), curve=sampled,
+            return dict(meta=meta, metrics=public_metrics(derived), curve=sampled, feeAudits=audits,
                 curveInfo=dict(totalPoints=len(derived["curve"]), returnedPoints=len(sampled),
                     sampled=len(sampled) < len(derived["curve"]), preserves="extrema_and_max_drawdown"),
-                lossRuns=loss, lossRunsPage=loss_paging, lossRunSummary=derived["lossRunSummary"],
+                lossRuns=[] if overview else loss, lossRunsPage=loss_paging, lossRunSummary=derived["lossRunSummary"],
                 lossRunBasis="settled_trade_outcome",
-                trades=trades, tradesPage=trade_paging, rounds=rounds, roundsPage=round_paging,
+                trades=trades, tradesPage=trade_paging, rounds=[] if overview else rounds, roundsPage=round_paging,
                 failures=failures, failuresPage=failure_paging,
                 executionDiagnostics=[] if compact else list(reversed(index.execution_diagnostics[account_id])),
                 executionCounts=dict(index.execution_counts[account_id]),

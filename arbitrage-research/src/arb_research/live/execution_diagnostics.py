@@ -6,6 +6,7 @@ from ..execution_telemetry import ExecutionTelemetry
 from ..execution_telemetry.contract import compact_book, identity, midpoint
 from .entry_records import EntryTrace
 from .entry_stages import record_stage
+from .entry_motion import AskTrail
 
 
 class PaperExecutionDiagnostics:
@@ -14,6 +15,7 @@ class PaperExecutionDiagnostics:
         self.market, self.books, self.feed, self.now = None, {}, {}, 0
         self.current, self.checks, self.hashes = OrderedDict(), OrderedDict(), {}
         self.traces = []
+        self.trails = {}
 
     @property
     def path(self):
@@ -42,6 +44,15 @@ class PaperExecutionDiagnostics:
             from .paper_rest import book_evidence
             decision = books if decision_books is None else decision_books
             context['bookProofs'] = {s: book_evidence(b) for s, b in decision.items()}
+            if engines:
+                lane = engines[0].diagnostic_source
+                if lane not in self.trails:
+                    self.trails[lane] = AskTrail()
+                context['motion'] = self.trails[lane].update(market, reference, feed, now,
+                                                            deltas=lane == 'inventory')
+                meta = feed.get('executionMetadata') or {}
+                if market and meta.get('status') == 'ready' and meta.get('marketId') == market['marketId']:
+                    context['feeTerms'] = meta
             for engine in engines:
                 engine.diagnostic_context = context
                 engine.entry_trace.advance(market, now)
@@ -121,7 +132,20 @@ class PaperExecutionDiagnostics:
             clockSynced=context.get('clockSynced', False), clockGeneration=context.get('clockGeneration'))
         if kind in ('attempt', 'opportunity'):
             row['referenceMid'] = str(mid) if mid is not None else None
+        if not previous or kind == 'attempt':
+            for field in ('move1','move3','move5'):
+                row[field] = context.get('motion', {}).get(side, {}).get(field, '缺测')
+        if event.get('type') == 'RESIZE_REJECTED':
+            row['resizeRejected'] = True
+        if kind == 'no_fill' and any(s in str(event.get('reason') or '') for s in (
+                '限价内深度不足完整预算', '限价内不足完整预算', '限价内不能完整成交签名份额')):
+            row['executionShallow'] = True
         if kind == 'filled':
+            terms = context.get('feeTerms') or {}
+            if terms.get('marketId') == market['marketId']:
+                row.update(venueRate=terms.get('rate'), venueExponent=terms.get('exponent'))
+                if not pending.get('executionOrder') and str(terms.get('exponent')) in ('1', '1.0') and pending.get('fee') is not None:
+                    row['venueFeeEstimate'] = str(Decimal(str(pending['fee'])) * Decimal(str(terms['rate'])) / Decimal('.07'))
             for name in ('quantity', 'cost', 'fee', 'vwap', 'actualDelayMs'):
                 row[name] = pending.get(name, event.get(name))
             row.update(anchorUs=pending.get('executionUs', now), timeBasis='simulated_fill',

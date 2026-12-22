@@ -24,6 +24,16 @@
     return `<div class="table-scroll" tabindex="0"><table class="candidate-table"><thead><tr>${headers.map((v) => `<th scope="col">${esc(v)}</th>`).join("")}</tr></thead><tbody>${rows.length ? rows.join("") : `<tr><td colspan="${headers.length}">${esc(empty)}</td></tr>`}</tbody></table></div>`;
   }
   const rate = (wins, n) => Number(n) > 0 ? `${num(Number(wins) / Number(n) * 100, 1)}%（${num(wins, 0)}/${num(n, 0)}）` : "—（尚无已结算样本）";
+  function study(g) {
+    if(g.mode!=='paper') return '';
+    const groups = g.entryStudy || {};
+    const rows = field => Object.entries(groups[field] || {}).sort(([a],[b])=>field==='level'?Number(a)-Number(b):a.localeCompare(b)).map(([key,v])=>
+      `<tr><td>${field==='level'?esc(key)+'U':field.slice(4)+'秒 · '+esc(key)}</td><td>${num(v.opportunities,0)}</td><td>${num(v.submittedOpportunities,0)}</td><td>${rate(v.filledOpportunities,v.opportunities)}</td><td>${rate(v.filledWins,v.filledSettled)}</td><td>${rate(v.unfilledSignalWins,v.unfilledSettled)}</td><td>${num(v.netPnl,3)}</td></tr>`);
+    const headers=['分组','机会','进入执行阶段','成交 / 机会','成交后胜率','未成交信号胜率','已结算净收益 U'];
+    const depth=Object.entries(groups.level||{}).sort(([a],[b])=>Number(a)-Number(b)).map(([k,v])=>`<tr><td>${esc(k)}U</td><td>${num(v.hasIntent,0)}</td><td>${num(v.resizeRejected,0)}</td><td>${num(v.executionShallow,0)}</td><td>${v.waitCount?num(v.waitUs/1000/v.waitCount,1):'—'}</td></tr>`);
+    return `<details><summary>各档承接与未成交结果 · 1U 起投</summary>${table(headers,rows('level'),'暂无升级后 11 档样本')}${depth.length?table(['名义档位','产生意图','放大预算被拒','执行时深度不足','首机会至成交均值 ms'],depth):''}<p>按首次记录的名义档位，仅统计实际到达的档位。只计明确记录的拒绝，一次机会可先失败再成交，列间不可相加。未成交不等于深度不足。</p></details>
+      <details><summary>0.30–0.50 入场前走势 · 首机会</summary>${table(headers,['move1','move3','move5'].flatMap(rows),'暂无升级后可归因记录')}<p>按买入侧卖一与 1 / 3 / 5 秒前比较。区间内小幅 &lt;0.03，中幅 0.03 至不足 0.05，大幅 ≥0.05。每个窗口各计一次，不能跨窗口相加。仅作观察，未控制价格、方向与时间。</p></details>`;
+  }
   function groupMarkup(g) {
     const c = g.counts || {}, mode = { paper: "纸上模拟", live: "真实下单", observe: "V2观察模式" }[g.mode] || g.mode;
     const strata = Object.entries(g.strata || {}).map(([key, cell]) => {
@@ -41,12 +51,13 @@
       <p class="candidate-note">记录范围 ${stamp(g.firstUs)} 至 ${stamp(g.lastUs)}（北京时间）；同账户不同规则指纹分开统计。</p>${stages}
       <p class="candidate-note">一次机会可经过多个阶段，列数不能相加。重试增加尝试次数，不增加同账户、同场、同方向的机会数。旧策略只覆盖已有首机会/订单事件；不代表所有理论信号。本机发送边界不证明平台已收到订单。</p>
       <p>已结算成交净收益 ${moneySamples > 0 ? num(c.netPnl) : '—'}U；平均每份净收益 ${moneySamples > 0 ? num(Number(c.unitPnl) / moneySamples) : '—'}（${num(c.unitPnlSamples, 0)}笔等权）。未成交只统计信号结果，不虚构利润。</p>
-      <details><summary>同方向、相近入场价与剩余时间的分组对照</summary>${table(["方向", "首机会卖一分桶", "首机会剩余时间", "成交后的结算胜率", "未成交信号结果"], strata)}<p class="candidate-note">这是相关性对照，样本少或环境不同不能据此认定逆向选择。</p></details>
+      ${study(g)}<details><summary>同方向、相近入场价与剩余时间的分组对照</summary>${table(["方向", "首机会卖一分桶", "首机会剩余时间", "成交后的结算胜率", "未成交信号结果"], strata)}<p class="candidate-note">这是相关性对照，样本少或环境不同不能据此认定逆向选择。</p></details>
       <details><summary>买入后1 / 3 / 5 / 10秒的走势</summary>${table(["观察间隔", "起算依据", "可观察 / 缺失", "中间价平均变化", "中间价下行占比"], marks)}<p class="candidate-note">中间价变化从入场时中间价起算，避免把点差直接算成逆向选择。缺失、陈旧、校时无效或已收盘均不补成0；观察时点不能代替交易所成交时点。</p></details></section>`;
   }
   function itemMarkup(item) {
     const points = (item.markouts || []).map((p) => `<tr><td>${num(p.horizonSeconds, 0)}秒</td><td>${stamp(p.sampledUs)}</td><td>${p.status === "observed" ? "有报价" : esc((p.flags || []).map((v) => reason[v] || v).join('；') || "无法判断")}</td><td>${num(p.midChange)}</td><td>${num(p.midMinusVwap)}</td><td>${num(p.exitVwap)}</td><td>${num(p.grossExitPnl)}</td></tr>`);
     const outcome = item.outcome || {};
+    if (item.move1 || item.venueRate!=null) points.unshift(`<tr><td colspan="7">决策前 1 / 3 / 5 秒：${[1,3,5].map(s=>esc(item['move'+s]||'缺测')).join(' / ')}${item.venueRate!=null?` · 同场参数 ${esc(item.venueRate)} / 指数 ${esc(item.venueExponent)} · 记账费 ${num(item.fee,6)}U${item.venueFeeEstimate!=null?` · 同份数按市场参数估计 ${num(item.venueFeeEstimate,6)}U（未逐笔取整）`:''}`:''}</td></tr>`);
     return `<details><summary>${stamp(item.decisionUs)} · ${esc(item.side)} · ${esc(status[item.status] || item.status)} · VWAP ${num(item.vwap)}</summary><p>市场 ${esc(item.marketId)} · 预算 ${num(item.budget)}U · 原记录档位 ${num(item.step, 0)} · ${esc(item.reason || "无拒绝原因")}</p><p>起算依据：${esc(basis[item.timeBasis] || "尚无成交锚点")}；实际模拟延迟 ${num(item.actualDelayMs, 1)}ms。${outcome.won == null ? "等待官方结果" : `本方向最终${outcome.won ? "胜" : "负"}`}。${item.status === "filled" ? `每份净收益 ${num(outcome.unitPnl)}` : "未成交不计交易收益"}</p>${item.shadowStatus ? `<p>同源发送快照估算：${esc(shadowStatus[item.shadowStatus] || item.shadowStatus)} · VWAP ${num(item.shadowVwap)} · 编码份额 ${num(item.shadowQuantity)} · 含费成本 ${num(item.shadowCost)}U；确认成交份额 ${num(item.quantity)} · 含费成本 ${num(item.cost)}U。${finite(item.vwap) && finite(item.shadowVwap) ? `实际VWAP减快照估算 ${num(Number(item.vwap)-Number(item.shadowVwap))}。` : ''}只反映本机当时盘口，不保证交易所成交。</p>` : ""}${table(["间隔", "实际取样时间", "证据", "中间价变化", "中间价减买价", "足额可卖均价", "退出毛收益U"], points, "尚无买入后的取样")}<p class="candidate-note">退出毛收益含原买入成本，未扣卖出手续费；买盘不足不按买一价假设整仓可卖。确认份额变化时，各时点按其当时已确认的份额估算。</p></details>`;
   }
   function markup(data = {}) {

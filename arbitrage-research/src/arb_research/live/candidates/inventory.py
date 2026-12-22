@@ -251,6 +251,19 @@ class InventoryEngine:
                     budget=p['budget'], slippage=a['position']['slippage'], **fill,
                     executionEvidence=a['position']['executionEvidence'])
 
+    def _advance_round(self, a, won):
+        cap = not won and a['sizing'] == 'martin11' and a['step'] == 10
+        if won:
+            self._finish_chain(a, 'win')
+        elif cap:
+            self._finish_chain(a, 'failure')
+        elif a['sizing'] == 'martin11':
+            a['step'] += 1
+        if a['gapPending'] and not won and not cap:
+            self._finish_chain(a, 'gap')
+        if won or cap or a['gapPending']:
+            a['window'] = None
+
     def _settle(self, a, now):
         p = a['position']
         label = self.labels.get(p['market']['marketId']) if p else None
@@ -273,17 +286,7 @@ class InventoryEngine:
         stats = a['byOutcome'][p['side']]
         stats['wins' if won else 'losses'] += 1
         stats['pnl'] = str(D(stats['pnl']) + pnl)
-        cap = not won and a['sizing'] == 'martin11' and a['step'] == 10
-        if won:
-            self._finish_chain(a, 'win')
-        elif cap:
-            self._finish_chain(a, 'failure')
-        elif a['sizing'] == 'martin11':
-            a['step'] += 1
-        if a['gapPending'] and not won and not cap:
-            self._finish_chain(a, 'gap')
-        if won or cap or a['gapPending']:
-            a['window'] = None
+        self._advance_round(a, won)
         a['gapPending'], a['position'] = False, None
         a['availableUs'] = max(label['receivedUs'], p['market']['endUs'] + 60 * SECOND)
         self._event('SETTLED', now, a, marketId=p['market']['marketId'], side=p['side'],

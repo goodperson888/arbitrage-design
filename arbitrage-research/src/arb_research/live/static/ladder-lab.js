@@ -1,0 +1,109 @@
+/* Local, single-strategy experiment. Expanding only reads an existing result. */
+(() => {
+  'use strict';
+  const {esc, money, num, stamp} = window.PaperUI;
+  let followed=null;
+  const pct = (n,d) => d ? `${num(100*n/d,1)}%` : '—';
+  const cells = (row,tag='td') => `<tr>${row.map(x=>`<${tag}>${esc(x)}</${tag}>`).join('')}</tr>`;
+  const table = (labels,rows) => rows.length ? `<div class="table-scroll" tabindex="0"><table class="candidate-table"><thead>${cells(labels,'th')}</thead><tbody>${rows.map(row=>cells(row)).join('')}</tbody></table></div>` : '<p>该分组暂无样本。</p>';
+  const mount = (source,rule,id) => `<details data-lab="${esc(rule)}" data-lab-source="${esc(source)}" data-persist-key="ladder:${esc(source)}:${esc(id)}">
+    <summary>动量与资金管理对照 · 按需计算</summary>
+    <p class="candidate-note">新版采样起独立模拟，初始 2047U，首笔 1U，最多 11 档，赢即重置。沿用纸上 0.07 手续费模型与 300ms 延迟，不修改账户，不代表实盘。</p>
+    <button type="button" data-lab-run>计算 / 更新</button> <button type="button" data-lab-read>刷新状态</button>
+    <label><input type="checkbox" data-lab-follow> 手动计算后跟踪此策略（页面可见时每分钟更新，收起停止跟踪）</label>
+    <p role="status" data-lab-status></p><div data-lab-result></div></details>`;
+
+  function policies(rows) {
+    return table(['方案','胜 / 已结','胜率','未成交','拦截 / 其中缺测','重置轮数 / 仍亏','重置净额','截至净额','最大回撤','最大连亏 / 连续段','未完轮已结','断档','打穿','余额或限额停止净额','状态'],
+      rows.map(a=>[a.name,`${a.wins} / ${a.wins+a.losses}`,pct(a.wins,a.wins+a.losses),a.noFills,
+        `${a.filtered} / ${a.missing}`,`${a.completedRounds} / ${a.negativeWinCycles}`,money(a.completedPnl),money(a.pnl),
+        `${num(a.maxDrawdown)}U`,`${a.maxLossStreak} / ${a.maxSegmentLossStreak}`,money(a.cyclePnl),money(a.gapPnl),money(a.failurePnl),money(a.stopPnl),
+        a.stopReason || (a.open?'待成交或结算':'观察中')]));
+  }
+  function motion(node) {
+    const {groups} = node.labResult;
+    const field = node.querySelector('[data-lab-field]').value;
+    const s = node.querySelector('[data-lab-seconds]').value;
+    const rows = Object.entries(groups).filter(([k])=>k.startsWith(`${s}|${field}|`)).map(([key,[n,f,t,w,p]])=>
+      [key.split('|')[2],n,`${f} / ${pct(f,n)}`,`${w} / ${t}`,pct(w,t),money(p),t ? money(Number(p)/t) : '—']);
+    node.querySelector('[data-lab-motion]').innerHTML=table(['卖一走势','机会','成交 / 成交率','胜 / 已结','胜率','已结净额','每笔已结'],rows);
+    const [base,...other]=node.labResult.policies;
+    node.querySelector('[data-lab-filters]').innerHTML=policies([base,...other.slice(6).filter(a=>a.name.startsWith(`${s}秒`))]);
+  }
+  function draw(node,r) {
+    const previous=node.querySelector('[data-lab-field]')?.value;
+    const seconds=node.querySelector('[data-lab-seconds]')?.value;
+    const opened=[...node.querySelectorAll('[data-lab-result] details')].map(d=>d.open);
+    const fields = [...new Set(['全部',...Object.keys(r.groups).map(k=>k.split('|')[1])])];
+    const [base,...other] = r.policies;
+    const opts = fields.map(f=>`<option>${esc(f)}</option>`).join('');
+    node.labResult = r;
+    node.querySelector('[data-lab-result]').innerHTML=`<p>${stamp(r.first)} 至 ${stamp(r.last)} · ${num(r.grids,0)} 个决策采样点 · 中断 ${r.gaps} 次 · 采集单次运行最多丢弃 ${r.missed} 帧${node.dataset.labSource==='t121-v1'?` · ${r.activations} 场完成形态判定`:''}</p>
+      <h4>标准翻倍：决策前走势</h4>
+      <label>回看 <select data-lab-seconds><option value="1">1 秒</option><option value="3">3 秒</option><option value="5" selected>5 秒</option></select></label>
+      <label>分组 <select data-lab-field>${opts}</select></label><div data-lab-motion></div>
+      <p class="candidate-note">比较所买方向的卖一。按决策价、剩余时间、方向、当时档位或价格与时间组合分组，不跨组求和。区间外指当前价格不在 0.30–0.50。机会包含放大金额后被拒的单，不含等资金或已有持仓的信号。</p>
+      <h4>只改动量：同一方向卖一至少上涨 0.01</h4>
+      <div data-lab-filters></div>
+      <p class="candidate-note">下表与上方回看秒数联动，但均按完整策略回放，不受分组限制。先比较“仅剔除缺测”和“第1档起”，再看后段过滤。指定档位开始检查，不通过或缺测就跳过本场该方向，不升档。未成交、未结算不算输。小样本高胜率不代表回撤更低。</p>
+      <details><summary>只改金额 · 7 种方案</summary>${policies(r.policies.slice(0,7))}
+      <p>重复 1：1、1、2、4…；重复 4：1、2、4、4、8…；缓升：1、2、4、4、8、8、16、16、32、32、64；后段减速：64 后为 96、144、216、324。动态回本按决策卖盘及轮内已亏估算，单笔上限 1024U。条件重复仅在第 4 档按决策盘口估计 4U 赢了能回本时重复，否则投 8U。执行时盘口会变，赢单仍可能整轮亏损。</p></details>
+      <details><summary>延迟盘口容量与费用覆盖</summary>
+      ${table(['假设预算','深度足够 / 有效执行盘口','比例'],Object.entries(r.capacity).map(([v,[n,f]])=>[`${v}U`,`${f} / ${n}`,pct(f,n)]))}
+      <p>仅在标准方案有效执行盘口上假设换档，不是实际成交率。已取得市场费率的标准机会 ${r.metered} 次，其中 ${r.differing} 次与纸上费率或指数不同。未取得参数不等于一致。</p></details>`;
+    if(seconds) node.querySelector('[data-lab-seconds]').value=seconds;
+    if(fields.includes(previous)) node.querySelector('[data-lab-field]').value=previous;
+    node.querySelectorAll('[data-lab-result] details').forEach((d,i)=>{d.open=!!opened[i];});
+    motion(node);
+  }
+  async function load(node,run=false,incremental=false) {
+    if(!node.isConnected || !node.open || node.dataset.loading) return;
+    clearTimeout(node.labTimer);
+    node.dataset.loading='1';
+    const args = {source:node.dataset.labSource,rule:node.dataset.lab};
+    const status=node.querySelector('[data-lab-status]'), button=node.querySelector('[data-lab-run]');
+    button.disabled=true;
+    try {
+      const request=run?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...args,incremental})}:{};
+      const response=await fetch('/api/ladder-lab'+(run?'':'?'+new URLSearchParams(args)),{...request,cache:'no-store',signal:AbortSignal.timeout(10000)});
+      const data=await response.json();
+      if(!response.ok) throw Error(data.error||'请求未完成');
+      const own=data.active===args.rule;
+      const {done,target}=data.progress||{};
+      const error={OverflowError:'达到试运行容量上限',lowDisk:'磁盘可用空间不足 1 GiB'}[data.archiveError]||data.archiveError;
+      status.textContent=[data.message,error?`研究采集已暂停：${error}`:'',
+        data.lastFlush?`最近写入 ${stamp(data.lastFlush)} · 本次新增压缩数据 ${num(data.written/1048576)} MiB`:'',
+        data.dropped?`本次已丢弃 ${data.dropped} 帧`:'',data.total?`共享证据 ${num(data.size/1048576)} / ${num(data.limit/1048576)} MiB`:'',
+        data.active?(own?`正在计算 ${done} / ${target} 块（${pct(done,target)}）`:`正在计算 ${data.active}，请稍后更新`):
+        data.total?`已计算 ${data.done} / ${data.total} 块，每次最多处理 2880 块`:''].filter(Boolean).join(' · ');
+      if(!data.active && data.result) draw(node,data.result);
+      if(!data.result) node.querySelector('[data-lab-result]').replaceChildren();
+      node.labCanFollow=!!data.result && !data.message && !data.active && data.total-data.done<=120;
+      button.disabled=!!data.active || !data.total || data.done===data.total;
+      if(data.active) node.labTimer=setTimeout(()=>load(node),1200);
+    } catch(e) {status.textContent=`未能更新，对照可能过期：${e.message}`;button.disabled=false;}
+    finally {delete node.dataset.loading;}
+  }
+  function unfollow() {
+    if(followed) followed.querySelector('[data-lab-follow]').checked=false;
+    followed=null;
+  }
+  document.addEventListener('toggle',e=>{
+    if(e.target.matches?.('details[data-lab][open]'))load(e.target);
+    else if(e.target===followed)unfollow();
+  },true);
+  document.addEventListener('change',e=>{
+    if(!e.target.matches?.('[data-lab-follow]'))return;
+    const check=e.target.checked;
+    unfollow();
+    if(check){followed=e.target.closest('[data-lab]');e.target.checked=true;}
+  });
+  setInterval(()=>{
+    if(!followed)return;
+    if(!followed.isConnected || !followed.open){unfollow();return;}
+    if(!document.hidden && followed.getClientRects().length) load(followed,!!followed.labCanFollow,true);
+  },60000);
+  document.addEventListener('change',e=>{if(e.target.matches?.('[data-lab-field],[data-lab-seconds]'))motion(e.target.closest('[data-lab]'));});
+  document.addEventListener('click',e=>{if(e.target.matches?.('[data-lab-run],[data-lab-read]'))load(e.target.closest('[data-lab]'),e.target.hasAttribute('data-lab-run'));});
+  window.LadderLab={mount};
+})();

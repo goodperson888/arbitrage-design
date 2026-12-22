@@ -466,6 +466,7 @@ class ResearchPaperMonitor:
         self.inventory_indicators = None
         self.paper_batches = None
         self.execution_diagnostics = None
+        self.ladder_archive = None
         self.execution_diagnostics_error = None
         self.execution_metadata = None
         self.reserve_books = None
@@ -507,6 +508,12 @@ class ResearchPaperMonitor:
                             self.execution_diagnostics.attach(engine, key)
                     except Exception as exc:
                         self.execution_diagnostics_error = f'执行诊断暂不可用：{type(exc).__name__}'
+                    try:
+                        from .ladder_lab.archive import Archive
+                        self.ladder_archive = Archive(config.data_dir)
+                        self.paper_batches.ladder_archive = self.ladder_archive
+                    except Exception as exc:
+                        self._record_health('WARNING', f'研究采样未启动：{type(exc).__name__}')
                     if self.paper_batches.needs_execution_metadata:
                         from .candidates.execution_metadata import ExecutionMetadata
                         self.execution_metadata = ExecutionMetadata(lambda value: self.store.append(
@@ -596,6 +603,8 @@ class ResearchPaperMonitor:
         self.quality.close(now_us())
         if self.execution_diagnostics is not None:
             self.execution_diagnostics.close()
+        if self.ladder_archive is not None:
+            self.ladder_archive.close()
         self.session.close()
         self.store.close()
 
@@ -858,11 +867,11 @@ class ResearchPaperMonitor:
                     if self.execution_diagnostics is not None:
                         self.execution_diagnostics.snapshot(definition, diagnostic_books, feed, labels, current_us)
                         regular = [e for e in engines if not getattr(e, 'book_policy', None)]
-                        self.execution_diagnostics.context(regular, definition, diagnostic_books, feed, current_us,
+                        self.execution_diagnostics.context(regular, definition, diagnostic_books, batch_feed, current_us,
                                                            decision_books=full_books)
                         if reserve is not None:
                             self.execution_diagnostics.context([e for e in engines if getattr(e, 'book_policy', None)],
-                                definition, reserve, feed, current_us)
+                                definition, reserve, batch_feed, current_us)
                         self.inventory_engine.rest_checks = rest_checks
                         self.inventory_engine.last_recovery = recovery
                         for engine in engines:
@@ -873,6 +882,9 @@ class ResearchPaperMonitor:
                     if self.paper_batches is not None:
                         self.paper_batches.tick(definition, books, batch_feed, data, labels, current_us,
                                                 full_books=full_books, reserve_books=reserve)
+                    if self.ladder_archive is not None:
+                        self.ladder_archive.observe(definition, books, diagnostic_books, batch_feed, data,
+                            labels, current_us, self.inventory_engine, getattr(self.paper_batches, 'candle', None))
                     return running, checked, primary, time.monotonic()
 
                 worker = asyncio.create_task(asyncio.to_thread(advance))

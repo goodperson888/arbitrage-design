@@ -36,9 +36,12 @@ def listing(engine, args):
         groups[group['id']]['matched'].append(r['id'])
     pages = max(1,(len(groups)+size-1)//size)
     page = min(page,pages)
-    return dict(rows=list(groups.values())[(page-1)*size:page*size],page=page,totalPages=pages,
+    visible = list(groups.values())[(page-1)*size:page*size]
+    for group in visible:
+        group['revision'] = max(snapshot[k]['detailRevision'] for k in engine.groups[group['id']]['versions'])
+    return dict(rows=visible,page=page,totalPages=pages,
                 total=len(groups),versions=len(rows),bars=engine.ready_bars,start=engine.started,
-                tick=engine.last_tick,revision=engine.revision,market=engine.market_id,
+                tick=engine.last_tick,revision=engine.revision,session=engine.session,market=engine.market_id,
                 ready=bool(engine.market_id and engine.market_id==engine.processed))
 
 

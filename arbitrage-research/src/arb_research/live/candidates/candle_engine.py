@@ -2,14 +2,17 @@
 import json
 import sqlite3
 import threading
+from uuid import uuid4
 from decimal import Decimal as D
 
 from ...platform_io import exclusive_lock
-from ...portable_strategy.liquidity import buy_budget, fresh, price_cap
+from ...portable_strategy import t121
+from ...portable_strategy.liquidity import buy_budget
 from .inventory import InventoryEngine
-from .candle_signals import BATCH, SECOND, ROUND, CandleBuffer, catalogue, match
+from ..entry_motion import AskTrail
+from .candle_signals import BATCH, SECOND, CandleBuffer, catalogue, match
 
-CAP = price_cap({'strictCap':True})
+CAP = t121.CAP
 
 
 def encode(value):
@@ -33,6 +36,8 @@ class CandleEngine(InventoryEngine):
         self.reasons, self.labels, self.quotes = {}, {}, {}
         self.dirty, self.events = set(), []
         self.revision = 0
+        self.session = uuid4().hex
+        self.ask_trail, self.moves, self.intent_moves = AskTrail(), {}, {}
         self.last_grid = None
         self.ready_bars = 0
         self.processed = self.market_id = None
@@ -88,6 +93,7 @@ class CandleEngine(InventoryEngine):
     def _summary(self,a):
         row = {k:a[k] for k in ('wins','losses','pnl','maxDrawdown','maxLossStreak','maxSegmentLossStreak',
                               'step','noFills','stopped','fills','capLossCycles')}
+        row['detailRevision'] = self.revision
         n = a['wins']+a['losses']
         row.update(pnl=float(a['pnl']),maxDrawdown=float(a['maxDrawdown']),settledTrades=n,
                    roiPct=float(a['pnl'])/20.47, maxDrawdownPct=float(a['maxDrawdown'])/20.47,
@@ -106,8 +112,8 @@ class CandleEngine(InventoryEngine):
             self.db.executemany('INSERT INTO events(rule,kind,at_us,body) VALUES (?,?,?,?)',self.events)
             self.db.execute('INSERT OR REPLACE INTO checkpoint VALUES (1,?)',(encode(checkpoint),))
         if self.dirty:
-            self.summary = {**self.summary, **{k:self._summary(self.accounts[k]) for k in self.dirty}}
             self.revision += 1
+            self.summary = {**self.summary, **{k:self._summary(self.accounts[k]) for k in self.dirty}}
         self.dirty.clear()
         self.events.clear()
 
@@ -118,7 +124,8 @@ class CandleEngine(InventoryEngine):
             account['levels'][account['step']] += 1
             p = account['position']
             account['entry'] = dict(level=account['step']+1,budget=p['budget'],vwap=p['vwap'],cost=p['cost'],
-                                    at=p['executionUs'],delay=p['actualDelayMs'],fee=p['fee'])
+                                    at=p['executionUs'],delay=p['actualDelayMs'],fee=p['fee'],
+                                    moves=self.intent_moves.pop(k, None), before=account['cyclePnl'])
         elif kind == 'SETTLED':
             entry = account.pop('entry')
             self.events.append((k,kind,now,encode(dict(**entry,**details,total=account['pnl'],
@@ -128,6 +135,7 @@ class CandleEngine(InventoryEngine):
                 self.events.append((k,'LOSS',now,encode(dict(at=entry['at'],marketId=details['marketId'],
                     streak=entry['level'],side=details['side'],pnl=details['pnl']))))
         elif kind in ('NO_FILL','BANKROLL_STOP','FAILURE_STOP','DATA_GAP'):
+            self.intent_moves.pop(k, None)
             self.events.append((k,'ISSUE',now,encode(dict(kind=kind,at=now,market=self.market_id,
                 reason=details.get('reason') or account.get('stopReason') or '数据中断'))))
 
@@ -142,19 +150,20 @@ class CandleEngine(InventoryEngine):
             self.quotes[key] = buy_budget(book['asks'],D(budget),CAP)
         return self.quotes[key]
 
-    def _interrupt(self,now):
-        for k,a in self.accounts.items():
-            if a['stopped'] or not (a['window'] or a['cycleTrades'] or a['pending'] or a['position']):
-                continue
+    def _advance_round(self, a, won):
+        outcome = t121.round_result(a['step'], won, a['gapPending'])
+        if outcome['kind']:
+            self._finish_chain(a, outcome['kind'])
+        a['step'] = outcome['step']
+        if outcome['clearWindow']:
             a['window'] = None
-            if a['pending']:
-                self._no_fill(a,now,'数据中断，取消待执行单')
-            if a['position']:
-                a.update(segmentResetPending=True,gapPending=True)
-            else:
-                a['segmentLossStreak'] = 0
-                self._finish_chain(a,'gap')
-            self._event('DATA_GAP',now,a)
+        # InventoryEngine publishes SETTLED before applying the 11-loss stop.
+
+    def _interrupt(self,now):
+        for a in self.accounts.values():
+            if t121.reset_gap(a, cancel_pending=lambda a=a: self._no_fill(a,now,'数据中断，取消待执行单'),
+                              finish_chain=lambda kind, a=a: self._finish_chain(a,kind)):
+                self._event('DATA_GAP',now,a)
         self.pending.clear()
         self.active = self.held.copy()
 
@@ -164,43 +173,30 @@ class CandleEngine(InventoryEngine):
         if not bars or now < ready:
             return
         self.processed = self.market_id
-        for group,sign in match(bars,self.groups).items():
+        hits = match(bars,self.groups)
+        # Account-independent, including groups blocked by existing positions.
+        self.research_hits = (now, hits)
+        for group,sign in hits.items():
             for k in self.groups[group]['versions']:
                 a, spec = self.accounts[k], self.specs[k]
-                if a['stopped'] or a['position'] or a['pending'] or a['window']:
-                    continue
-                up = (sign>0) == (spec['action']=='顺')
-                h = spec['horizon']
-                a['window'] = dict(side='UP' if up else 'DOWN',targetStartUs=start,
-                                   expiresUs=start+h*ROUND if h else 2**63-1)
-                self.active.add(k)
-                self.dirty.add(k)
+                side = t121.signal_side(sign, spec['action'])
+                if t121.open_window(a, side, spec['horizon'], start):
+                    self.active.add(k)
+                    self.dirty.add(k)
 
     def _decide(self,market,books,now):
         for k in self.active.copy():
             a = self.accounts[k]
-            w = a['window']
-            if not w or a['pending'] or a['position'] or a['stopped'] or a['lastAttempt']==self.market_id:
-                continue
-            side = w['side']
-            budget = str(1 << a['step'])
-            if D(a['cash'])<D(budget):
-                a.update(stopped=True,stopReason='余额不足',window=None)
-                self._finish_chain(a,'stop')
-                self._event('BANKROLL_STOP',now,a)
+            kind, _ = t121.try_entry(a, market, books, now, cached_book_quote=self._execution_quote)
+            if kind == 'BANKROLL_STOP':
+                self._finish_chain(a, 'stop')
+                self._event(kind, now, a)
                 self.active.discard(k)
-                continue
-            book = books.get(side)
-            if not fresh(book,now):
-                continue
-            fill = self._execution_quote(book,budget,CAP)
-            if not fill:
-                continue
-            a['lastAttempt'] = self.market_id
-            a['pending'] = dict(market=market,side=side,budget=budget,cap=str(CAP),decisionUs=now,
-                                decisionVwap=fill['vwap'],dueUs=now+300_000,features=dict(window=w))
-            self.pending.add(k)
-            self.dirty.add(k)
+            elif kind == 'ATTEMPT':
+                if getattr(self, 'moves', None):
+                    self.intent_moves[k] = self.moves.get(a['pending']['side'])
+                self.pending.add(k)
+                self.dirty.add(k)
 
     def tick(self,market,books,feed,labels,now):
         with self.lock:
@@ -214,7 +210,7 @@ class CandleEngine(InventoryEngine):
 
     def _advance(self,market,books,feed,labels,now):
         changed = bool(market and market['marketId']!=self.market_id)
-        gap = now-self.last_tick>10*SECOND or (changed and self.last_end is not None and market['startUs']!=self.last_end)
+        gap = t121.is_gap(self.last_tick, now, changed, self.last_end, market['startUs'] if market else None)
         if gap:
             self._interrupt(now)
         periodic = now//(5*SECOND) != self.last_tick//(5*SECOND)
@@ -250,14 +246,16 @@ class CandleEngine(InventoryEngine):
         activated = False
         if market and (changed or grid!=self.last_grid):
             self.last_grid = grid
+            try:
+                self.moves = self.ask_trail.update(market, books, feed, now)
+            except (ValueError, KeyError, TypeError, ArithmeticError, IndexError):
+                self.moves = {}
             for k in self.active.copy():
                 a = self.accounts[k]
-                if not a['position'] and not a['pending'] and a['window'] and now>=a['window']['expiresUs']:
-                    a['window'] = None
+                if t121.expire_window(a, now):
                     self.active.remove(k)
                     self.dirty.add(k)
-            if (market['startUs']<=now<market['endUs']-60*SECOND and
-                    feed.get('timeSync',{}).get('status')=='synced'):
+            if t121.entry_time(market, now) and feed.get('timeSync',{}).get('status')=='synced':
                 if self.processed!=self.market_id:
                     self._activate(market,now)
                     activated = self.processed==self.market_id

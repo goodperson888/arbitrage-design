@@ -101,6 +101,8 @@ class DashboardServer:
     ) -> None:
         self.state_provider = state_provider
         self.candle_manager = candle_manager
+        from .ladder_lab.service import Lab
+        self.ladder_lab = Lab(Path(data_dir) if data_dir else None, candle_manager)
         self.view_provider = view_provider
         self.health_provider = health_provider
         self.traffic_root = data_root
@@ -172,6 +174,16 @@ class DashboardServer:
                     self._send(b'{"ready":true}', 'application/json')
                     return
                 url = urlsplit(self.path)
+                if url.path == '/api/ladder-lab':
+                    if not self._local_request():
+                        return
+                    try:
+                        args = parse_qs(url.query, max_num_fields=2)
+                        payload = dashboard.ladder_lab.request({k:v[0] for k,v in args.items()})
+                        self._send(json.dumps(payload,allow_nan=False).encode(), 'application/json')
+                    except ValueError as exc:
+                        self._send(json.dumps(dict(error=str(exc))).encode(), 'application/json',400)
+                    return
                 if url.path == '/api/partners/legacy':
                     if self._local_request():
                         ids = {c['source']: [s['id'] for s in c['definitions']] for c in dashboard.partners.configs}
@@ -380,7 +392,8 @@ class DashboardServer:
                             trade_page=int(value("tradePage", "1")), trade_page_size=int(value("tradePageSize", "50")),
                             round_page=int(value("roundPage", "1")), round_page_size=int(value("roundPageSize", "50")),
                             curve_limit=int(value("curveLimit", "400")), display_accounts=display_accounts,
-                            compact=value('compact') == '1', defer=value("async") == "1")
+                            compact=value('compact') == '1', overview=value('overview') == '1',
+                            known_view=value('knownView')[:32], defer=value("async") == "1")
                     except (ValueError, KeyError) as exc:
                         self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
                         return
@@ -441,7 +454,7 @@ class DashboardServer:
                 if data_hub_http.post(self, data_hub):
                     return
                 replay = self.path == '/api/live-comparison/replay'
-                if not replay and self.path not in {"/api/book-audit", "/api/book-audit/cancel", "/api/live-comparison/link", "/api/live-comparison/unlink", '/api/partners/legacy-cache'}:
+                if not replay and self.path not in {"/api/book-audit", "/api/book-audit/cancel", "/api/live-comparison/link", "/api/live-comparison/unlink", '/api/partners/legacy-cache', '/api/ladder-lab'}:
                     self.send_error(404)
                     return
                 try:
@@ -451,17 +464,22 @@ class DashboardServer:
                         self._send(b'{"error":"local replay only"}', 'application/json', 403)
                         return
                     request_label = "实盘对照" if self.path.startswith("/api/live-comparison/") else "校对"
-                    if self.path == '/api/partners/legacy-cache':
+                    if self.path in ('/api/partners/legacy-cache','/api/ladder-lab'):
                         if self.client_address[0] not in ('127.0.0.1', '::1'):
                             self._send(b'{"error":"local access only"}', 'application/json', 403)
                             return
-                        request_label = '旧组合缓存'
+                        request_label = '动量对照' if self.path == '/api/ladder-lab' else '旧组合缓存'
                     if self.headers.get_content_type() != "application/json":
                         raise ValueError(f"{request_label}请求必须为JSON")
                     length = int(self.headers.get("Content-Length", "0"))
                     if not 0 < length <= (4*1024*1024 if replay else 8192):
                         raise ValueError(f"{request_label}请求大小无效")
                     body = json.loads(self.rfile.read(length))
+                    if self.path == '/api/ladder-lab':
+                        incremental = isinstance(body,dict) and body.pop('incremental',False) is True
+                        payload = dashboard.ladder_lab.request(body, run=True, incremental=incremental)
+                        self._send(json.dumps(payload,allow_nan=False).encode(), 'application/json')
+                        return
                     if self.path == '/api/partners/legacy-cache':
                         payload = dashboard.legacy_cache.request(body)
                         self._send(json.dumps(payload, ensure_ascii=False).encode(), 'application/json')
@@ -565,6 +583,7 @@ class DashboardServer:
                 warm_after += 30
 
     def stop(self) -> None:
+        self.ladder_lab.stop()
         self.partners.stop()
         self.data_hub.stop()
         self.live_comparison.stop()
