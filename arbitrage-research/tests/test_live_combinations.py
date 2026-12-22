@@ -492,7 +492,10 @@ def test_concurrent_detail_requests_share_one_calculation(tmp_path, monkeypatch)
     assert len(calls) == 1
 
 
-def test_small_replay_slices_preserve_same_timestamp_settlements_and_source(tmp_path):
+def test_small_replay_slices_preserve_same_timestamp_settlements_and_source(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from arb_research.live import analysis_index
+
     journal = tmp_path / "accounts.ndjson"
     events = []
     expected = CombinationIndex(DEFINITIONS)
@@ -514,6 +517,10 @@ def test_small_replay_slices_preserve_same_timestamp_settlements_and_source(tmp_
         for row in result["rows"]:
             for field in ("pnl", "maxDrawdown", "currentDrawdown", "maxMarketLoss", "markets", "pendingMarkets"):
                 assert row[field] == expected_rows[row["id"]][field]
+    # Compare the complete snapshots at one instant: a slow scheduler can
+    # otherwise advance lastProgressSeconds during the no-op refresh.
+    instant = analysis_index.time.monotonic()
+    monkeypatch.setattr(analysis_index, 'time', SimpleNamespace(monotonic=lambda: instant))
     result = observer.query(pair="A~B")
     assert result["detail"] == expected.detail("martin11", "A", "B")
     observer.refresh()
