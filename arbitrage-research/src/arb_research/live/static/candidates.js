@@ -12,7 +12,7 @@
   let sizing = "fixed";
   let page = 1, pageSize = 30, sourceIndex = 0;
   const UI = window.PaperUI;
-  const routes=['#original','#strategies','#partners','#quality','#live-comparison','#data-hub'];
+  const routes=['#original','#strategies','#funnel','#partners','#quality','#live-comparison','#data-hub'].filter(route=>get('tab-'+route.slice(1)));
   const tabs=routes.map(route=>get('tab-'+route.slice(1)));
   const sources = [get("tab-inventory"), get("tab-candidates"), get("tab-t121")].filter(Boolean);
   function selectTab(index, focus = false, updateHash = true) {

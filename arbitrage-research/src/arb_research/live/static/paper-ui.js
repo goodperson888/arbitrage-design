@@ -244,7 +244,8 @@
     const key = `${source}:${a.id}`;
     const recent = events.filter(e => e.accountId === a.id && ['FILLED','SETTLED'].includes(e.type)).reverse();
     const snapshot = `<div class="paper-preview"><p class="candidate-note">当前账户快照 · 已结算 ${money(a.pnl)} · ${num(a.wins, 0)} 胜 ${num(a.losses, 0)} 负 · 最大回撤 ${num(a.maxDrawdown, 3)}U · 可用 ${num(a.cash, 3)}U</p><div class="paper-live-events">${recentMarkup(recent)}</div></div>`;
-    const tools = (source === 'inventory' && a.rule ? root.LadderLab?.mount(source,a.rule,a.id) || '' : '') +
+    const lab = source === 'inventory' || (/^new-methods-\d{8}-d300$/.test(source) && a.sizing==='martin11');
+    const tools = (lab && a.rule ? root.LadderLab?.mount(source,a.rule,a.id) || '' : '') +
       inspections.map(tool => inspectionMount(tool, source, a.id)).join('');
     return `${snapshot}<section class="paper-account-detail" data-persist-key="${esc(key)}" data-account-source="${esc(source)}" data-account-id="${esc(a.id)}" aria-label="完整纸上账本分析"><p class="paper-detail-error" role="status">正在查询本账户的历史统计…</p><div data-analysis-progress>${root.AnalysisUI?.progressMarkup({}, '本批次历史同步') || ''}</div></section><p hidden data-inspection-check data-persist-key="inspection:${esc(key)}" class="paper-detail-error" role="status"></p>${tools}`;
   }

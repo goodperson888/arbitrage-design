@@ -5,6 +5,7 @@ import json
 import errno
 import os
 import socket
+import sqlite3
 from pathlib import Path
 import threading
 from typing import Any, Callable
@@ -98,11 +99,14 @@ class DashboardServer:
         execution_health_provider=None,
         isolate_analysis=False,
         candle_manager=None,
+        inventory_engine=None,
     ) -> None:
         self.state_provider = state_provider
         self.candle_manager = candle_manager
         from .ladder_lab.service import Lab
         self.ladder_lab = Lab(Path(data_dir) if data_dir else None, candle_manager)
+        from .ladder_lab.funnel import Funnel
+        self.funnel = Funnel(self.ladder_lab, inventory_engine, health_provider)
         self.view_provider = view_provider
         self.health_provider = health_provider
         self.traffic_root = data_root
@@ -174,6 +178,18 @@ class DashboardServer:
                     self._send(b'{"ready":true}', 'application/json')
                     return
                 url = urlsplit(self.path)
+                if url.path == '/api/funnel':
+                    if not self._local_request():
+                        return
+                    try:
+                        args = parse_qs(url.query, max_num_fields=6)
+                        payload = dashboard.funnel.listing({k:v[0] for k,v in args.items()})
+                        self._send(json.dumps(payload,ensure_ascii=False,allow_nan=False).encode(), 'application/json')
+                    except (ValueError,TypeError) as exc:
+                        self._send(json.dumps(dict(error=str(exc))).encode(), 'application/json',400)
+                    except (OSError,sqlite3.Error):
+                        self._send(json.dumps(dict(error='漏斗配置暂不可读，请检查数据目录')).encode(), 'application/json',503)
+                    return
                 if url.path == '/api/ladder-lab':
                     if not self._local_request():
                         return
@@ -454,7 +470,7 @@ class DashboardServer:
                 if data_hub_http.post(self, data_hub):
                     return
                 replay = self.path == '/api/live-comparison/replay'
-                if not replay and self.path not in {"/api/book-audit", "/api/book-audit/cancel", "/api/live-comparison/link", "/api/live-comparison/unlink", '/api/partners/legacy-cache', '/api/ladder-lab'}:
+                if not replay and self.path not in {"/api/book-audit", "/api/book-audit/cancel", "/api/live-comparison/link", "/api/live-comparison/unlink", '/api/partners/legacy-cache', '/api/ladder-lab', '/api/funnel'}:
                     self.send_error(404)
                     return
                 try:
@@ -464,7 +480,7 @@ class DashboardServer:
                         self._send(b'{"error":"local replay only"}', 'application/json', 403)
                         return
                     request_label = "实盘对照" if self.path.startswith("/api/live-comparison/") else "校对"
-                    if self.path in ('/api/partners/legacy-cache','/api/ladder-lab'):
+                    if self.path in ('/api/partners/legacy-cache','/api/ladder-lab','/api/funnel'):
                         if self.client_address[0] not in ('127.0.0.1', '::1'):
                             self._send(b'{"error":"local access only"}', 'application/json', 403)
                             return
@@ -475,6 +491,13 @@ class DashboardServer:
                     if not 0 < length <= (4*1024*1024 if replay else 8192):
                         raise ValueError(f"{request_label}请求大小无效")
                     body = json.loads(self.rfile.read(length))
+                    if self.path == '/api/funnel':
+                        try:
+                            payload = dashboard.funnel.change(body)
+                            self._send(json.dumps(payload).encode(), 'application/json')
+                        except (OSError,sqlite3.Error):
+                            self._send(json.dumps(dict(error='漏斗配置保存失败，请检查数据目录')).encode(), 'application/json',503)
+                        return
                     if self.path == '/api/ladder-lab':
                         incremental = isinstance(body,dict) and body.pop('incremental',False) is True
                         payload = dashboard.ladder_lab.request(body, run=True, incremental=incremental)
@@ -568,6 +591,7 @@ class DashboardServer:
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
             self._thread.start()
         quality.start(lazy=True)
+        self.funnel.start()
         comparison.start()
         if self.account_process:
             self.account_process.start()
@@ -583,6 +607,7 @@ class DashboardServer:
                 warm_after += 30
 
     def stop(self) -> None:
+        self.funnel.stop()
         self.ladder_lab.stop()
         self.partners.stop()
         self.data_hub.stop()

@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="/monitor.css">
     <link rel="stylesheet" href="/research.css">
     <link rel="stylesheet" href="/data-hub.css">
+    <link rel="stylesheet" href="/funnel.css">
     <script src="/vendor/echarts-5.6.0.min.js" defer></script>
     <script src="/analysis-ui.js" defer></script>
     <script src="/paper-ui.js" defer></script>
@@ -22,6 +23,7 @@
     <script src="/candidates.js" defer></script>
     <script src="/inventory.js" defer></script>
     <script src="/t121.js" defer></script>
+    <script src="/funnel.js" defer></script>
     <script src="/partners.js" defer></script>
     <script src="/live-comparison.js" defer></script>
     <script src="/data-hub.js" defer></script>
@@ -77,6 +79,7 @@
       <nav class="monitor-tabs" role="tablist" aria-label="纸上研究主导航">
         <button id="tab-original" role="tab" aria-selected="true" aria-controls="panel-original" type="button">实时监控</button>
         <button id="tab-strategies" role="tab" aria-selected="false" aria-controls="panel-strategies" tabindex="-1" type="button">策略观察</button>
+        <button id="tab-funnel" role="tab" aria-selected="false" aria-controls="panel-funnel" tabindex="-1" type="button">策略漏斗</button>
         <button id="tab-partners" role="tab" aria-selected="false" aria-controls="panel-partners" tabindex="-1" type="button">组合研究</button>
         <button id="tab-quality" role="tab" aria-selected="false" aria-controls="panel-quality" tabindex="-1" type="button">数据校验</button>
         <button id="tab-live-comparison" role="tab" aria-selected="false" aria-controls="panel-live-comparison" tabindex="-1" type="button">实盘对照</button>
@@ -406,6 +409,41 @@
           <p id="inventory-version"></p>
         </details>
       </section>
+      </section>
+      <section id="panel-funnel" class="monitor-pane" role="tabpanel" aria-labelledby="tab-funnel" hidden>
+        <section class="panel">
+          <div class="panel-heading compact"><h2>策略漏斗</h2><button id="fn-refresh">刷新摘要</button></div>
+          <p class="candidate-note">只看 11 档账户 · 原候选、爆量与锥形、新方法 300ms 主批次。按版本计数，表格合并同组版本。仅研究，不改变下单。</p>
+          <div id="fn-steps" aria-label="按筛选阶段查看"></div>
+          <p id="fn-status" role="status">打开后读取账户摘要</p>
+          <details id="fn-config"><summary>筛选规则与后台计算</summary>
+            <form id="fn-rules">
+              <label>最低已结笔数<input name="minTrades" type="number" min="1" max="10000000" required></label>
+              <label>最大累计连亏<input name="maxStreak" type="number" min="0" max="10" required></label>
+              <label>最少观察天数<input name="minDays" type="number" min="0" max="36500" required></label>
+              <label>最高成交档位<input name="maxLevel" type="number" min="1" max="11" required></label>
+              <label>最大回撤 U<input name="maxDrawdown" type="number" min="0" step="any" placeholder="不限"></label>
+              <label>最低截至净额 U<input name="minPnl" type="number" step="any" placeholder="不限"></label>
+              <label>自动研究组数<input name="slots" type="number" min="1" max="12" required></label>
+              <label><input name="positiveRounds" type="checkbox">重置净额 &gt; 0</label>
+              <label><input name="automatic" type="checkbox">后台自动研究</label>
+              <button type="submit" class="fn-primary">保存并重新筛选</button>
+            </form>
+            <p class="candidate-note">全机共用。累计连亏可跨断档；实际打穿单独归档。按截至净额 ÷ (1U + 最大回撤) 排序，每组取一个优先版本。新方法只计 300ms 基准，动量对照从新版采样起算。暂停后当前小批次会完成，不影响纸上交易。</p>
+          </details>
+        </section>
+        <section class="panel">
+          <div id="fn-pools" class="fn-tools" aria-label="观察池"></div>
+          <div class="fn-tools">
+            <label>搜索 <input id="fn-search" type="search" placeholder="名称或编号"></label>
+            <label>排序 <select id="fn-sort"><option value="score">收益回撤比优先</option><option value="trades">已结笔数多</option><option value="completed">重置净额高</option><option value="pnl">截至净额高</option><option value="drawdown">回撤低</option><option value="streak">连亏少</option><option value="level">成交档位低</option><option value="per100">每百笔收益高</option></select></label>
+            <span id="fn-total"></span>
+          </div>
+          <p id="fn-message" role="alert"></p>
+          <div id="fn-table" class="table-scroll" tabindex="0" aria-label="漏斗版本明细"></div>
+          <p class="candidate-note">5秒动量净额差 = 首档起卖一上涨至少 0.01 的截至净额 − 仅剔除缺测的截至净额。箭头为两组已结笔数，按已回放进度计算。空白表示未读取或样本不足。</p>
+          <form id="fn-pages" class="fn-tools"><button type="button" id="fn-prev">上一页</button><label>第 <input type="number" id="fn-page" min="1" required> 页</label><span id="fn-max"></span><button>跳转</button><button type="button" id="fn-next">下一页</button></form>
+        </section>
       </section>
       <section id="panel-partners" class="monitor-pane" role="tabpanel" aria-labelledby="tab-partners" hidden>
         <article class="panel">

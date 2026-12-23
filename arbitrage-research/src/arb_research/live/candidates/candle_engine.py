@@ -96,6 +96,9 @@ class CandleEngine(InventoryEngine):
         row['detailRevision'] = self.revision
         n = a['wins']+a['losses']
         row.update(pnl=float(a['pnl']),maxDrawdown=float(a['maxDrawdown']),settledTrades=n,
+                   completedPnl=a['completedPnl'], completedRounds=a['completedRounds'],
+                   maxBudget=a['maxBudget'], highFills=sum(a['levels'][7:]),
+                   negativeWinCycles=a['negativeWinCycles'], gapRounds=a['gapRounds'],
                    roiPct=float(a['pnl'])/20.47, maxDrawdownPct=float(a['maxDrawdown'])/20.47,
                    failures=a['capLossCycles'], balanceStatus='failure_stopped' if a.get('failureStopped') else
                    'insufficient_balance' if a['stopped'] else 'active',

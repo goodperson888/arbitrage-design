@@ -5,6 +5,8 @@ from ...portable_strategy import t121
 from ...portable_strategy.liquidity import SECOND, FEE, book_allowed, buy_budget, fresh, price_cap
 from ...portable_strategy.signals import trigger
 from ..candidates.inventory import InventoryEngine
+from ..candidates.new_methods_features import fresh as method_fresh
+from .methods import RESPONSES
 
 STANDARD = [2**n for n in range(11)]
 PLANS = {'标准翻倍': STANDARD, '重复1': [1]+STANDARD[:-1],
@@ -52,10 +54,13 @@ class Path(InventoryEngine):
     account_namespace = 'lab'
     stop_after_failure = True
 
-    def __init__(self, spec, plan, seconds=0, start=1, saved=None):
+    def __init__(self, spec, plan, seconds=0, start=1, response=None, saved=None):
         self.specs = {spec['id']: spec}
         self.plan, self.seconds, self.start = plan, seconds, start
-        self.baseline = plan == BASE and not seconds
+        self.response = response
+        self.baseline = plan == BASE and not seconds and response is None
+        self.method = spec.get('mode') == 'NEW'
+        self.sequence = spec.get('family') == 'T092'
         self.candle = 'group' in spec and 'signal' in spec
         self.a = saved or self._new_account(spec, 'martin11', 0)
         if not saved:
@@ -104,6 +109,8 @@ class Path(InventoryEngine):
             self._gap(t)
         if changed:
             a['attempted'] = []
+            if self.method:
+                a.pop('methodSignal', None)
         if a['position']:
             self.labels = labels
             self._settle(a, t)
@@ -114,15 +121,46 @@ class Path(InventoryEngine):
                 self._no_fill(a, t, '末60秒')
             elif t >= a['pending']['dueUs']:
                 sync = {'status':'synced' if frame['synced'] else 'unknown'}
-                if self.baseline:
-                    self._capacity(frame, spec)
-                self._execute(a, m, frame['books'], {'timeSync':sync}, t)
+                if self.method and (t >= a['pending']['market']['endUs']-60*SECOND or
+                                    not method_fresh(frame['books'].get(a['pending']['side']), t)):
+                    self._no_fill(a,t,'新方法执行盘口无效或已到末60秒')
+                else:
+                    if self.baseline:
+                        self._capacity(frame, spec)
+                    self._execute(a, m, frame['books'], {'timeSync':sync}, t)
                 if a['position'] and self.plan == '能回本才重复4' and a['step'] == 3:
                     a['repeated'] = D(a['position']['budget']) == 4
         if not frame['grid'] or not m or not frame['synced']:
             return
         remaining = (m['endUs']-t)/SECOND
-        if self.candle:
+        if self.method:
+            if remaining <= 60:
+                return
+            if signal:
+                cp = frame['methodEvent']['at']
+                # The actual account's current balance/position is not evidence
+                # for eligibility on another path. Check each path at signal time.
+                if (a['position'] or a['pending'] or a['availableUs'] > cp
+                        or a.get('methodSignal') or not cp <= t < cp+SECOND):
+                    return
+                a['methodSignal'] = signal
+            if not self.sequence and not signal:
+                return
+            if not a.get('methodSignal'):
+                return
+            side, raw_cap, reaction = a['methodSignal']
+            cap = D(raw_cap)
+            decision = frame if self.sequence else frame['methodEvent']
+            t = t if self.sequence else decision['at']
+            remaining = (m['endUs']-t)/SECOND
+            if m['marketId'] in a['attempted']:
+                return
+            if not self.sequence:
+                a['attempted'].append(m['marketId'])
+            book = decision['books'].get(side)
+            if not method_fresh(book,t):
+                return
+        elif self.candle:
             t121.expire_window(a, t)
             if not t121.entry_time(m, t):
                 return
@@ -130,37 +168,47 @@ class Path(InventoryEngine):
             return
         else:
             t121.expire_window(a, t)
-        if signal and a['seenTrigger'] != m['marketId']:
+        if not self.method and signal and a['seenTrigger'] != m['marketId']:
             a['seenTrigger'] = m['marketId']
             t121.open_window(a, signal, spec.get('horizon', 1), m['startUs'])
         if a['position'] or a['pending'] or t < a['availableUs']:
             return
-        side = a['window']['side'] if a['window'] else probes
-        if not side or side in a['attempted']:
-            return
+        if not self.method:
+            side = a['window']['side'] if a['window'] else probes
+            if not side or side in a['attempted']:
+                return
+            decision = frame
+            book = frame['books'].get(side)
+            cap = t121.CAP if self.candle else price_cap(spec)
         if self.plan != '动态回本' and self.plan != '能回本才重复4' and D(a['cash']) < PLANS[self.plan][a['step']]:
             self._finish_chain(a, 'stop')
             a.update(stopped=True, stopReason='余额不足')
             return
-        book = frame['books'].get(side)
-        cap = t121.CAP if self.candle else price_cap(spec)
-        if side not in quotes:
-            quotes[side] = book_allowed({'askMin':0, 'strictCap':True} if self.candle else spec, book, t)
-        if not quotes[side]:
-            return
+        if not self.method:
+            if side not in quotes:
+                quotes[side] = book_allowed({'askMin':0, 'strictCap':True} if self.candle else spec, book, t)
+            if not quotes[side]:
+                return
         def quote(budget):
             key = (side, budget)
             if key not in quotes:
                 quotes[key] = buy_budget(book['asks'], budget, cap)
             return quotes[key]
-        if not self.candle and not quote(D(1)):
+        if not self.candle and not self.method and not quote(D(1)):
             return
         amount = self._size(book['asks'], cap)
         fill = quote(amount) if amount else None
-        if self.candle and not fill:
-            return  # T121 waits for current-size depth, not the initial 1U probe.
-        a['attempted'].append(side)
-        moves = frame.get('moves', {}).get(side, {})
+        if (self.candle or self.sequence) and not fill:
+            return  # Both wait for current-size depth, not the initial 1U probe.
+        if self.sequence:
+            a['attempted'].append(m['marketId'])
+        elif not self.method:
+            a['attempted'].append(side)
+        if self.response is not None and reaction != self.response:
+            a['filtered'] += 1
+            a['missing'] += int(reaction is None)
+            return
+        moves = decision.get('moves', {}).get(side, {})
         if self.seconds and a['step']+1 >= self.start:
             delta = moves.get(f'delta{self.seconds}')
             if delta is None or (self.start and delta < 100):
@@ -172,7 +220,7 @@ class Path(InventoryEngine):
             a.update(stopped=True, stopReason='单笔超限' if amount > 1024 else '余额不足')
             return
         if self.baseline:
-            a['tags'] = list(group_keys(book, moves, side, remaining, a['step']+1))
+            a['tags'] = list(group_keys(book, moves, side, remaining, a['step']+1)) if book.get('asks') else []
             for key in a['tags']:
                 a['groups'].setdefault(key, [0,0,0,0,'0'])[0] += 1
             meta = frame.get('terms') or {}
@@ -205,28 +253,62 @@ class Path(InventoryEngine):
                   'failurePnl stopPnl cyclePnl pnl maxDrawdown maxLossStreak maxSegmentLossStreak '
                   'stopReason maxBudget filtered missing intents resizes byOutcome fees').split()
         label = f'{self.seconds}秒正向 · 第{self.start}档起' if self.start else f'{self.seconds}秒 · 仅剔除缺测'
-        return dict(name=self.plan if not self.seconds else label,
+        name = self.plan if not self.seconds else label
+        if self.response is not None:
+            name = '现货响应 · '+RESPONSES[self.response]
+        return dict(name=name,
                     open=bool(a['pending'] or a['position']), **{k:a.get(k) for k in fields})
 
 
 class Replay:
-    def __init__(self, spec, source, fingerprint, saved=None):
+    def __init__(self, spec, source, fingerprint, saved=None, *, forward=None):
         self.spec, self.source, self.fingerprint = spec, source, fingerprint
         self.window = spec.get('mode') in ('window', 'engulfing')
         self.state = saved or dict(market=None, labels={}, first=None, last=None, gaps=0,
                                    grids=0, missed=0, activations=0, fired=False, accounts=[])
         # start=0 is the completeness control, never a positive-momentum filter.
         policies = [(plan,0,1) for plan in PLANS] + [(BASE,s,n) for s in (1,3,5) for n in (0,1,5,8)]
+        if source == 'methods' and spec['family'] == 'T094':
+            policies += [(BASE,0,1,i) for i in range(len(RESPONSES))]
+        self.forward = forward
+        if forward:
+            # Freeze one path against a fresh standard account; never inherit a ladder.
+            policies = [policies[i] for i in dict.fromkeys((0, forward['policy']))]
         self.paths = [Path(spec,*p,saved=self.state['accounts'][i] if saved else None)
                       for i,p in enumerate(policies)]
         self.state['accounts'] = [p.a for p in self.paths]
+        self.method_active = self._method_active() if source == 'methods' else False
+
+    def _method_active(self):
+        # A fixed checkpoint cannot re-enter. Only outstanding fills and T092
+        # waiting for enough depth need subsequent ticks between signal events.
+        return any(a['pending'] or (self.spec['family']=='T092' and a.get('methodSignal')
+                   and not a['attempted'] and not a['stopped']) for a in self.state['accounts'])
 
     def block(self, rows):
         five = {}
         state = self.state
         for r in rows:
-            if r[self.source] != self.fingerprint:
+            five = r.get('five', five)
+            if self.forward and state['first'] is None:
+                # The first block can include buffered pre-freeze observations.
+                if not r['m'] or r['m']['startUs'] <= self.forward['at'] or r['t'] < r['m']['startUs']:
+                    continue
+            if self.source == 'methods' and not r.get('methods'):
+                # Do not lose official settlements during an interruption. Invalidate
+                # open intents and never carry a frozen sequence across missing evidence.
+                if state['last'] is None:
+                    continue
+                first_missing = not state.get('interrupted')
+                state['interrupted'] = True
+                if first_missing:
+                    for path in self.paths:
+                        path.a.pop('methodSignal', None)
+                r = dict(r, grid=False, gap=first_missing, synced=False)
+            elif r.get(self.source) != self.fingerprint:
                 raise ValueError('采样期间规则版本变化或未启用该批次，不能混用不同版本')
+            elif self.source == 'methods':
+                state['interrupted'] = False
             m, t = r['m'], r['t']
             prev = state['market']
             changed = m and (not prev or prev['marketId'] != m['marketId'])
@@ -241,10 +323,13 @@ class Replay:
             state['missed'] = max(state['missed'], r['missed'])
             if r['labels']:
                 state['labels'].update(r['labels'])
-            five = r.get('five', five)
             side = probe = None
             if r['grid'] and m and r['synced']:
-                if self.source == 'candle':
+                if self.source == 'methods':
+                    side = r.get('methodEvent',{}).get('signals',{}).get(self.spec['id'])
+                    if side:
+                        state['activations'] += 1
+                elif self.source == 'candle':
                     if r.get('hits') is not None:
                         state['activations'] += 1
                         sign = r['hits'].get(self.spec['group'])
@@ -258,11 +343,17 @@ class Replay:
                             state['fired'] = True
                 else:
                     probe = next((s for key,s,ok in r.get('probes',[]) if key == self.spec['id'] and ok),None)
+            if self.source == 'methods':
+                if not (side or gap or changed or state['labels'] or self.method_active):
+                    continue
+            elif not (r['grid'] or gap or r['labels'] or any(p.a['pending'] for p in self.paths)):
+                continue
             quotes = {}
-            if r['grid'] or gap or r['labels'] or any(p.a['pending'] for p in self.paths):
-                for path in self.paths:
-                    path.apply(r, self.spec, side, probe, state['labels'], gap, changed, quotes)
-            if r['labels']:
+            for path in self.paths:
+                path.apply(r, self.spec, side, probe, state['labels'], gap, changed, quotes)
+            if self.source == 'methods':
+                self.method_active = self._method_active()
+            if r['labels'] or (self.source=='methods' and state['labels']):
                 held = {p.a['position']['market']['marketId'] for p in self.paths if p.a['position']}
                 state['labels'] = {k:v for k,v in state['labels'].items() if k in held}
 

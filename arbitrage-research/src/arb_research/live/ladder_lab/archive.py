@@ -8,6 +8,7 @@ from queue import Empty, Queue
 from uuid import uuid4
 
 from ...portable_strategy.liquidity import SECOND
+from .methods import MethodCapture
 
 LIMIT = 512 * 1024**2
 FOLDER = 'research_evidence_v1'
@@ -35,8 +36,10 @@ def compact(book, diagnostic):
 
 
 class Archive:
-    def __init__(self, directory):
+    def __init__(self, directory, manager=None):
         self.path = directory / FOLDER / DB
+        self.methods = MethodCapture(manager)
+        self.method_digest = None
         self.queue = Queue(maxsize=128)
         self.due, self.grid, self.last = [], None, None
         self.dropped = 0
@@ -78,6 +81,18 @@ class Archive:
                                    for key,p in inventory.probes.items() if p['atUs'] == now],
                            hits=hits if at == now else None, five=data.get('five', {}),
                            terms=feed.get('executionMetadata'))
+            try:
+                due = self.methods.record(row)
+            except Exception:
+                # Keep the shared paper evidence intact; isolate this family's gap.
+                self.methods.key = None
+                row.pop('methodEvent', None)
+                row['methods'] = due = None
+            if due is not None and due not in self.due:
+                # The actual decision clock can precede this tick. Execution is always
+                # on a subsequent tick, including when the decision arrived late.
+                self.due.append(due)
+                self.due.sort()
             self.queue.put_nowait(row)
         except Exception:
             # Missing frames must never silently turn into hypothetical fills.
@@ -102,6 +117,7 @@ class Archive:
                         last_us INTEGER, grids INTEGER, missed INTEGER, payload BLOB);
                     CREATE TABLE IF NOT EXISTS info(id INTEGER PRIMARY KEY, uid TEXT, correction INTEGER DEFAULT 0);
                     CREATE TABLE IF NOT EXISTS outcomes(market TEXT PRIMARY KEY, winner TEXT, received INTEGER);
+                    CREATE TABLE IF NOT EXISTS method_start(digest TEXT PRIMARY KEY, first_block INTEGER);
                 ''')
                 db.execute('INSERT OR IGNORE INTO info(id,uid) VALUES(1,?)', (uuid4().hex,))
                 db.commit()
@@ -144,7 +160,11 @@ class Archive:
                     db.execute('INSERT OR REPLACE INTO outcomes VALUES(?,?,?)',
                                (key, label['winner'], label['receivedUs']))
             packed = encode(rows)
-            db.execute('INSERT INTO blocks(first_us,last_us,grids,missed,payload) VALUES(?,?,?,?,?)',
+            block = db.execute('INSERT INTO blocks(first_us,last_us,grids,missed,payload) VALUES(?,?,?,?,?)',
                        (rows[0]['t'], rows[-1]['t'], sum(r['grid'] for r in rows), rows[-1]['missed'], packed))
+            digest = next((r['methods'] for r in rows if r.get('methods')), None)
+            if digest and digest != self.method_digest:
+                db.execute('INSERT OR IGNORE INTO method_start VALUES(?,?)', (digest, block.lastrowid))
+                self.method_digest = digest
         self.payload_bytes += len(packed)
         self.last_flush = rows[-1]['t']

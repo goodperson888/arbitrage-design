@@ -510,7 +510,7 @@ class ResearchPaperMonitor:
                         self.execution_diagnostics_error = f'执行诊断暂不可用：{type(exc).__name__}'
                     try:
                         from .ladder_lab.archive import Archive
-                        self.ladder_archive = Archive(config.data_dir)
+                        self.ladder_archive = Archive(config.data_dir, self.paper_batches)
                         self.paper_batches.ladder_archive = self.ladder_archive
                     except Exception as exc:
                         self._record_health('WARNING', f'研究采样未启动：{type(exc).__name__}')

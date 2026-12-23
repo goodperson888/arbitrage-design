@@ -106,6 +106,7 @@ async def run(args: argparse.Namespace) -> None:
             audit_reports_dir=args.audit_reports_dir,
             view_provider=monitor.get_state,
             candle_manager=monitor.paper_batches,
+            inventory_engine=getattr(monitor, 'inventory_engine', None),
             health_provider=monitor.get_health,
             execution_health_provider=monitor.get_execution_health,
             isolate_analysis=True,

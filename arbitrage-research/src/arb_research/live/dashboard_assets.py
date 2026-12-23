@@ -7,7 +7,7 @@ _ASSETS = frozenset({
     'index.html', 'monitor.css', 'monitor.js', 'analysis-ui.js', 'state-poller.js', 'traffic.js',
     'candidates.js', 'inventory.js', 'research.css', 'inventory-rules.js', 'paper-ui.js',
     'data-quality.js', 'live-comparison.js', 'execution-diagnostics.js', 'paper-entries.js',
-    'data-hub.js', 'data-hub.css', 't121.js', 'partners.js', 'ladder-lab.js',
+    'data-hub.js', 'data-hub.css', 't121.js', 'partners.js', 'ladder-lab.js', 'funnel.js', 'funnel.css',
     'vendor/echarts-5.6.0.min.js', 'vendor/echarts-LICENSE.txt',
 })
 _TYPES = {
