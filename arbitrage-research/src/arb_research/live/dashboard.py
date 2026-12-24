@@ -470,13 +470,13 @@ class DashboardServer:
                 if data_hub_http.post(self, data_hub):
                     return
                 replay = self.path == '/api/live-comparison/replay'
-                if not replay and self.path not in {"/api/book-audit", "/api/book-audit/cancel", "/api/live-comparison/link", "/api/live-comparison/unlink", '/api/partners/legacy-cache', '/api/ladder-lab', '/api/funnel'}:
+                if not replay and self.path not in {"/api/book-audit", "/api/book-audit/cancel", "/api/live-comparison/link", "/api/live-comparison/unlink", "/api/live-comparison/export", '/api/partners/legacy-cache', '/api/ladder-lab', '/api/funnel'}:
                     self.send_error(404)
                     return
                 try:
                     if not self._local_request():
                         return
-                    if replay and self.client_address[0] not in ('127.0.0.1', '::1'):
+                    if (replay or self.path == "/api/live-comparison/export") and self.client_address[0] not in ('127.0.0.1', '::1'):
                         self._send(b'{"error":"local replay only"}', 'application/json', 403)
                         return
                     request_label = "实盘对照" if self.path.startswith("/api/live-comparison/") else "校对"
@@ -511,6 +511,20 @@ class DashboardServer:
                         if replay:
                             from .reconciliation.history import exported
                             payload = exported(comparison.data_dir, body)
+                        elif self.path.endswith("/export"):
+                            if not isinstance(body, dict) or set(body) - {'instanceId', 'from', 'to', 'status', 'ids'}:
+                                raise ValueError('诊断导出仅接受实例、日期、状态及场次ID')
+                            ids = body.get('ids', [])
+                            if not isinstance(ids, list):
+                                raise ValueError('场次ID必须为数组')
+                            payload, filename = comparison.export(instance_id=body.get('instanceId', ''),
+                                date_from=body.get('from', ''), date_to=body.get('to', ''),
+                                status=body.get('status', ''), ids=ids)
+                            raw = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
+                            self._send(raw, 'application/json; charset=utf-8', headers={
+                                'Content-Disposition': f'attachment; filename="{filename}"',
+                            })
+                            return
                         elif self.path.endswith("/link"):
                             if not isinstance(body, dict) or set(body) != {"path"} or not isinstance(body["path"], str):
                                 raise ValueError("连接实盘日志仅接受本机数据目录path")

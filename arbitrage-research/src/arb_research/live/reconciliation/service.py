@@ -10,7 +10,7 @@ from pathlib import Path
 import threading
 import time
 
-from .matcher import LABELS, compare, number, _rejections
+from .matcher import DETAIL_LABELS, LABELS, compare, number, _rejections
 from .history import DecisionHistory
 from .sources import PaperJournalReader, read_v2, resolve_v2_path
 
@@ -39,7 +39,8 @@ def _summary(rows):
     counts = dict(total=len(rows), matched=0, paperOnly=0, liveOnly=0, ambiguous=0, pending=0,
                   accountMismatch=0, insufficientEvidence=0, comparable=0, settledComparable=0,
                   paperPnl=None, livePnl=None, pnlDelta=None,
-                  paperSettledTotal=0, liveSettledTotal=0, paperAllSettledPnl=None, liveAllSettledPnl=None)
+                  paperSettledTotal=0, liveSettledTotal=0, paperAllSettledPnl=None, liveAllSettledPnl=None,
+                  statusDetails={})
     names = dict(matched="matched", paper_only="paperOnly", live_only="liveOnly", ambiguous="ambiguous",
                  pending="pending", account_mismatch="accountMismatch", insufficient_evidence="insufficientEvidence")
     paired_p, paired_l, all_p, all_l = [], [], [], []
@@ -47,6 +48,8 @@ def _summary(rows):
     seen_pairs = set()
     for row in rows:
         counts[names[row["status"]]] += 1
+        for detail in row.get("match", {}).get("classifications", ()):
+            counts["statusDetails"][detail] = counts["statusDetails"].get(detail, 0) + 1
         counts["comparable"] += int(row["match"]["executionComparable"])
         if row["match"]["settledComparable"]:
             pair = (row["paper"].get("recordId"), row["live"].get("recordId"))
@@ -76,6 +79,7 @@ class LiveComparisonObserver:
         self.directory = self.data_dir / "comparison" if self.data_dir is not None else None
         self.paper_journals = {str(key): Path(value) for key, value in (paper_journals or {}).items()}
         self.lock = threading.RLock()
+        self.export_lock = threading.Lock()
         self.refresh_lock = threading.Lock()
         self.closed = threading.Event()
         self.thread = None
@@ -236,30 +240,77 @@ class LiveComparisonObserver:
         finally:
             self.refresh_lock.release()
 
-    def query(self, *, instance_id="", date_from="", date_to="", status="", page=1, page_size=30):
+    def _selected_rows(self, *, instance_id="", date_from="", date_to="", status=""):
         if not all(isinstance(value, str) and len(value) <= 256 for value in (instance_id, date_from, date_to, status)):
             raise ValueError("筛选条件无效")
-        if status and status not in LABELS:
+        if status and status not in LABELS and status not in DETAIL_LABELS:
             raise ValueError("未知的比较状态")
-        if type(page) is not int or page < 1 or type(page_size) is not int or not 1 <= page_size <= 100:
-            raise ValueError("页码须大于零，每页1至100条")
         lower, upper = _range(date_from), _range(date_to, end=True)
         if lower is not None and upper is not None and (upper <= lower or upper - lower > 366 * 86400 * 1_000_000):
             raise ValueError("请选择不超过366天的连续日期范围")
+        if instance_id and not any(instance["instanceId"] == instance_id for instance in self.instances):
+            raise ValueError("所选实盘实例不存在")
+        rows = self.rows
+        selected = []
+        for row in rows:
+            if instance_id and instance_id not in row.get("instanceIds", []):
+                continue
+            if status and status not in {row["status"], row.get("statusDetail"), *(row.get("match", {}).get("classifications") or ())}:
+                continue
+            at = (row.get("paper") or row.get("live") or {}).get("decisionUs") or row.get("startUs")
+            if (lower is not None or upper is not None) and (at is None or (lower is not None and at < lower) or (upper is not None and at >= upper)):
+                continue
+            selected.append(row)
+        return selected, lower, upper
+
+    def export(self, *, instance_id="", date_from="", date_to="", status="", ids=()):
+        """Return a bounded, redacted diagnostic bundle without the 24-round UI cap."""
+        from .diagnostic_export import build
+
+        if not isinstance(ids, (list, tuple)) or len(ids) > 288 or any(
+                not isinstance(value, str) or not 1 <= len(value) <= 128 for value in ids):
+            raise ValueError("导出场次选择无效，最多288场")
         with self.lock:
-            rows, instances, meta, path = self.rows, self.instances, deepcopy(self.meta), self.path
-            if instance_id and not any(instance["instanceId"] == instance_id for instance in instances):
-                raise ValueError("所选实盘实例不存在")
-            selected = []
-            for row in rows:
-                if instance_id and instance_id not in row.get("instanceIds", []):
-                    continue
-                if status and row["status"] != status:
-                    continue
-                at = (row.get("paper") or row.get("live") or {}).get("decisionUs") or row.get("startUs")
-                if (lower is not None or upper is not None) and (at is None or (lower is not None and at < lower) or (upper is not None and at >= upper)):
-                    continue
-                selected.append(row)
+            if not self.path or self.meta['status'] not in ('ready', 'incomplete'):
+                raise ValueError('请先关联并刷新实盘对照')
+            selected, _, _ = self._selected_rows(instance_id=instance_id, date_from=date_from,
+                                                  date_to=date_to, status=status)
+            if ids:
+                wanted = set(ids)
+                selected = [row for row in selected if row['id'] in wanted]
+                if len(selected) != len(wanted) or {row['id'] for row in selected} != wanted:
+                    raise ValueError('所选记录已变化或不唯一，请刷新后重选')
+            if not 1 <= len(selected) <= 288:
+                raise ValueError('请选择1至288条记录，请调整日期或实例范围')
+            path, instances, generation = self.path, self.instances, self.generation
+            refreshed = self.meta['refreshedAtUs']
+        if not self.export_lock.acquire(blocking=False):
+            raise ValueError('正在导出，请稍后重试')
+        try:
+            records = build(path, self.data_dir, selected, instances)
+        finally:
+            self.export_lock.release()
+        with self.lock:
+            if generation != self.generation:
+                raise ValueError('关联已改变，请刷新后重选')
+        starts = [item.get('startUs') for item in selected if item.get('startUs')]
+        label = datetime.fromtimestamp((min(starts) if starts else time.time_ns() // 1000) / 1e6,
+                                       BEIJING).strftime('%Y%m%d-%H%M')
+        if len(selected) > 1:
+            label += '-batch'
+        return dict(schemaVersion=1, application='arbitrage-research-paper-live-comparison',
+                    exportedAtUs=time.time_ns() // 1000, comparisonAtUs=refreshed, timezone='Asia/Shanghai',
+                    filters=dict(instanceScope='selected' if instance_id else 'all', **{'from': date_from, 'to': date_to},
+                                 status=status, selectedCount=len(records)), records=records,
+                    boundary='独立运行的候选关联，不代表同源决策或纯滑点；缺测不等于未触发，预检不代表提交。step从0起，level从1起。'), f'paper-live-comparison-{label}.json'
+
+    def query(self, *, instance_id="", date_from="", date_to="", status="", page=1, page_size=30):
+        if type(page) is not int or page < 1 or type(page_size) is not int or not 1 <= page_size <= 100:
+            raise ValueError("页码须大于零，每页1至100条")
+        with self.lock:
+            instances, meta, path = self.instances, deepcopy(self.meta), self.path
+            selected, lower, upper = self._selected_rows(instance_id=instance_id, date_from=date_from,
+                                                          date_to=date_to, status=status)
             total = len(selected)
             rounds = [r for r in self.rounds if (not instance_id or instance_id == r['instanceId'])
                       and (lower is None or lower <= r['startUs']) and (upper is None or r['startUs'] < upper)]

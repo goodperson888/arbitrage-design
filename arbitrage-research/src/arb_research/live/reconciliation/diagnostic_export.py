@@ -1,0 +1,216 @@
+"""Local, on-demand paper/live evidence. Never serialize raw source dictionaries."""
+from collections import defaultdict
+import json
+import math
+import re
+import sqlite3
+import time
+import zlib
+
+from .history import DecisionHistory, diagnostics_path
+from .matcher import DETAIL_LABELS, LABELS
+from .replay import PHASES, ROUND, SECOND, SIDES, paper_slot
+from .sources import MAX_BODY, ScanLimit, _decode, resolve_v2_path
+
+
+_STATUS = (*LABELS, 'settled', 'partial_filled', 'filled', 'pending', 'canceled', 'unknown',
+           'rejected', 'idle', 'anomaly', 'no_fill', 'blocked')
+_STATES = ('missing', 'stale', 'empty', 'below_min', 'above_cap', 'in_range')
+_BLOCKS = ('盘口缺失', '盘口时间戳缺失', '盘口来源超过2秒', '盘口接收超过2秒', '盘口时间超前',
+           '有效卖盘缺失', '卖一低于下限', '卖一超出上限', '限价内深度未通过1U检查',
+           '校时未就绪或已过期', '等待新鲜已收盘指标', 'Spot陈旧或缺少本场精确开盘价',
+           'ATR或价格预热中', '等待本场60秒Spot历史', '距离时间分数不足1', '趋势与距离方向不一致',
+           '等待同向真实翻转交集', '盘口陈旧', '盘口超过2秒')
+_ENUMS = dict(status=_STATUS, statusDetail=tuple(DETAIL_LABELS), side=SIDES, sizing=('fixed', 'martin11'),
+              mode=('live', 'paper'), stage=(*PHASES, 'pre_sign', 'pre_send', 'unknown'),
+              state=_STATES, source=('inventory', 'legacy', 't121-v1'),
+              freshnessSource=('market_stream', 'clob_rest_snapshot', 'missing'),
+              amountMode=('principal', 'budget', 'total', 'fee_inclusive'),
+              confidence=('candidate', 'decision_id', 'unmatched', 'ambiguous'), reason=_BLOCKS)
+_BOOLS = ('executionComparable', 'accountComparable', 'settledComparable', 'probeAllowed',
+          'probeQuotePassed', 'synced', 'clockSynced', 'fok', 'secondsOnly')
+_NUMBERS = '''atUs decisionUs executionUs startUs endUs marketStartUs marketEndUs submittedUs acknowledgedUs
+confirmedUs budget step level initialCapital quantity vwap fee cost pnl probeAtUs spot spotSourceUs anchor
+barEndUs barReceivedUs atr score askMin strategyCap feeRate feeExponent bestAsk bestAskShares tickSize cap
+availableShares minShares sourceUs receivedUs verifiedUs requestedUs rawSourceUs rawReceivedUs wsSourceUs
+wsReceivedUs sourceAgeUs receivedAgeUs rawSourceAgeUs rawReceivedAgeUs wsSourceAgeUs wsReceivedAgeUs
+clockRound clockUncertaintyUs rttMs localAheadMs sourceAgeMs receivedAgeMs referenceAsk ask actualDelayMs
+plannedDelayMs schedulerLatenessMs priceCap depthAtCapShares samples expected missing firstUs'''.split()
+
+
+def _numeric(value):
+    return ((type(value) in (float, int) and abs(value) < 2**53 and math.isfinite(value)) or
+            (isinstance(value, str) and re.fullmatch(r'-?[0-9]{1,16}(?:\.[0-9]{1,24})?', value)))
+
+
+def _fields(obj):
+    if not isinstance(obj, dict):
+        return {}
+    result = {k: obj[k] for k in _NUMBERS if k in obj and _numeric(obj[k])}
+    result.update({k: obj[k] for k in _BOOLS if type(obj.get(k)) is bool})
+    result.update({k: obj[k] for k, choices in _ENUMS.items() if obj.get(k) in choices})
+    for key in ('book', 'decisionBook', 'executionBook'):
+        if isinstance(obj.get(key), dict):
+            book = obj[key]
+            # Book scalars only: exclude token, hash, and free text even in older formats.
+            result[key] = _fields({k: book[k] for k in (*_NUMBERS, 'state', 'freshnessSource') if k in book})
+            levels = book.get('levels')
+            if isinstance(levels, list):
+                result[key]['levels'] = [v for v in levels[:32] if isinstance(v, list) and len(v) == 2
+                                         and all(_numeric(x) for x in v)]
+    return result
+
+
+def _comparison(row):
+    result = _fields(row)
+    if re.fullmatch(r'T[0-9]{3}(?:_[A-Z0-9]{1,12}){1,5}', row.get('strategyId', '')):
+        result['strategyId'] = row['strategyId']
+    if re.fullmatch(r'(?:btc|eth|sol|xrp)-updown-5m-[0-9]{10}', row.get('slug', '')):
+        result['slug'] = row['slug']
+    for key in ('paper', 'live', 'blocking', 'match'):
+        result[key] = _fields(row[key]) if row.get(key) else None
+    if result['match'] is not None:
+        result['match']['classifications'] = [k for k in DETAIL_LABELS if k in row['match'].get('classifications', ())]
+    return result
+
+
+def _first(directions, probes):
+    return dict(firstDirection={k: directions[k] for k in SIDES if _numeric(directions.get(k))},
+                firstProbe={k: [v[0], v[1] if type(v[1]) is bool else None] for k, v in probes.items()
+                            if k in SIDES and isinstance(v, list) and len(v) == 2 and _numeric(v[0])})
+
+
+def _paper(directory, inst, row):
+    source, account = inst['source'], inst['paperAccountId']
+    if source == 'inventory':
+        from ..candidates.inventory import FINGERPRINT, REGISTRY
+        expected = f'{REGISTRY["version"]}:{inst["strategyId"]}:{inst["sizing"]}'
+        if account != expected or inst['fingerprint'] != FINGERPRINT:
+            return {}
+    data = paper_slot(diagnostics_path(directory), source, account, row['startUs'])
+    if not data or data['marketId'] != row['slug']:
+        return {}
+    stages = data.get('stages', {})
+    result = dict(_fields(data), **_fields(stages), **_first(stages.get('firstDirection', {}), stages.get('firstProbe', {})))
+    result['attempts'] = [_fields(a) for a in data.get('attempts', []) if a.get('side') == row['side']][:32]
+    result['firstEvidence'] = {s: _fields(v) for s, v in stages.get('firstEvidence', {}).items() if s in SIDES}
+    for group in ('directionBlocks', 'probeBlocks'):
+        result[group] = {k: v for k, v in stages.get(group, {}).items() if k in _BLOCKS and _numeric(v)}
+    result['gaps'] = [g for g in stages.get('gaps', []) if len(g) == 2 and all(_numeric(x) for x in g)]
+    return result
+
+
+def _read(path, targets):
+    """One bounded read per export, never stored in the polling snapshot."""
+    history, traces = DecisionHistory(), defaultdict(dict)
+    if not targets:
+        return history.groups, traces
+    starts = sorted({start for _, start in targets})
+    budget, deadline = [64 * 1024 * 1024], time.monotonic() + 8
+    db = sqlite3.connect(resolve_v2_path(str(path)).as_uri() + '?mode=ro', uri=True, timeout=.15)
+    try:
+        db.execute('PRAGMA query_only=ON')
+        db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in ('events', 'observations'):
+            if table not in tables:
+                continue
+            obs = table == 'observations'
+            where = '' if obs else "kind='ENTRY_CHECK' AND "
+            # Sparse date selections: avoid fetching bodies of unrelated rounds.
+            sql = (f'SELECT at_us, CASE WHEN length(body)<=? THEN body END FROM {table} WHERE {where}'
+                   f'at_us>=? AND at_us<? AND (at_us / {ROUND}) IN ({",".join("?" for _ in starts)}) LIMIT 100001')
+            params = (MAX_BODY, starts[0], starts[-1] + ROUND, *(s // ROUND for s in starts))
+            for i, (at, body) in enumerate(db.execute(sql, params)):
+                if i == 100000 or time.monotonic() > deadline:
+                    raise ScanLimit('导出读取量过大，请缩小日期范围')
+                if body is None:
+                    continue
+                try:
+                    if obs and isinstance(body, bytes) and not body.startswith((b'Z', b'{')):
+                        body = b'Z' + body
+                    value = _decode(body, budget)
+                    raw = value.get('decisionTrace') or {}
+                    iid = raw.get('instanceId') or value.get('instanceId')
+                    key = iid, at // ROUND * ROUND
+                    if key not in targets or (raw or value).get('mode') != 'live':
+                        continue
+                    inst = targets[key]
+                    trace = history._ingest(at, value, 'observation' if obs else 'event', {iid: inst})
+                    if not trace:
+                        continue
+                    book = raw.get('book') or {}
+                    if isinstance(book, dict) and isinstance(book.get('levels'), list):
+                        trace['book']['levels'] = book['levels'][:32]
+                    marker = at, trace['stage'], trace.get('side')
+                    if len(traces[key]) >= 900 and marker not in traces[key]:
+                        raise ScanLimit('单场记录过多，无法导出')
+                    traces[key].setdefault(marker, _fields(trace))
+                except ScanLimit:
+                    raise
+                except (ValueError, KeyError, TypeError, AttributeError, RecursionError, zlib.error):
+                    continue  # Never infer a decision from missing or conflicting evidence.
+    finally:
+        db.close()
+    return history.groups, traces
+
+
+def _target(row, instances):
+    ids, start = row.get('instanceIds', []), row.get('startUs')
+    if (len(ids) != 1 or row['status'] == 'ambiguous' or not start or start % ROUND or
+            row.get('endUs') not in (None, start + ROUND) or row.get('slug') != f'btc-updown-5m-{start // SECOND}' or
+            'strategy_hash_mismatch' in row['match'].get('classifications', ())):
+        return None
+    inst = instances.get(ids[0])
+    if not inst or any(not inst.get(k) or inst[k] != row.get(k) for k in ('strategyId', 'sizing', 'source', 'paperAccountId')):
+        return None
+    return ids[0], start
+
+
+def _timeline(traces, anchor):
+    ordered = sorted(traces.values(), key=lambda t: t['atUs'])
+    if not anchor:
+        return ordered[:5], None
+    sec = anchor // SECOND
+    before = [t for t in ordered if t['atUs'] // SECOND < sec]
+    same = [t for t in ordered if t['atUs'] // SECOND == sec]
+    after = [t for t in ordered if t['atUs'] // SECOND > sec]
+    return before[-3:] + same + after[:3], bool(same)
+
+
+def build(path, directory, selected, instances):
+    by_id = {i['instanceId']: i for i in instances}
+    keys = [_target(row, by_id) for row in selected]
+    try:
+        groups, traces = _read(path, {key: by_id[key[0]] for key in keys if key})
+    except (sqlite3.Error, OSError, ScanLimit) as exc:
+        raise ValueError('诊断读取失败或超出限额，请检查关联或缩小日期范围') from exc
+    records, size = [], 0
+    for n, (row, key) in enumerate(zip(selected, keys), 1):
+        diagnostics = []
+        boundary = '场次、规则或身份不唯一，不自动归属'
+        if key:
+            slot = groups.get((*key, 'live'), {})
+            if not slot.get('conflict'):
+                anchor = (row.get('paper') or {}).get('decisionUs')
+                try:
+                    paper = _paper(directory, by_id[key[0]], row)
+                except (sqlite3.Error, ValueError, OSError, KeyError, TypeError, zlib.error):
+                    paper = {}
+                anchor = anchor or (row.get('live') or {}).get('decisionUs')
+                timeline, same = _timeline(traces[key], anchor)
+                samples = slot.get('samples', 0)
+                diagnostics.append(dict(paper=paper, anchorUs=anchor, traceTimeline=timeline,
+                    sameSecondSaved=same, observationSeconds=samples.bit_count(),
+                    observationHoles=(samples.bit_length() - (samples & -samples).bit_length() + 1 - samples.bit_count()) if samples else None,
+                    phases={k: v.bit_count() for k, v in slot.get('phases', {}).items() if k in PHASES},
+                    bookStates={k: v.bit_count() for k, v in slot.get('books', {}).items() if k in _STATES},
+                    **_first(slot.get('first', {}), slot.get('probes', {}))))
+                boundary = ('纸上阶段记录可用' if paper else '纸上阶段证据缺失或无法核对') + '；' + (
+                    '实盘同秒有记录' if same else '实盘未取得同秒证据，不代表未触发')
+        record = dict(number=n, comparison=_comparison(row), diagnostics=diagnostics, evidenceBoundary=boundary)
+        size += len(json.dumps(record, ensure_ascii=False).encode())
+        if size > 12 * 1024 * 1024:
+            raise ValueError('文件过大，请缩小日期范围')
+        records.append(record)
+    return records

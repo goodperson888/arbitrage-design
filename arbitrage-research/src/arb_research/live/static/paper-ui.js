@@ -137,20 +137,52 @@
     };
   }
 
-  /* Move chart and account detail nodes into the replacement tree. Chart instances,
-     active gestures, and expanded account panels therefore survive SSE refresh. */
+  // Moving a focused control through a detached template closes its native
+  // picker even if the very same node is reinserted. Keep the matching panel
+  // and its ancestor path connected; update siblings, including reordered rows.
+  function patchAround(container, content, panel, slot) {
+    const path = [];
+    while (panel !== container) {
+      if (!slot || panel.nodeName !== slot.nodeName || panel.id !== slot.id) return false;
+      path.push([panel, slot]);
+      panel = panel.parentNode;
+      slot = slot.parentNode;
+    }
+    if (slot !== content) return false;
+    for (const [current, next] of path) {
+      const siblings = [...next.parentNode.childNodes], index = siblings.indexOf(next);
+      while (current.previousSibling) current.previousSibling.remove();
+      while (current.nextSibling) current.nextSibling.remove();
+      current.before(...siblings.slice(0, index));
+      current.after(...siblings.slice(index + 1));
+    }
+    return true;
+  }
+
   function patch(container, markup) {
     if (container.dataset.markup === markup) return;
     const template = document.createElement("template"); template.innerHTML = markup;
+    const panel = document.activeElement?.closest?.('[data-paper-entries], [data-execution-diagnostics]')
+      || container.querySelector?.('[data-paper-entries][open]');
+    let slot;
     // Capture folds before persistent nodes are moved out of the old tree.
     const opened = new Set([...container.querySelectorAll("details[data-fold][open]")].map((node) => node.dataset.fold));
     for (const selector of ["[data-persist-key]", "[data-chart-key]"]) {
       const attribute = selector.includes("persist") ? "data-persist-key" : "data-chart-key";
       const old = new Map([...container.querySelectorAll(selector)].map((node) => [node.getAttribute(attribute), node]));
-      template.content.querySelectorAll(selector).forEach((placeholder) => { const node = old.get(placeholder.getAttribute(attribute)); if (node) placeholder.replaceWith(node); });
+      template.content.querySelectorAll(selector).forEach((placeholder) => {
+        const node = old.get(placeholder.getAttribute(attribute));
+        if (!node) return;
+        if (node === panel) slot = placeholder;
+        else placeholder.replaceWith(node);
+      });
     }
     template.content.querySelectorAll("details[data-fold]").forEach((node) => { node.open = opened.has(node.dataset.fold); });
-    container.replaceChildren(template.content); container.dataset.markup = markup;
+    if (!slot || !patchAround(container, template.content, panel, slot)) {
+      if (slot) slot.replaceWith(panel);
+      container.replaceChildren(template.content);
+    }
+    container.dataset.markup = markup;
     for (const [key, record] of charts) if (!record.node.isConnected) { record.chart.dispose(); charts.delete(key); }
   }
 

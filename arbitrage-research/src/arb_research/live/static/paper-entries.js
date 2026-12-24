@@ -47,7 +47,7 @@
       ${blocks(s.probeBlocks) ? `<p>方向达标后，等待 1U 机会　${blocks(s.probeBlocks)}</p>` : ''}
       ${ages ? `<p>来源过期样本　来源年龄 ${unit(ages[0])}–${unit(ages[1],'ms')} · 接收年龄最高 ${unit(ages[2],'ms')}</p>` : ''}
       ${blocks(s.directionBlocks) ? `<p>方向未达标或无法判断　${blocks(s.directionBlocks)}</p>` : ''}
-      ${gaps.length ? `<details><summary>缺记录区间（含两端，未运行时段也可能缺记录）</summary><p>${gaps.join('　')}</p>
+      ${gaps.length ? `<details data-entry-fold="gaps:${esc(r.startUs)}"><summary>缺记录区间（含两端，未运行时段也可能缺记录）</summary><p>${gaps.join('　')}</p>
         ${(r.gapSamples||[]).map(g=>`<p>${time(g.atUs,true)} 采样恢复 · 间隔 ${unit(g.intervalMs,'ms')} · 唤醒超时 ${unit(g.wakeLateMs,'ms')} · 等待行情锁 ${unit(g.lockWaitMs,'ms')} · 校时时间与单调时间差 ${unit(g.clockShiftMs,'ms')} · 行情与诊断 ${unit(g.snapshotMs,'ms')} · 原81 ${unit(g.inventoryMs,'ms')} · 其他批次 ${unit(g.batchesMs,'ms')} · 账本累计（可重叠） ${unit(g.journalMs,'ms')}${cost(g)} · 指标保存等 ${unit(g.checkpointMs,'ms')} · 推送 ${unit(g.wsMessages,'条')} / ${esc(g.wsStatus)}</p>`).join('')}</details>` : ''}
       ${r.recovery ? `<p>${time(r.recovery.atUs,true)} ${esc(r.recovery.reason)} ${unit(r.recovery.durationMs,'ms')}，已触发重新订阅。</p>` : ''}
       ${Object.values(r.bookChecks || {}).map(b=>`<p>REST 独立核验（仅诊断） ${time(b.atUs,true)} ${esc(b.side)} · ${esc(b.status)}${b.sourceUs ? ` · 版本年龄 ${unit((b.atUs-b.sourceUs)/1000,'ms')} · 快照卖一 ${unit(b.ask)} / 推送卖一 ${unit(b.wsAsk)} · 推送来源年龄 ${unit(b.wsSourceUs ? (b.atUs-b.wsSourceUs)/1000 : null,'ms')}` : ''}</p>`).join('')}`;
@@ -82,8 +82,8 @@
     }
     const breakdown = Object.entries(data.breakdown || {}).map(([k,v])=>`<tr><td>${esc(groups[k]||k)}</td><td>${v.total}</td><td>${v.known}</td><td>${v.wins}</td><td>${rate(v.wins,v.known)}</td></tr>`);
     return warning + `<p>所选时段 · 已成交 ${fill} 场　有机会未成交 ${missed} 场　成交率 ${rate(fill,fill+missed)}　数据异常 ${c.anomaly||0} 场　无法判定 ${c.unknown||0} 场</p>
-      ${breakdown.length ? `<details><summary>按主要原因看方向正确率</summary>${table(['成交或未成交原因','场次','已有结果','方向正确','正确率'],breakdown)}<p>每场只计一次，重试成功归入成交。未成交只比较方向，不计收益或连亏。状态和原因筛选只影响下方明细。</p></details>` : ''}
-      ${data.items.length ? data.items.map(r=>`<details class="entry-event"><summary><strong>${time(r.startUs)}　${esc(states[r.status])}</strong><span>${esc(r.side)} · ${unit(r.budget,'U')} · 尝试 ${r.attempts.length} 次</span><span>${esc(r.reason)}${r.stages ? ` · 达标 ${unit(r.stages.directions.UP + r.stages.directions.DOWN)} 次 · 缺 ${unit(r.stages.missing)} 秒` : ''}</span><span>${r.won==null?'—':r.won?'方向正确':'方向错误'}</span></summary>${detail(r)}</details>`).join('') : '<p>未找到匹配记录。可选择「全部场次」查看普通检查。升级前或采集中断的场次可能无法判定。</p>'}`;
+      ${breakdown.length ? `<details data-entry-fold="breakdown"><summary>按主要原因看方向正确率</summary>${table(['成交或未成交原因','场次','已有结果','方向正确','正确率'],breakdown)}<p>每场只计一次，重试成功归入成交。未成交只比较方向，不计收益或连亏。状态和原因筛选只影响下方明细。</p></details>` : ''}
+      ${data.items.length ? data.items.map(r=>`<details class="entry-event" data-entry-fold="market:${esc(r.startUs)}"><summary><strong>${time(r.startUs)}　${esc(states[r.status])}</strong><span>${esc(r.side)} · ${unit(r.budget,'U')} · 尝试 ${r.attempts.length} 次</span><span>${esc(r.reason)}${r.stages ? ` · 达标 ${unit(r.stages.directions.UP + r.stages.directions.DOWN)} 次 · 缺 ${unit(r.stages.missing)} 秒` : ''}</span><span>${r.won==null?'—':r.won?'方向正确':'方向错误'}</span></summary>${detail(r)}</details>`).join('') : '<p>未找到匹配记录。可选择「全部场次」查看普通检查。升级前或采集中断的场次可能无法判定。</p>'}`;
   }
   root.PaperEntries = {mount, markup, paperViewVersion: 1, ready: typeof document === 'undefined'};
   if (typeof module !== 'undefined') module.exports = root.PaperEntries;
@@ -94,26 +94,40 @@
     const controller = new AbortController(); active.set(node,controller);
     const timer = setTimeout(()=>controller.abort(),15000);
     const get = selector => node.querySelector(selector), msg = get('[data-message]');
-    const params = new URLSearchParams(new FormData(get('form')));
+    const form = get('form'), date = get('[name=date]'), jump = get('[data-jump]'), results = get('[data-results]');
+    const params = new URLSearchParams(new FormData(form));
+    // Only fill untouched defaults. A native date editor can still report an
+    // empty value while the user is entering the first part of the date.
+    let dateEdited = false, pageEdited = false;
+    function edited(event) {
+      if (event.target === date) dateEdited = true;
+      if (event.target === jump) pageEdited = true;
+    }
+    node.addEventListener('input', edited);
     params.set('source', node.dataset.source); params.set('account', node.dataset.account); params.set('page',page);
     msg.textContent = '正在读取本机记录…';
-    get('[data-results]').replaceChildren(); get('[data-count]').textContent = '';
+    results.hidden = true; get('[data-count]').textContent = '';
     try {
       const response = await fetch(`/api/paper-entries?${params}`, {cache:'no-store',signal:controller.signal});
       const data = await response.json();
       if (!response.ok) throw new Error(data.error);
       if (active.get(node)!==controller || !node.open || !node.isConnected) return;
-      get('[name=date]').value = data.date;
-      get('[data-results]').innerHTML = markup(data);
+      if (!dateEdited && !params.get('date') && !date.value && document.activeElement !== date) date.value = data.date;
+      const opened = new Set([...results.querySelectorAll('[data-entry-fold][open]')].map(d => d.dataset.entryFold));
+      results.innerHTML = markup(data);
+      results.querySelectorAll('[data-entry-fold]').forEach(d => { if (opened.has(d.dataset.entryFold)) d.open = true; });
+      results.hidden = false;
       get('[data-count]').textContent = `第 ${data.page} / ${data.totalPages} 页 · 共 ${data.total} 场`;
-      node.dataset.page = get('[data-jump]').value = data.page;
-      get('[data-jump]').max = data.totalPages;
+      node.dataset.page = data.page;
+      if (!pageEdited && document.activeElement !== jump) jump.value = data.page;
+      jump.max = data.totalPages;
       get('[data-move=prev]').disabled = data.page <= 1;
       get('[data-move=next]').disabled = data.page >= data.totalPages;
-      msg.textContent = '';
+      const changed = [...new FormData(form)].some(([key, value]) => value !== (key === 'date' ? data.date : params.get(key)));
+      msg.textContent = changed ? `下方为上次查询的结果（${data.date}）。筛选已修改，请点「查询 / 刷新」应用。` : '';
     } catch (e) {
       if (active.get(node)===controller && node.open) msg.textContent = `本机记录读取失败：${e.name === 'AbortError' ? '请求超时' : e.message}。请点「查询 / 刷新」重试。`;
-    } finally { clearTimeout(timer); }
+    } finally { clearTimeout(timer); node.removeEventListener('input', edited); }
   }
   document.addEventListener('toggle', e=>{
     const node=e.target;

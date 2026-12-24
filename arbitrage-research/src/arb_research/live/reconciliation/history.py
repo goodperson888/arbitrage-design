@@ -89,6 +89,7 @@ class DecisionHistory:
         if config and (config != slot.setdefault('config', config) or body.get('configHash', config) != config):
             slot['conflict'] = True
         add_trace(slot, trace, observation=kind == 'observation')
+        return trace
 
     def _page(self, db, table, instances, budget, cutoff):
         obs = table == 'observations'

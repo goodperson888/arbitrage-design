@@ -255,3 +255,19 @@ test('decision replay distinguishes missing callbacks, depth, EMA, receipt and a
   row.trace.probeQuotePassed=false;
   assert.match(LC.roundsMarkup([row]), /理论报价深度不足/);
 });
+
+test('export request sends only selected filters and uses server attachment name', async () => {
+  const calls = [];
+  const blob = new Blob(['{}'], { type: 'application/json' });
+  const result = await LC.exportRequest({ instanceId: 'live-instance', from: '2026-12-22', to: '2026-12-22', status: 'paper_only' }, ['row-1'], {
+    fetch: async (url, options) => {
+      calls.push([url, JSON.parse(options.body)]);
+      return { ok: true, status: 200, blob: async () => blob,
+        headers: { get: (name) => name === 'content-disposition' ? 'attachment; filename="paper-live-comparison-20261222-0945.json"' : null } };
+    },
+  });
+  assert.equal(calls[0][0], '/api/live-comparison/export');
+  assert.deepEqual(calls[0][1], { instanceId: 'live-instance', from: '2026-12-22', to: '2026-12-22', status: 'paper_only', ids: ['row-1'] });
+  assert.equal(result.filename, 'paper-live-comparison-20261222-0945.json');
+  assert.equal(await result.blob.text(), '{}');
+});

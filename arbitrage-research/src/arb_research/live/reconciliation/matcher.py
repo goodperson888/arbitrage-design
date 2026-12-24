@@ -9,6 +9,18 @@ import json
 
 LABELS = dict(matched="已配对", paper_only="仅纸上记录", live_only="仅实盘记录", ambiguous="多条证据，无法唯一配对",
               pending="等待订单确认或结算", account_mismatch="预算、档位或策略定义不同", insufficient_evidence="证据不足")
+DETAIL_LABELS = dict(
+    budget_mismatch="预算不同",
+    step_mismatch="倍投档位不同",
+    initial_capital_mismatch="初始分配不同",
+    strategy_hash_mismatch="策略/核心哈希不同",
+    live_pre_sign_blocked="实盘签名前拦截",
+    live_pre_send_blocked="发送前拦截",
+    live_fok_zero_fill="平台FOK零成交",
+    live_unknown="UNKNOWN未确认",
+    paper_only="纸上仅记录",
+    live_only="实盘仅记录",
+)
 MONEY = ("budget", "initialCapital", "quantity", "vwap", "fee", "cost", "pnl")
 PENDING = {"INTENT", "PREPARED", "SUBMITTING", "UNKNOWN", "ACKNOWLEDGED", "PARTIAL", "OPEN"}
 
@@ -193,6 +205,8 @@ def live_records(snapshot):
         m = market(order.get("market") or evidence.get("market"))
         candidates = [p for p in attempts[iid] if p[0].get("side") == order.get("side") and _same_market(m, market(p[0].get("market")))]
         pending, old_step = candidates[0] if len(candidates) == 1 else ({}, None)
+        order_type = str(order.get("orderType") or order.get("executionProfile") or
+                         evidence.get("orderType") or evidence.get("executionProfile") or "")
         record = dict(instance, market=m, side=str(order.get("side") or "").upper(), orderId=str(order_id),
             remoteId=order.get("remoteId"), budget=numeric(evidence.get("budget", order.get("budget"))),
             step=stamp(evidence.get("step", old_step)),
@@ -202,7 +216,8 @@ def live_records(snapshot):
             submittedUs=stamp(evidence.get("submittedUs")), acknowledgedUs=stamp(evidence.get("acknowledgedUs")),
             confirmedUs=stamp(evidence.get("confirmedUs")),
             decisionId=str(order.get("decisionId") or evidence.get("decisionId") or ""),
-            quantity=None, vwap=None, fee=None, cost=None, pnl=None, status="unknown", _ambiguous=False)
+            quantity=None, vwap=None, fee=None, cost=None, pnl=None, status="unknown", orderType=order_type,
+            fok="FOK" in order_type.upper(), _ambiguous=False)
         # Current instance allocation may have changed; never infer historical capital from current config.
         if record["initialCapital"] is None:
             record["_missingCapital"] = True
@@ -239,6 +254,11 @@ def live_records(snapshot):
         if str(order_id) in conflicting_fills:
             record.update(_ambiguous=True, quantity=None, vwap=None, fee=None, cost=None, pnl=None)
         records.append(record)
+    blocks = {(b['instanceId'], b['decisionId']): b for b in _rejections(snapshot)}
+    for record in records:
+        block = blocks.get((record['instanceId'], record.get('decisionId')))
+        if block and block['side'] == record['side'] and _same_market(block['market'], record['market']):
+            record['blocking'] = block
     return records, metadata
 
 
@@ -274,8 +294,21 @@ def _rejections(snapshot):
             continue
         if rejection.get("market") and not _same_market(m, market(rejection["market"])):
             continue
+        raw_stage = next((rejection.get(name) for name in
+                          ("blockingStage", "stage", "phase", "rejectionStage") if rejection.get(name)), "")
+        raw_stage = str(raw_stage)
+        stage_lower = raw_stage.lower()
+        if any(value in stage_lower for value in ("sign", "signature", "签名")):
+            stage = "pre_sign"
+        else:
+            # A RISK_REJECTED without a recorded stage is conservatively shown
+            # as a send-boundary block, never as a platform fill result.
+            stage = "pre_send"
+        reasons = rejection.get("reasons") or []
+        reason = str(rejection.get("reason") or rejection.get("message") or (reasons[0] if reasons else "未记录原因"))
         result.append(dict(instanceId=key[0], decisionId=key[1], market=m, side=side,
-                           reasons=rejection.get("reasons") or [], atUs=rejection.get('atUs')))
+                           reasons=reasons, reason=reason, stage=stage, rawStage=raw_stage,
+                           atUs=rejection.get('atUs')))
     return result
 
 
@@ -288,16 +321,17 @@ def _in_window(record, instance):
 def _public_record(record):
     if record is None:
         return None
-    keys = ("status", "orderId", "remoteId", "decisionUs", "executionUs", "submittedUs", "acknowledgedUs", "confirmedUs", "rawStatus", "budget", "step", "initialCapital", "quantity", "vwap", "fee", "cost", "pnl")
+    keys = ("status", "orderId", "remoteId", "decisionUs", "executionUs", "submittedUs", "acknowledgedUs", "confirmedUs", "rawStatus", "orderType", "fok", "budget", "step", "initialCapital", "quantity", "vwap", "fee", "cost", "pnl")
     return dict(recordId=_id(record.get("source"), record.get("paperAccountId"), record.get("fingerprint"),
                            record.get("instanceId"), record.get("orderId"), record["market"], record["side"]),
                 **{key: record.get(key) for key in keys})
 
 
-def _row(paper, live, *, status=None, instances=None):
+def _row(paper, live, *, status=None, instances=None, blocking=None):
     origin = live or paper
     missing, reasons, notes = [], [], []
     comparable = settled = account_ok = False
+    capital_mismatch = False
     confidence = "unmatched"
     if paper and live:
         confidence = "decision_id" if paper["decisionId"] and paper["decisionId"] == live["decisionId"] else "candidate"
@@ -306,6 +340,8 @@ def _row(paper, live, *, status=None, instances=None):
                 missing.append(field)
             elif number(paper[field]) != number(live[field]):
                 reasons.append(f"{field}不同")
+        capital_mismatch = paper.get("initialCapital") is not None and live.get("initialCapital") is not None and \
+            number(paper["initialCapital"]) != number(live["initialCapital"])
         for field in ("definitionHash", "sourceHash"):
             if paper.get(field) and live.get(field) and paper[field] != live[field]:
                 reasons.append(f"{field}不同")
@@ -342,6 +378,32 @@ def _row(paper, live, *, status=None, instances=None):
         if (live or paper).get("status") in {"pending", "unknown", "filled", "partial_filled"}:
             notes.append("尚未最终确认或结算，未计入亏损和配对收益")
             status = status if status == "ambiguous" else "pending"
+    detail_codes = []
+    reason_set = set(reasons)
+    if "budget不同" in reason_set:
+        detail_codes.append("budget_mismatch")
+    if "step不同" in reason_set:
+        detail_codes.append("step_mismatch")
+    if capital_mismatch:
+        detail_codes.append("initial_capital_mismatch")
+    if any(value in reason_set for value in ("definitionHash不同", "sourceHash不同")):
+        detail_codes.append("strategy_hash_mismatch")
+    if blocking:
+        detail_codes.append("live_pre_sign_blocked" if blocking.get("stage") == "pre_sign" else "live_pre_send_blocked")
+        reasons.append(f"{DETAIL_LABELS[detail_codes[-1]]}：{blocking.get('reason') or '未记录原因'}")
+    live_raw = str((live or {}).get("rawStatus") or "").upper()
+    if live_raw == "UNKNOWN":
+        detail_codes.append("live_unknown")
+    elif (live and not blocking and status != 'ambiguous' and live.get('fok') and not live.get('quantity')
+          and (live_raw in {'CANCELED', 'CANCELLED'} or (live_raw == 'REJECTED' and live.get('acknowledgedUs')))):
+        detail_codes.append("live_fok_zero_fill")
+        reasons.append("平台FOK订单未产生已确认成交")
+    if not paper and live:
+        detail_codes.append("live_only")
+    elif paper and not live and not blocking:
+        detail_codes.append("paper_only")
+    detail_codes = list(dict.fromkeys(detail_codes))
+    primary_detail = next((code for code in detail_codes if code in DETAIL_LABELS), None)
     if status == "ambiguous":
         confidence, comparable, settled, account_ok = "ambiguous", False, False, False
         reasons.append("重复或冲突证据不能唯一配对")
@@ -356,14 +418,17 @@ def _row(paper, live, *, status=None, instances=None):
                 delta[output] = (live[field] - paper[field]) / 1000
         if settled:
             delta["pnl"] = str(number(live["pnl"]) - number(paper["pnl"]))
-    return dict(id=_id(origin.get("instanceId"), origin.get("paperAccountId"), origin["market"], origin.get("orderId"), status),
-        status=status, statusLabel=LABELS[status], instanceId=live.get("instanceId", "") if live else "",
+    return dict(id=_id(origin.get("instanceId"), origin.get("paperAccountId"), origin["market"], origin["side"], origin.get("orderId"), status),
+        status=status, statusLabel=LABELS[status], statusDetail=primary_detail, statusDetailLabel=DETAIL_LABELS.get(primary_detail),
+        instanceId=live.get("instanceId", "") if live else "",
         instanceIds=instances or ([live["instanceId"]] if live else []), strategyId=origin.get("strategyId", ""),
         strategyName=origin.get("strategyName", origin.get("strategyId", "")), sizing=origin.get("sizing", ""),
         source=origin.get("source", ""), paperAccountId=origin.get("paperAccountId", ""),
         **origin["market"], side=origin["side"], paper=_public_record(paper), live=_public_record(live), delta=delta,
-        match=dict(confidence=confidence, executionComparable=comparable, settledComparable=settled,
-                   accountComparable=account_ok, missing=sorted(set(missing)), reasons=reasons), notes=notes)
+        blocking=blocking, match=dict(confidence=confidence, executionComparable=comparable, settledComparable=settled,
+                   accountComparable=account_ok, missing=sorted(set(missing)), reasons=reasons,
+                   classifications=detail_codes, blockingStage=blocking.get("stage") if blocking else None,
+                   blockingReason=blocking.get("reason") if blocking else None), notes=notes)
 
 
 def compare(snapshot, paper_sources):
@@ -394,10 +459,12 @@ def compare(snapshot, paper_sources):
             i = candidates[0]
             paper = papers[i]
             ambiguous = live["_ambiguous"] or paper["_ambiguous"]
-            rows.append(_row(paper, live, status="ambiguous" if ambiguous else None))
+            rows.append(_row(paper, live, status="ambiguous" if ambiguous else None,
+                             blocking=live.get("blocking")))
             consumed.add(i)
         else:
-            rows.append(_row(None, live, status="ambiguous" if candidates or live["_ambiguous"] else None))
+            rows.append(_row(None, live, status="ambiguous" if candidates or live["_ambiguous"] else None,
+                             blocking=live.get("blocking")))
     # Show paper-only opportunities only while the matching live instance was actually enabled.
     # An exported bundle or observe-only activation alone is not evidence of a missed live trade.
     for i, paper in enumerate(papers):
@@ -413,6 +480,8 @@ def compare(snapshot, paper_sources):
             candidates = [item for item in rejected if item["instanceId"] in row["instanceIds"] and
                           item["side"] == paper["side"] and _same_market(item["market"], paper["market"])]
             if len(candidates) == 1 and not paper["_ambiguous"]:
+                row = _row(paper, None, status="ambiguous" if paper["_ambiguous"] or len(related) > 1 else None,
+                           instances=[inst["instanceId"] for inst in related], blocking=candidates[0])
                 row["notes"].append("实盘同场同方向决策被风控拒绝（拒绝事件已与唯一实盘决策ID关联）：" + "；".join(candidates[0]["reasons"]))
                 row["notes"].append("拒单原因属于同场诊断证据，不证明两侧使用了同次决策或相同行情输入")
             rows.append(row)

@@ -329,3 +329,153 @@ def test_identical_remote_fill_id_is_not_double_counted_and_conflict_is_ambiguou
     row, = compare(data, {"inventory": paper_events()})[0]
     assert row["status"] == "ambiguous"
     assert row["live"]["quantity"] is None and row["delta"]["pnl"] is None
+
+
+def test_detailed_statuses_explain_account_and_execution_differences():
+    live = snapshot()
+    live["orders"]["order"]["budget"] = "2"
+    live["orders"]["order"]["comparisonEvidence"]["step"] = 2
+    live["orders"]["order"]["comparisonEvidence"]["initialCapital"] = "50"
+    live["bundles"]["bundle"]["definitionHash"] = "different-definition"
+    live["bundles"]["bundle"]["runtime"]["sourceHash"] = "different-source"
+    paper = paper_events()
+    for event in paper[1:3]:
+        account = event["account"]
+        pending = account.get("pending") or account.get("position")
+        pending["comparisonEvidence"] = {"definitionHash": "paper-definition", "sourceHash": "paper-source"}
+    row = compare(live, {"inventory": paper})[0][0]
+    assert row["status"] == "account_mismatch"
+    assert row["statusDetail"] == "budget_mismatch"
+    assert row["match"]["classifications"] == [
+        "budget_mismatch", "step_mismatch", "initial_capital_mismatch", "strategy_hash_mismatch"
+    ]
+    assert row["live"]["budget"] == "2"  # evidence remains the comparison source
+
+
+def test_pre_send_rejection_is_visible_without_inventing_a_live_order():
+    live = snapshot()
+    live["orders"], live["fills"], live["positions"] = {}, {}, {}
+    live["events"].extend([
+        dict(type="ATTEMPT", atUs=AT + 1_000_000, details=dict(
+            mode="live", instanceId="instance", decisionId="exact",
+            account=dict(pending=dict(market=MARKET, side="UP", decisionUs=AT + 1_000_000)))),
+        dict(type="RISK_REJECTED", atUs=AT + 1_100_000, details=dict(
+            instanceId="instance", decisionId="exact", stage="preflight", reasons=["盘口超过2秒"])),
+    ])
+    row = compare(live, {"inventory": paper_events()})[0][0]
+    assert row["status"] == "paper_only"
+    assert row["statusDetail"] == "live_pre_send_blocked"
+    assert row["blocking"]["stage"] == "pre_send"
+    assert row["match"]["blockingReason"] == "盘口超过2秒"
+
+
+def test_unknown_and_fok_zero_fill_are_not_reported_as_losses():
+    live = snapshot()
+    live["orders"]["order"].update(status="UNKNOWN")
+    unknown = compare(live, {"inventory": paper_events()})[0][0]
+    assert unknown["statusDetail"] == "live_unknown"
+    assert unknown["live"]["pnl"] is None
+
+    live = snapshot()
+    live["orders"]["order"].update(status="CANCELED", orderType="FOK")
+    live["fills"], live["positions"] = {}, {}
+    fok = compare(live, {"inventory": paper_events()})[0][0]
+    assert fok["statusDetail"] == "live_fok_zero_fill"
+    assert fok["live"]["quantity"] is None
+
+
+def test_diagnostic_export_reads_selected_seconds_beyond_recent_24_and_redacts(tmp_path):
+    from arb_research.live.candidates.inventory import FINGERPRINT, REGISTRY
+
+    start = 1_797_903_900_000_000
+    account = f'{REGISTRY["version"]}:T073_A5_NONE:martin11'
+    data = snapshot()
+    bundle = data['bundles']['bundle']
+    bundle['strategy'].update(id='T073_A5_NONE', name='private-name')
+    bundle['sizing']['mode'] = 'martin11'
+    bundle['provenance'].update(accountId=account, registryFingerprint=FINGERPRINT)
+    data['orders'], data['fills'], data['positions'] = {}, {}, {}
+    paper = tmp_path / 'paper.ndjson'
+    samples = []
+    for i in range(30):
+        at = start + i * 300_000_000
+        slug = f'btc-updown-5m-{at // 1_000_000}'
+        row = paper_events()[1]
+        row.update(atUs=at+89_004_000, accountId=account, fingerprint=FINGERPRINT)
+        row['account'].update(id=account, rule='T073_A5_NONE', sizing='martin11')
+        row['account']['pending'].update(decisionUs=at+89_004_000, market=dict(marketId=slug, slug=slug,
+                                          startUs=at, endUs=at+300_000_000))
+        samples.append(row)
+        samples.append(dict(row, type='FILLED', atUs=at+89_317_000, cost='1', vwap='0.36'))
+        samples.append(dict(row, type='SETTLED', atUs=at+300_000_000, pnl='-1'))
+    paper.write_text(''.join(json.dumps(r)+'\n' for r in samples))
+    path = make_db(tmp_path / 'live', data)
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE observations(at_us INTEGER PRIMARY KEY, body BLOB)')
+        for i in range(30):
+            at = start + i * 300_000_000
+            for sec, price, source in ((88, '0.23', 'market_stream'), (89, '0.75', 'clob_rest_snapshot'),
+                                       (91, '0.67', 'market_stream')):
+                instant = at + sec * 1_000_000 + 8000
+                trace = dict(schemaVersion=1, instanceId='instance', strategyId='T073_A5_NONE', sizing='martin11',
+                             marketStartUs=at, atUs=instant, stage='probe', mode='live', side='UP',
+                             budget='1', amountMode='private-path', score='private-secret',
+                             book=dict(bestAsk=price, freshnessSource=source, sourceUs=instant-2000,
+                                       receivedUs=instant-1000, levels=[['private-order', 9], [price, '5']]))
+                body = json.dumps(dict(decisionTrace=trace))
+                if sec == 88:
+                    db.execute("INSERT INTO events(at_us,kind,body) VALUES(?,'ENTRY_CHECK',?)", (instant, body))
+                else:
+                    db.execute('INSERT INTO observations VALUES(?,?)', (instant, zlib.compress(body.encode())))
+            for j, changes in enumerate((dict(mode='observe'), dict(definitionHash='wrong'), dict(instanceId='other'))):
+                trace2 = dict(trace, atUs=at+89_006_000+j, **changes)
+                db.execute("INSERT INTO events(at_us,kind,body) VALUES(?,'ENTRY_CHECK',?)",
+                           (trace2['atUs'], json.dumps(dict(decisionTrace=trace2))))
+    db.close()
+    folder = tmp_path / 'paper-data' / 'execution_diagnostics'
+    folder.mkdir(parents=True)
+    with sqlite3.connect(folder / 'diagnostics.sqlite3') as db:
+        db.executescript('CREATE TABLE meta(key TEXT, body TEXT); CREATE TABLE attempts(source TEXT,account TEXT,at_us INTEGER,mode TEXT,body TEXT)')
+        attempt = dict(firstUs=start+89_004_000, decisionUs=start+89_004_000, atUs=start+89_317_000, side='UP', status='filled',
+                       marketId='btc-updown-5m-1797903900', endUs=start+300_000_000, actualDelayMs=313,
+                       vwap='0.36', referenceAsk='0.30', reason='private-secret')
+        db.execute('INSERT INTO attempts VALUES(?,?,?,?,?)', ('inventory', account, start+89_317_000, 'paper', json.dumps(attempt)))
+    db.close()
+    before = path.read_bytes(), paper.read_bytes()
+    observer = LiveComparisonObserver(folder.parent, {'inventory': paper})
+    result = observer.link(str(path))
+    assert result['total'] == 30 and len(result['rounds']) == 24
+    assert 'traceTimeline' not in json.dumps(result)
+    row = observer.rows[-1]
+    row.update(notes=['private-path'], blocking=dict(stage='pre_send', reason='private-secret'), extra='private-wallet')
+    payload, name = observer.export(instance_id='instance', date_from='2026-12-22', date_to='2026-12-22')
+    assert len(payload['records']) == 30 and name.endswith('-batch.json')
+    assert 'private-' not in json.dumps(payload) and account not in json.dumps(payload)
+    selected, name = observer.export(ids=[row['id']])
+    assert name.endswith('20261222-0945.json')
+    record, = selected['records']
+    assert record['comparison']['status'] == 'paper_only'
+    diag, = record['diagnostics']
+    assert diag['paper']['attempts'][0]['actualDelayMs'] == 313
+    assert diag['anchorUs'] == start+89_004_000 and diag['sameSecondSaved']
+    assert [t['book']['bestAsk'] for t in diag['traceTimeline']] == ['0.23', '0.75', '0.67']
+    assert diag['traceTimeline'][1]['book']['levels'] == [['0.75', '5']]
+    assert diag['observationHoles'] == 1
+    assert before == (path.read_bytes(), paper.read_bytes())
+    for filters in (dict(ids=['expired']), dict(ids=None), dict(instance_id='missing'), dict(ids=['x']*289)):
+        with pytest.raises(ValueError):
+            observer.export(**filters)
+    row['instanceIds'] = []
+    assert not observer.export(ids=[row['id']])[0]['records'][0]['diagnostics']
+    observer.unlink()
+    with pytest.raises(ValueError):
+        observer.export()
+
+
+def test_live_only_export_missing_trace_is_not_a_negative_decision(tmp_path):
+    observer = LiveComparisonObserver(None)
+    observer.link(str(make_db(tmp_path / 'live')))
+    record, = observer.export()[0]['records']
+    assert record['comparison']['status'] == 'live_only'
+    assert record['diagnostics'][0]['sameSecondSaved'] is False
+    assert '不代表未触发' in record['evidenceBoundary']

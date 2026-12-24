@@ -271,6 +271,25 @@ for (const empty of [false, true]) test(`loading does not mask an identical ${em
   assert.equal(node('inventory-rows').innerHTML, html);
 });
 
+test('a background overview never replaces open ranking details or the last inventory state', () => {
+  const { window, node, expand } = inventoryView();
+  const rule = 'T073_A5_NONE';
+  window.PaperUI.accountMount = (source, a) => `<details data-account="${source}:${a.id}"></details>`;
+  const candidateInventory = {definitions:[{id:rule, name:'A5'}], accounts:[{id:'a', rule, name:'A5', sizing:'martin11'}]};
+  const ranking = () => window.renderInventory({stateView:{view:'inventory', source:window.inventoryStateSource()}, candidateInventory});
+  ranking(); expand(rule);
+  const rows = node('inventory-rows');
+  assert.match(rows.innerHTML, /<section class="row-detail"[^>]*><p role="status">正在加载本策略/);
+  ranking();
+  const full = rows.innerHTML;
+  assert.match(full, /<section class="row-detail"[^>]*><h3>/);
+  assert.match(full, /data-account="inventory:a"/);
+  window.renderInventory({stateView:{view:'overview', source:'inventory'}});
+  assert.equal(rows.innerHTML, full);
+  node('inventory-search').listeners.input();
+  assert.equal(rows.innerHTML, full);
+});
+
 test('an engine error stays visible when the selected execution ledger is unavailable', () => {
   const { window, node } = inventoryView();
   const state = {paperBatches: {errors:{failed:'清单与规则不符'}, batches: [{ batchId:'failed', executionProfile:'v2-fok-v1', failure:'启动失败' }]}};

@@ -37,6 +37,10 @@ class ComparisonStub:
         self.path = None
         return self.query()
 
+    def export(self, **filters):
+        self.calls.append(('export', filters))
+        return {'schemaVersion': 1, 'records': []}, 'paper-live-comparison-test.json'
+
 
 @pytest.fixture
 def comparison_api(monkeypatch, tmp_path):
@@ -99,3 +103,12 @@ def test_comparison_connection_requires_json(comparison_api):
     _, request, _ = comparison_api
     code, payload = request("/link", {"path": "D:\\data"}, {"Content-Type": "text/plain"})
     assert code == 400 and "实盘对照请求必须为JSON" in payload["error"]
+
+
+def test_comparison_export_is_local_attachment_and_passes_filter_scope(comparison_api):
+    server, request, base = comparison_api
+    code, payload = request('/export', {'instanceId': 'selected', 'from': '2026-12-22', 'to': '2026-12-22',
+                                       'status': 'paper_only', 'ids': ['row-1']})
+    assert code == 200 and payload['schemaVersion'] == 1
+    assert server.live_comparison.calls[-1] == ('export', {'instance_id': 'selected', 'date_from': '2026-12-22',
+        'date_to': '2026-12-22', 'status': 'paper_only', 'ids': ['row-1']})

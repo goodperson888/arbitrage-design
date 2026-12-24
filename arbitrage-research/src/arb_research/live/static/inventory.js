@@ -273,17 +273,18 @@
   function detailMarkup(c, selected) {
     const source = c.batchId;
     const a = (c.accounts || []).find((x) => x.rule === selected && x.sizing === sizing);
+    const d = (c.definitions || []).find((x) => x.id === selected);
+    const section = `<section class="row-detail" aria-label="${esc(d?.name || a?.name || selected)}详情">`;
     if (latest.stateView && !latest.stateView.source.split(':')[3]?.split(',').includes(selected)) {
       // Start the independent history read in parallel with the richer SSE
       // projection. The persistent account node survives its arrival.
-      return `<p role="status">正在加载本策略的独立执行对照…</p>${a?.id ? UI.accountMount(source, a) : ''}`;
+      return `${section}<p role="status">正在加载本策略的独立执行对照…</p>${a?.id ? UI.accountMount(source, a) : ''}</section>`;
     }
-    const d = (c.definitions || []).find((x) => x.id === selected);
     if (!a || !d) return "";
     const h = d.historical || {}, p = a.position, up = a.byOutcome?.UP || {}, down = a.byOutcome?.DOWN || {};
     const events = (c.recentEvents || []).filter((e) => e.accountId === a.id).reverse().slice(0, 12);
     const historical = h.n != null ? `${num(h.n, 0)}笔 · 历史净收益${money(h.netPnl)} · 连续段最长连亏${num(h.maxSegmentLosses, 0)} / 跨断档${num(h.maxLosses, 0)}。仅为历史参数筛选，未计入上表新统计。` : "历史筛选依据保留在本批次冻结规则中；回测结果未写入本页账户。";
-    return `<section class="row-detail" aria-label="${esc(d.name)}详情"><h3>${esc(d.name)} · ${sizing === "fixed" ? "固定1U" : "11级倍投"}</h3>
+    return `${section}<h3>${esc(d.name)} · ${sizing === "fixed" ? "固定1U" : "11级倍投"}</h3>
       ${c.executionProfile ? `<p class="candidate-note">${esc(c.exportDisabledReason)} 不发送真实订单，执行结果仍是盘口快照模拟。</p>` : isNewMethods(c, d) ? '<p class="candidate-note">新方法候选目前用于纸上验证；接入实盘前仍需独立适配并验证执行，暂不提供实盘策略包导出。</p>' : exportMount(source, d.id, sizing)}
       ${comparisonTable(c, selected)}
       ${UI.accountMount(source, a, c.recentEvents)}
@@ -306,6 +307,9 @@
   }
 
   function render(state) {
+    // Hidden tabs poll an overview without ranking rows. It is not a switch
+    // to another ledger and must not tear down the open account forms.
+    if (state.stateView?.view === 'overview') return;
     latest = state;
     const batches = state.paperBatches?.batches || [], cohorts = observationCohorts(batches);
     const books = ledgers(state);

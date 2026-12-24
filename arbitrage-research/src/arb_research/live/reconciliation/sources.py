@@ -46,7 +46,7 @@ def _entity(kind, value):
                     runtime=_scalars(value.get("runtime"), ("sourceHash",)), sizing=_scalars(value.get("sizing"), ("mode",)),
                     **_scalars(value, ("definitionHash", "contentHash")))
     keys = {"instances": ("id", "contentHash", "createdUs", "configHash", "status"),
-            "orders": ("id", "instanceId", "side", "tokenId", "budget", "status", "remoteId", "createdUs", "decisionId"),
+            "orders": ("id", "instanceId", "side", "tokenId", "budget", "status", "remoteId", "createdUs", "decisionId", "orderType", "executionProfile"),
             "fills": ("id", "orderId", "status", "quantity", "price", "principal", "fee"),
             "positions": ("id", "orderId", "instanceId", "status", "quantity", "cost", "fee", "pnl")}[kind]
     result = _scalars(value, keys)
@@ -174,6 +174,9 @@ def read_v2(path: Path, *, max_entities=20000, max_events=50000, max_decoded_byt
                 if kind == "ATTEMPT":
                     compact["account"] = _compact_account(details.get("account"))
                 if kind == "RISK_REJECTED":
+                    compact.update(_scalars(details, ("stage", "blockingStage", "phase", "rejectionStage",
+                                                      "reason", "message", "code", "rejectionCode", "orderType",
+                                                      "executionProfile")))
                     reasons = details.get("reasons")
                     compact["reasons"] = [value[:256] for value in reasons[:16] if isinstance(value, str)] if isinstance(reasons, list) else []
                     if isinstance(details.get("market"), dict):
