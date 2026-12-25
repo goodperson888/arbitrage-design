@@ -6,7 +6,9 @@
   const { esc, stamp } = UI;
   const statusLabels = { matched: "已配对", account_mismatch: "账户状态不同", insufficient_evidence: "缺少证据", paper_only: "纸上仅记录", live_only: "实盘仅记录", pending: "未决", ambiguous: "无法唯一配对",
     budget_mismatch: "预算不同", step_mismatch: "倍投档位不同", initial_capital_mismatch: "初始分配不同", strategy_hash_mismatch: "策略/核心哈希不同",
-    live_pre_sign_blocked: "实盘签名前拦截", live_pre_send_blocked: "发送前拦截", live_fok_zero_fill: "平台FOK零成交", live_unknown: "UNKNOWN未确认" };
+    live_pre_sign_blocked: "实盘签名前拦截", live_pre_send_blocked: "发送前拦截", live_prepare_blocked: "本地准备订单失败",
+    live_risk_blocked: "本地风控拦截", live_venue_rejected: "平台拒绝", live_reject_unknown: "拒绝阶段证据不足",
+    live_fok_zero_fill: "平台FOK零成交", live_unknown: "UNKNOWN未确认" };
   const orderLabels = { anomaly: "数据异常", idle: "未触发或受限", blocked: "有信号未提交", ongoing: "本场进行中", pending: "等待结果", filled: "已成交", settled: "已结算", no_fill: "未成交", rejected: "已拒绝", canceled: "已取消", cancelled: "已取消", unknown: "状态未知", partial_filled: "部分成交" };
   const confidenceLabels = { decision_id: "同源决策标识配对", candidate: "候选关联，非同源影子", unmatched: "尚无对应记录", ambiguous: "存在多条候选，不能唯一配对" };
   const evidenceLabels = { budget: "本笔预算", step: "下注档位", initialCapital: "账户初始本金", initialCapital不同: "初始分配不同", quantity: "成交份额", vwap: "成交VWAP", fee: "费用", cost: "成本", pnl: "已结算净收益", decisionUs: "决策时间", executionUs: "实际成交时间", paperFill: "纸上成交证据", definitionHash: "规则指纹", sourceHash: "核心指纹" };
@@ -46,6 +48,48 @@
       : '<p>逐单对照按各实例实际启用范围判断；缺少启用证据时会标为缺少证据。</p>';
     return `<p>当前筛选日期：${esc(filters.from || "未指定起日")} 至 ${esc(filters.to || "未指定止日")}（北京时间，含结束日）。本次对照快照截止：${stamp(coverage.cutoffUs)}。</p><p>关联源已有记录覆盖（全部实例，未按筛选缩小）：纸上决策 ${range(first.length ? Math.min(...first) : null, last.length ? Math.max(...last) : null)}；实盘决策 ${range(coverage.live?.firstDecisionUs, coverage.live?.lastDecisionUs)}。</p><p>双方记录重叠范围：${range(coverage.overlap?.firstDecisionUs, coverage.overlap?.lastDecisionUs)}。数据起止只表示已保存记录范围，不代表期间每一秒都有完整证据。</p>${window}`;
   }
+  const instant = us => finite(us) ? `${stamp(us)}.${String(Number(us)%1000000).padStart(6,'0')}` : '—';
+  const millis = us => finite(us) ? `${number(us / 1000, 3)} ms` : '—';
+  function rejection(row, live) {
+    const block = row.blocking;
+    if (live.rejectOrigin === 'conflict') return '本地与回执证据冲突，无法判定';
+    if (block) {
+      const label = {pre_sign:'签名前', prepare:'准备订单时', pre_send:'发送前', risk:'风控阶段'}[block.stage] || '阶段不明';
+      return `本地${label} · ${block.reason || '未记录可公开原因'}${block.atUs ? ' · ' + instant(block.atUs) : ''}`;
+    }
+    if (live.rejectOrigin === 'venue') return `${live.rejectionReason || '平台拒绝'} · ${live.rejectionCode}`;
+    if (live.status === 'rejected') return [live.rejectionReason, '拒绝阶段证据不足，不能判为平台零成交'].filter(Boolean).join(' · ');
+    return '—';
+  }
+  function orderFacts(p, l) {
+    const facts = [], timing = l.executionTiming || {}, motion = l.entryMotion;
+    for (const [label, book] of [['决策盘口', l.decisionBook], ['发送前盘口', l.submissionBook]]) {
+      if (book) facts.push([label, '—', `${instant(book.atUs)} · ${bookFacts(book, book.atUs)}`]);
+    }
+    for (const [label, d] of [['本地拦截时盘口', l.localDepth], ['发送前深度复查', l.sendLiquidity]]) {
+      if (!d) continue;
+      const review = {entry:'只在入场', final:'最终复查', both:'两次复查'}[d.depthReview];
+      const test = d.advisoryOnly ? '仅记录，不作拦截' : d.allowed === true ? '通过' : d.allowed === false ? '未通过' : '';
+      facts.push([label, '—', [review, test, d.source && phaseNames[d.source],
+        finite(d.bestAsk) && `卖一 ${number(d.bestAsk,4)}`, `限价 ${number(d.cap,4)} 内可见 ${amount(d.availableShares,'份',4)}`,
+        `订单 ${amount(d.quantity,'份',4)}`, finite(d.requiredShares) && `需 ${amount(d.requiredShares,'份',4)}`,
+        finite(d.requiredBudget) && `需 ${amount(d.requiredBudget)} / 可用 ${amount(d.availableBudget)}`,
+        finite(d.rawAgeUs) && `原始年龄 ${millis(d.rawAgeUs)} / 接收 ${millis(d.receiptAgeUs)}`].filter(Boolean).join(' · ')]);
+    }
+    const post = l.rejectionDepth;
+    if (post) facts.push(['拒绝前后本机观察', '—', `卖一 ${number(post.send?.bestAsk,4)} → ${number(post.response?.bestAsk,4)} · 可见份额 ${number(post.beforeShares)} → ${number(post.availableShares)} · ${({updated:'已更新', no_update:'无新版本'})[post.status] || '复查不可用'}，非平台撮合时盘口`]);
+    if (l.metadataReview) facts.push(['市场参数复查','—',({failed:'失败', blocked:'拦截', unverified:'未验证', rechecking:'复查中', conflict:'冲突', verified:'已验证'})[l.metadataReview] || '—']);
+    if (l.transportCallStartedUs || l.transportReturnedUs) facts.push(['本机请求开始 / 返回', '—', `${instant(l.transportCallStartedUs)} / ${instant(l.transportReturnedUs)}`]);
+    if (l.executionTiming) facts.push(['本机耗时', '—', `识别至拦截 ${millis(timing.recognitionToBlockUs)} · 识别至发送 ${millis(timing.recognitionToSendUs)} · 最终复查 ${millis(timing.finalReviewUs)} · 请求往返 ${millis(timing.httpResponseUs)}`]);
+    facts.push(['观察动能（不参与交易）', '合约卖一分组 · 仅限已核对的纸上采样', motion ? `${instant(motion.atUs)} · ${motion.side} · BTC ${motion.group} · 卖一 ${number(motion.bestAsk,4)} · 限价内 ${amount(motion.depth,'份')}` : '未保存或无法核对']);
+    if (motion || p.move1 || p.move3 || p.move5) {
+      for (const sec of [1,3,5,10]) {
+        const w = motion?.windows?.[sec];
+        facts.push([`${sec} 秒变化`, sec === 10 ? '纸上无此窗口' : p[`move${sec}`] || '缺测', w ? `BTC ${signed(w.btcDelta)} · 合约卖一 ${signed(w.askDelta)}（${w.askGroup || '缺测'}） · 深度 ${signed(w.depthDelta,'份')}` : '缺测']);
+      }
+    }
+    return facts;
+  }
   function detailMarkup(row = {}) {
     const p = row.paper || {}, l = row.live || {}, match = row.match || {};
     const facts = [
@@ -58,7 +102,9 @@
       ["本笔预算", amount(p.budget), amount(l.budget)],
       ["下注档位（原记录值）", number(p.step, 0), number(l.step, 0)],
       ["账户初始本金", amount(p.initialCapital), amount(l.initialCapital)],
-      ["阻断阶段 / 原因", row.blocking ? `${row.blocking.stage === "pre_sign" ? "签名前" : "发送前"} · ${row.blocking.reason || "未记录原因"}` : "未记录", row.blocking ? `${row.blocking.stage === "pre_sign" ? "签名前" : "发送前"} · ${row.blocking.reason || "未记录原因"}` : "未记录"],
+      ["订单类型", "纸上模拟", l.typeConflict ? "类型证据冲突" : l.orderType || "未记录"],
+      ["阻断阶段 / 原因", "—", rejection(row,l)],
+      ...orderFacts(p,l),
       ["成交份额", amount(p.quantity, "份", 4), amount(l.quantity, "份", 4)],
       ["成交VWAP", number(p.vwap, 4), number(l.vwap, 4)],
       ["费用", amount(p.fee, "U", 5), amount(l.fee, "U", 5)],
@@ -177,7 +223,6 @@
   }
   function roundsMarkup(rows = []) {
     if (!rows.length) return '<p class="candidate-note">当前无已核对的场次。可关联历史数据库，或在下方单独回放脱敏报告。</p>';
-    const instant = us => finite(us) ? `${stamp(us)}.${String(Number(us)%1000000).padStart(6,'0')}` : '—';
     const probe = (v) => `${instant(v[0])}（EMA ${v[1] === true ? '通过' : v[1] === false ? '未通过' : '结果未知'}）`;
     return rows.map(r => {
       const p = r.paper || {}, t = r.trace || {}, a = p.attempt || {}, o = r.order || {};
@@ -200,6 +245,7 @@
         ['成交 / 回执', `模拟成交 ${instant(p.ledger?.executionUs || (a.status === 'filled' ? a.atUs : null))}`, `回执 ${instant(o.acknowledgedUs)} · 确认 ${instant(o.confirmedUs)}`],
         ['执行证据', a.executionBook ? bookFacts(a.executionBook,a.atUs) : '未记录',listFacts(r.events,stamp)]
       ];
+      if (o.entryMotion || a.move1 || a.move3 || a.move5) facts.push(...orderFacts(a, o));
       if (Object.keys(r.marketEvents || {}).length) facts.push(['报告同场事件','不绑定账户',listFacts(r.marketEvents,stamp)]);
       const label = `${stamp(r.startUs)} · ${r.strategyId} · ${r.mode === 'live' ? '实盘' : r.mode === 'observe' ? '观察' : '模式未知'} · ${t.side || '方向未记录'}`;
       return `<details data-fold="${esc(`round:${r.instanceId}:${r.mode}:${r.startUs}`)}"><summary>${esc(label)}<span class="lc-sub">${esc(r.reasons?.join('；') || '证据不足，展开查看')}</span></summary>

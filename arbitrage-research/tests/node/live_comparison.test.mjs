@@ -271,3 +271,33 @@ test('export request sends only selected filters and uses server attachment name
   assert.equal(result.filename, 'paper-live-comparison-20261222-0945.json');
   assert.equal(await result.blob.text(), '{}');
 });
+
+test('V2 local gate is not a platform refusal; motion buckets preserve missing and zero', () => {
+  const row = {status:'live_only', statusDetail:'live_pre_send_blocked', paper:{move1:'小幅回落'},
+    blocking:{stage:'pre_send',reason:'盘口余量不足'},
+    live:{orderType:'FOK', status:'rejected',rejectOrigin:'local', localDepth:{availableShares:'2.55',cap:'0.50'},
+      executionTiming:{recognitionToBlockUs:98000}, entryMotion:{side:'UP', atUs:1796608801000000, group:'短期反转',
+        windows:{'1':{btcDelta:0,askDelta:0.03,askGroup:'中幅上涨',depthDelta:null}}}}};
+  const html = LC.detailMarkup(row);
+  assert.match(html, /本地发送前 · 盘口余量不足/);
+  assert.equal(html.split('本地发送前 · 盘口余量不足').length, 2);
+  assert.match(html, /识别至拦截 98 ms/);
+  assert.match(html, /限价 0.5 内可见 2.55份/);
+  assert.match(html, /小幅回落/);
+  assert.match(html, /BTC 短期反转/);
+  assert.match(html, /BTC 0 · 合约卖一 \+0.03（中幅上涨） · 深度 —/);
+  assert.match(html, /纸上无此窗口/);
+  assert.doesNotMatch(html, /平台FOK零成交/);
+});
+
+test('explicit venue rejection, missing evidence and escaped details remain distinct', () => {
+  const venue = LC.detailMarkup({statusDetail:'live_venue_rejected', live:{rejectOrigin:'venue',
+    rejectionCode:'market_buy_minimum', rejectionReason:'费前本金低于最低金额',
+    sendLiquidity:{advisoryOnly:true,allowed:false}, rejectionDepth:{status:'updated',send:{bestAsk:0.48},response:{bestAsk:0.55}}}});
+  assert.match(venue, /费前本金低于最低金额 · market_buy_minimum/);
+  assert.match(venue, /仅记录，不作拦截/);
+  assert.match(venue, /0.48 → 0.55/);
+  const unknown = LC.detailMarkup({statusDetail:'live_reject_unknown', live:{status:'rejected',fok:null,rejectionReason:'<script>'}});
+  assert.match(unknown, /拒绝阶段证据不足/);
+  assert.doesNotMatch(unknown, /<script>|平台FOK零成交|非FOK/);
+});

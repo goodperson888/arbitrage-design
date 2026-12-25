@@ -201,7 +201,7 @@ def _read_day(db, source, account, start, end):
     sql = '''SELECT body FROM attempts WHERE source=? AND account=? AND at_us>=? AND at_us<?
              AND mode='paper' ORDER BY at_us'''
     fields = ('decisionUs', 'atUs', 'side', 'budget', 'step', 'cap', 'referenceAsk',
-              'status', 'reason', 'vwap', 'actualDelayMs', 'cost', 'clockSynced')
+              'status', 'reason', 'vwap', 'actualDelayMs', 'cost', 'clockSynced', 'move1', 'move3', 'move5')
     for body, in db.execute(sql, (source, account, start, end)):
         a = json.loads(body)
         market = a['marketId']

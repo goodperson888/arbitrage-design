@@ -379,6 +379,9 @@ def test_unknown_and_fok_zero_fill_are_not_reported_as_losses():
     live = snapshot()
     live["orders"]["order"].update(status="CANCELED", orderType="FOK")
     live["fills"], live["positions"] = {}, {}
+    canceled = compare(live, {"inventory": paper_events()})[0][0]
+    assert canceled["statusDetail"] != "live_fok_zero_fill"  # no venue evidence
+    live['orders']['order']['remoteId'] = 'confirmed-cancel'
     fok = compare(live, {"inventory": paper_events()})[0][0]
     assert fok["statusDetail"] == "live_fok_zero_fill"
     assert fok["live"]["quantity"] is None
@@ -438,7 +441,7 @@ def test_diagnostic_export_reads_selected_seconds_beyond_recent_24_and_redacts(t
         db.executescript('CREATE TABLE meta(key TEXT, body TEXT); CREATE TABLE attempts(source TEXT,account TEXT,at_us INTEGER,mode TEXT,body TEXT)')
         attempt = dict(firstUs=start+89_004_000, decisionUs=start+89_004_000, atUs=start+89_317_000, side='UP', status='filled',
                        marketId='btc-updown-5m-1797903900', endUs=start+300_000_000, actualDelayMs=313,
-                       vwap='0.36', referenceAsk='0.30', reason='private-secret')
+                       vwap='0.36', referenceAsk='0.30', move1='高位回落', move3='private-secret', reason='private-secret')
         db.execute('INSERT INTO attempts VALUES(?,?,?,?,?)', ('inventory', account, start+89_317_000, 'paper', json.dumps(attempt)))
     db.close()
     before = path.read_bytes(), paper.read_bytes()
@@ -457,6 +460,7 @@ def test_diagnostic_export_reads_selected_seconds_beyond_recent_24_and_redacts(t
     assert record['comparison']['status'] == 'paper_only'
     diag, = record['diagnostics']
     assert diag['paper']['attempts'][0]['actualDelayMs'] == 313
+    assert diag['paper']['attempts'][0]['move1'] == '高位回落'
     assert diag['anchorUs'] == start+89_004_000 and diag['sameSecondSaved']
     assert [t['book']['bestAsk'] for t in diag['traceTimeline']] == ['0.23', '0.75', '0.67']
     assert diag['traceTimeline'][1]['book']['levels'] == [['0.75', '5']]
@@ -479,3 +483,131 @@ def test_live_only_export_missing_trace_is_not_a_negative_decision(tmp_path):
     assert record['comparison']['status'] == 'live_only'
     assert record['diagnostics'][0]['sameSecondSaved'] is False
     assert '不代表未触发' in record['evidenceBoundary']
+
+
+def _rejected(**fields):
+    data = snapshot()
+    data['orders']['order'].update(status='REJECTED', **fields)
+    data['positions'], data['fills'] = {}, {}
+    return data
+
+
+@pytest.mark.parametrize('stage,classification', [
+    ('SIGN_GATE_REJECTED', 'live_pre_sign_blocked'), ('PREPARE_REJECTED', 'live_prepare_blocked'),
+    ('SEND_GATE_REJECTED', 'live_pre_send_blocked'),
+])
+def test_local_rejection_and_timing_survive_compaction_and_export(tmp_path, stage, classification):
+    data = _rejected(execution=dict(rules=dict(orderType='FOK', private='DO_NOT_COPY')),
+                     rejectStage=stage, reason='限价内完整预算深度不足；DO_NOT_COPY',
+                     metadataReview=dict(result='blocked', remaining='DO_NOT_COPY'),
+                     executionTiming=dict(durations=dict(recognitionToBlockUs=123400, prepareUs=-1, secret=123)),
+                     localDepth=dict(bestAsk='0.40', availableShares='1.25', quantity='4', cap='0.50',
+                                     rawAgeUs=95000, receiptAgeUs=7500, source='market_stream', path='DO_NOT_COPY'))
+    path = make_db(tmp_path / 'live', data)
+    before = path.read_bytes()
+    observer = LiveComparisonObserver(None)
+    row, = observer.link(str(path))['rows']
+    assert row['live']['fok'] is True and row['live']['rejectOrigin'] == 'local'
+    assert row['statusDetail'] == classification and row['blocking']['rejectStage'] == stage
+    assert observer.query(status=classification)['total'] == 1
+    assert observer.query(status='live_fok_zero_fill')['total'] == 0
+    file, _ = observer.export(ids=[row['id']])
+    live = file['records'][0]['comparison']['live']
+    assert live['rejectStage'] == stage and live['rejectionReason'] == '限价内完整预算深度不足'
+    assert live['localDepth']['availableShares'] == '1.25' and live['metadataReview'] == 'blocked'
+    assert live['executionTiming'] == dict(recognitionToBlockUs=123400)
+    assert live['fok'] is True and live['orderType'] == 'FOK'
+    assert 'DO_NOT_COPY' not in json.dumps([read_v2(path), row, file])
+    assert path.read_bytes() == before
+
+
+def test_venue_rejection_snapshot_and_motion_round_trip(tmp_path):
+    data = _rejected(prepared=dict(orderType='FOK', signature='DO_NOT_COPY'), rejectionCode='fok_not_filled',
+                     reason='DO_NOT_COPY', remoteId='DO_NOT_COPY',
+                     sendLiquidity=dict(allowed=False, advisoryOnly=True, depthReview='entry', cap='0.5',
+                                        quantity='4', availableShares='2.3', message='DO_NOT_COPY'),
+                     rejectionDepth=dict(status='updated', send=dict(bestAsk='0.48', source='market_stream'),
+                                         response=dict(bestAsk='0.55', rawAgeUs=32500, wallet='DO_NOT_COPY')))
+    t = AT + 1_000_000
+    data['orders']['order']['comparisonEvidence'].update(
+        submittedUs=t+30000, transportCallStartedUs=t+31000, transportReturnedUs=t+120000, acknowledgedUs=t+120000,
+        submissionSnapshot=dict(atUs=t+30000, books=dict(DOWN=dict(asks=[['0.73','1']]),
+            UP=dict(asks=[['0.48', '1.5']], receivedUs=t+20000, sourceUs=t, freshnessSource='market_stream', secret='DO_NOT_COPY'))),
+        entryMotion=dict(version=1, side='UP', atUs=t, group='短期反转', bestAsk=.48, depth=2.3, cap=.5,
+                         windows={'1':dict(btcDelta=-4.3, askDelta=-.05, depthDelta=0, secret='DO_NOT_COPY'),
+                                  '3':dict(btcDelta=None, askDelta=.03, depthDelta=-1.1),
+                                  '5':dict(btcDelta=0, askDelta=None), '10':dict(askDelta=0),
+                                  '11':dict(btcDelta='DO_NOT_COPY')}))
+    path = make_db(tmp_path / 'live', data)
+    observer = LiveComparisonObserver(None)
+    row, = observer.link(str(path))['rows']
+    assert row['statusDetail'] == 'live_fok_zero_fill'
+    assert row['live']['rejectOrigin'] == 'venue' and not row['blocking']
+    payload = observer.export()[0]
+    assert 'DO_NOT_COPY' not in json.dumps(payload)
+    live = payload['records'][0]['comparison']['live']
+    assert live['rejectionCode'] == 'fok_not_filled' and live['fok'] is True
+    assert live['transportReturnedUs'] == t+120000 and live['submissionBook']['bestAsk'] == '0.48'
+    assert live['sendLiquidity']['allowed'] is False and live['sendLiquidity']['advisoryOnly'] is True
+    assert live['rejectionDepth']['response']['bestAsk'] == '0.55'
+    motion = live['entryMotion']
+    assert motion['group'] == '短期反转' and sorted(motion['windows']) == ['1', '10', '3', '5']
+    assert motion['windows']['1']['askGroup'] == '高位回落' and motion['windows']['1']['depthDelta'] == 0
+    assert motion['windows']['3']['askGroup'] == '中幅上涨' and motion['windows']['3']['btcDelta'] is None
+    assert 'askGroup' not in motion['windows']['5'] and motion['windows']['10']['askGroup'] == '横盘'
+
+
+@pytest.mark.parametrize('fields,fok,detail', [
+    ({}, None, 'live_reject_unknown'),
+    (dict(executionProfile='NON_FOK', reason='FOK', rejectionCode='DO_NOT_COPY'), None, 'live_reject_unknown'),
+    (dict(prepared={'orderType':'FAK'}), False, 'live_reject_unknown'),
+    (dict(execution={'rules':{'orderType':'FOK'}}, prepared={'orderType':'GTD'}), None, 'live_reject_unknown'),
+    (dict(orderType='FOK', rejectionCode='market_buy_minimum'), True, 'live_venue_rejected'),
+    (dict(orderType='FOK', rejectionCode='post_only_mode'), True, 'live_venue_rejected'),
+    (dict(orderType='FOK', rejectStage='SIGN_GATE_REJECTED', rejectionCode='fok_not_filled'), True, 'live_reject_unknown'),
+])
+def test_unknown_order_type_is_not_false_or_proof_of_zero(tmp_path, fields, fok, detail):
+    data = _rejected(**fields)
+    if not fields:
+        data['orders']['order']['comparisonEvidence']['acknowledgedUs'] = AT+2000000
+    observer = LiveComparisonObserver(None)
+    row, = observer.link(str(make_db(tmp_path / 'live', data)))['rows']
+    assert row['live']['fok'] is fok and row['statusDetail'] == detail
+    payload = observer.export()[0]
+    assert payload['records'][0]['comparison']['live']['fok'] is fok
+    assert 'DO_NOT_COPY' not in json.dumps(payload)
+
+
+def test_legacy_rejection_event_requires_exact_order_and_identity(tmp_path):
+    data = _rejected()
+    for i, (oid, iid) in enumerate([('other', 'instance'), ('order', 'instance')]):
+        data['events'].append(dict(type='SEND_GATE_REJECTED', atUs=AT+2_000_000+i,
+                                   details=dict(orderId=oid, instanceId=iid, reasons=['信号过期或已换场'])))
+    row, = compare(read_v2(make_db(tmp_path / 'live', data)), {})[0]
+    assert row['live']['rejectedUs'] == AT+2_000_001 and row['statusDetail'] == 'live_pre_send_blocked'
+    data['events'][-1]['details']['instanceId'] = 'other'
+    row, = compare(data, {})[0]
+    assert row['statusDetail'] == 'live_reject_unknown'
+
+
+@pytest.mark.parametrize('changes', [dict(side='DOWN'), dict(atUs=AT), dict(version=2), dict(group='私密内容')])
+def test_mismatched_motion_is_omitted(changes):
+    data = snapshot()
+    motion = dict(version=1, side='UP', atUs=AT+1_000_000, group='强顺势', windows={'1': {'askDelta':0}})
+    motion.update(changes)
+    data['orders']['order']['comparisonEvidence']['entryMotion'] = motion
+    row, = compare(data, {})[0]
+    assert not row['live'].get('entryMotion')
+
+
+def test_paper_motion_uses_only_exact_cached_attempt_and_does_not_change_ledger():
+    observer = LiveComparisonObserver(None)
+    observer.rows, observer.instances = compare(snapshot(), {'inventory': paper_events()})
+    attempt = dict(decisionUs=AT+1_000_000, side='UP', move1='大幅上涨', move3='敏感字段')
+    observer.rounds = [dict(instanceId='instance', startUs=AT, strategyId='rule', sizing='fixed',
+                            mode='live', paper=dict(attempt=attempt))]
+    paper = observer.query()['rows'][0]['paper']
+    assert paper['move1'] == '大幅上涨' and 'move3' not in paper
+    assert 'move1' not in observer.rows[0]['paper']
+    attempt['decisionUs'] += 1
+    assert 'move1' not in observer.query()['rows'][0]['paper']

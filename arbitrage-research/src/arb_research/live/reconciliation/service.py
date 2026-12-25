@@ -12,6 +12,7 @@ import time
 
 from .matcher import DETAIL_LABELS, LABELS, compare, number, _rejections
 from .history import DecisionHistory
+from .order_evidence import MOVES
 from .sources import PaperJournalReader, read_v2, resolve_v2_path
 
 
@@ -71,6 +72,25 @@ def _summary(rows):
                   paperAllSettledPnl=str(sum(all_p, Decimal(0))) if all_p else None,
                   liveAllSettledPnl=str(sum(all_l, Decimal(0))) if all_l else None)
     return counts
+
+
+def _page_evidence(rows, rounds):
+    """Use already-indexed paper attempts, never read SQLite on the UI polling path."""
+    index = {(r['instanceId'], r['startUs']): r for r in rounds if r.get('mode') == 'live'}
+    page = []
+    for row in rows:
+        ids = row.get('instanceIds', [])
+        cached = index.get((ids[0], row.get('startUs'))) if len(ids) == 1 else None
+        paper = row.get('paper') or {}
+        if (cached and row['status'] != 'ambiguous' and paper.get('decisionUs')
+                and 'strategy_hash_mismatch' not in row['match'].get('classifications', ())
+                and all(row.get(k) == cached.get(k) for k in ('strategyId', 'sizing'))):
+            attempt = cached.get('paper', {}).get('attempt') or {}
+            if attempt.get('side') == row.get('side') and attempt.get('decisionUs') == paper['decisionUs']:
+                moves = {k: attempt[k] for k in ('move1', 'move3', 'move5') if attempt.get(k) in MOVES}
+                row = dict(row, paper=dict(paper, **moves))
+        page.append(row)
+    return page
 
 
 class LiveComparisonObserver:
@@ -319,5 +339,5 @@ class LiveComparisonObserver:
             return deepcopy(dict(link=dict(linked=path is not None, path=str(path) if path else "", readOnly=True),
                 meta=meta, instances=instances, rounds=rounds[:24], roundCount=len(rounds),
                 filters=dict(instanceId=instance_id, **{"from": date_from, "to": date_to}, status=status),
-                summary=_summary(selected), rows=selected[(page - 1) * page_size:page * page_size],
+                summary=_summary(selected), rows=_page_evidence(selected[(page - 1) * page_size:page * page_size], rounds),
                 total=total, page=page, pageSize=page_size, totalPages=total_pages))

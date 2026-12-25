@@ -7,6 +7,7 @@ import sqlite3
 import time
 import zlib
 
+from .order_evidence import LOCAL, MOVES, REASONS, safe_details
 from .history import DecisionHistory, diagnostics_path
 from .matcher import DETAIL_LABELS, LABELS
 from .replay import PHASES, ROUND, SECOND, SIDES, paper_slot
@@ -22,14 +23,16 @@ _BLOCKS = ('盘口缺失', '盘口时间戳缺失', '盘口来源超过2秒', '�
            'ATR或价格预热中', '等待本场60秒Spot历史', '距离时间分数不足1', '趋势与距离方向不一致',
            '等待同向真实翻转交集', '盘口陈旧', '盘口超过2秒')
 _ENUMS = dict(status=_STATUS, statusDetail=tuple(DETAIL_LABELS), side=SIDES, sizing=('fixed', 'martin11'),
-              mode=('live', 'paper'), stage=(*PHASES, 'pre_sign', 'pre_send', 'unknown'),
+              mode=('live', 'paper'), stage=(*PHASES, 'pre_sign', 'pre_send', 'prepare', 'unknown'),
+              rejectStage=tuple(LOCAL), rejectOrigin=('local', 'venue', 'unknown', 'conflict'),
+              move1=MOVES, move3=MOVES, move5=MOVES,
               state=_STATES, source=('inventory', 'legacy', 't121-v1'),
               freshnessSource=('market_stream', 'clob_rest_snapshot', 'missing'),
               amountMode=('principal', 'budget', 'total', 'fee_inclusive'),
-              confidence=('candidate', 'decision_id', 'unmatched', 'ambiguous'), reason=_BLOCKS)
+              confidence=('candidate', 'decision_id', 'unmatched', 'ambiguous'), reason=(*_BLOCKS, *REASONS))
 _BOOLS = ('executionComparable', 'accountComparable', 'settledComparable', 'probeAllowed',
           'probeQuotePassed', 'synced', 'clockSynced', 'fok', 'secondsOnly')
-_NUMBERS = '''atUs decisionUs executionUs startUs endUs marketStartUs marketEndUs submittedUs acknowledgedUs
+_NUMBERS = '''atUs rejectedUs decisionUs executionUs startUs endUs marketStartUs marketEndUs submittedUs acknowledgedUs
 confirmedUs budget step level initialCapital quantity vwap fee cost pnl probeAtUs spot spotSourceUs anchor
 barEndUs barReceivedUs atr score askMin strategyCap feeRate feeExponent bestAsk bestAskShares tickSize cap
 availableShares minShares sourceUs receivedUs verifiedUs requestedUs rawSourceUs rawReceivedUs wsSourceUs
@@ -69,6 +72,10 @@ def _comparison(row):
         result['slug'] = row['slug']
     for key in ('paper', 'live', 'blocking', 'match'):
         result[key] = _fields(row[key]) if row.get(key) else None
+    if result['live'] is not None:
+        live = result['live']
+        live.update(safe_details(row['live'], result.get('side'), live.get('decisionUs')))
+        live['fok'] = live['orderType'] == 'FOK' if live.get('orderType') else None
     if result['match'] is not None:
         result['match']['classifications'] = [k for k in DETAIL_LABELS if k in row['match'].get('classifications', ())]
     return result

@@ -6,6 +6,8 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 
+from .order_evidence import LOCAL, VENUE, project, reasons as safe_reasons
+
 
 LABELS = dict(matched="已配对", paper_only="仅纸上记录", live_only="仅实盘记录", ambiguous="多条证据，无法唯一配对",
               pending="等待订单确认或结算", account_mismatch="预算、档位或策略定义不同", insufficient_evidence="证据不足")
@@ -16,6 +18,10 @@ DETAIL_LABELS = dict(
     strategy_hash_mismatch="策略/核心哈希不同",
     live_pre_sign_blocked="实盘签名前拦截",
     live_pre_send_blocked="发送前拦截",
+    live_prepare_blocked="本地准备订单失败",
+    live_risk_blocked="本地风控拦截",
+    live_venue_rejected="平台拒绝",
+    live_reject_unknown="拒绝阶段证据不足",
     live_fok_zero_fill="平台FOK零成交",
     live_unknown="UNKNOWN未确认",
     paper_only="纸上仅记录",
@@ -195,6 +201,11 @@ def live_records(snapshot):
         if event.get("type") == "ATTEMPT" and details.get("mode") == "live":
             pending = (details.get("account") or {}).get("pending") or {}
             attempts[str(details.get("instanceId"))].append((pending, (details.get("account") or {}).get("step")))
+    legacy = defaultdict(list)
+    for event in snapshot['events']:
+        details = event.get('details') or {}
+        if event.get('type') in LOCAL and details.get('orderId'):
+            legacy[str(details['orderId'])].append(event)
     records = []
     for order_id, order in snapshot["orders"].items():
         iid = str(order.get("instanceId") or "")
@@ -205,8 +216,28 @@ def live_records(snapshot):
         m = market(order.get("market") or evidence.get("market"))
         candidates = [p for p in attempts[iid] if p[0].get("side") == order.get("side") and _same_market(m, market(p[0].get("market")))]
         pending, old_step = candidates[0] if len(candidates) == 1 else ({}, None)
-        order_type = str(order.get("orderType") or order.get("executionProfile") or
-                         evidence.get("orderType") or evidence.get("executionProfile") or "")
+        audit = dict(order['audit']) if 'audit' in order else project(order)
+        blocks = legacy.get(str(order_id), ())
+        if len(blocks) == 1 and order.get('status') == 'REJECTED':
+            event = blocks[0]
+            detail = event['details']
+            if (detail.get('instanceId', iid) == iid and detail.get('side', order.get('side')) == order.get('side')
+                    and (not detail.get('decisionId') or detail['decisionId'] == (order.get('decisionId') or evidence.get('decisionId')))
+                    and audit.get('rejectStage', event['type']) == event['type']):
+                event_type = detail.get('audit', {}).get('orderType')
+                if event_type and not audit.get('typeConflict'):
+                    if audit.get('orderType', event_type) != event_type:
+                        audit.pop('orderType')
+                        audit['typeConflict'] = True
+                    else:
+                        audit['orderType'] = event_type
+                for key in ('localDepth', 'metadataReview', 'executionTiming'):
+                    if key in detail.get('audit', {}):
+                        audit.setdefault(key, detail['audit'][key])
+                audit.update(rejectStage=event['type'], rejectedUs=stamp(event.get('atUs')))
+                if detail.get('reasons'):
+                    audit.setdefault('rejectionReason', next(iter(safe_reasons(detail['reasons'])), None))
+        order_type = audit.get('orderType')
         record = dict(instance, market=m, side=str(order.get("side") or "").upper(), orderId=str(order_id),
             remoteId=order.get("remoteId"), budget=numeric(evidence.get("budget", order.get("budget"))),
             step=stamp(evidence.get("step", old_step)),
@@ -216,8 +247,8 @@ def live_records(snapshot):
             submittedUs=stamp(evidence.get("submittedUs")), acknowledgedUs=stamp(evidence.get("acknowledgedUs")),
             confirmedUs=stamp(evidence.get("confirmedUs")),
             decisionId=str(order.get("decisionId") or evidence.get("decisionId") or ""),
-            quantity=None, vwap=None, fee=None, cost=None, pnl=None, status="unknown", orderType=order_type,
-            fok="FOK" in order_type.upper(), _ambiguous=False)
+            quantity=None, vwap=None, fee=None, cost=None, pnl=None, status="unknown", **audit,
+            fok=order_type == 'FOK' if order_type else None, _ambiguous=False)
         # Current instance allocation may have changed; never infer historical capital from current config.
         if record["initialCapital"] is None:
             record["_missingCapital"] = True
@@ -257,8 +288,24 @@ def live_records(snapshot):
     blocks = {(b['instanceId'], b['decisionId']): b for b in _rejections(snapshot)}
     for record in records:
         block = blocks.get((record['instanceId'], record.get('decisionId')))
-        if block and block['side'] == record['side'] and _same_market(block['market'], record['market']):
-            record['blocking'] = block
+        if record['rawStatus'] != 'REJECTED':
+            continue
+        stage, code = record.get('rejectStage'), record.get('rejectionCode')
+        risk = block and block['side'] == record['side'] and _same_market(block['market'], record['market'])
+        sent = any(record.get(k) is not None for k in ('submittedUs', 'transportCallStartedUs', 'acknowledgedUs'))
+        if (record['_ambiguous'] or record.get('quantity') or (stage or risk) and (code or sent or record.get('remoteId'))
+                or code == 'fok_not_filled' and (record.get('typeConflict') or record.get('fok') is False)):
+            record['rejectOrigin'] = 'conflict'
+        elif stage in LOCAL:
+            record['rejectOrigin'] = 'local'
+            record['blocking'] = dict(stage=LOCAL[stage], rejectStage=stage, atUs=record.get('rejectedUs'),
+                                      reason=record.get('rejectionReason') or '未记录可公开原因')
+        elif risk:
+            record.update(blocking=block, rejectOrigin='local')
+        elif code in VENUE:
+            record['rejectOrigin'] = 'venue'
+        else:
+            record['rejectOrigin'] = 'unknown'
     return records, metadata
 
 
@@ -295,19 +342,13 @@ def _rejections(snapshot):
         if rejection.get("market") and not _same_market(m, market(rejection["market"])):
             continue
         raw_stage = next((rejection.get(name) for name in
-                          ("blockingStage", "stage", "phase", "rejectionStage") if rejection.get(name)), "")
-        raw_stage = str(raw_stage)
-        stage_lower = raw_stage.lower()
-        if any(value in stage_lower for value in ("sign", "signature", "签名")):
-            stage = "pre_sign"
-        else:
-            # A RISK_REJECTED without a recorded stage is conservatively shown
-            # as a send-boundary block, never as a platform fill result.
-            stage = "pre_send"
-        reasons = rejection.get("reasons") or []
-        reason = str(rejection.get("reason") or rejection.get("message") or (reasons[0] if reasons else "未记录原因"))
+                          ('rejectStage', 'blockingStage', 'stage', 'phase', 'rejectionStage') if rejection.get(name)), '')
+        stage = LOCAL.get(str(raw_stage), {'pre_sign': 'pre_sign', 'prepare': 'prepare', 'pre_send': 'pre_send',
+                                           'preflight': 'pre_send'}.get(str(raw_stage), 'risk'))
+        reasons = safe_reasons([rejection.get('reason'), rejection.get('message'), *(rejection.get('reasons') or [])])
+        reason = reasons[0] if reasons else '未记录可公开原因'
         result.append(dict(instanceId=key[0], decisionId=key[1], market=m, side=side,
-                           reasons=reasons, reason=reason, stage=stage, rawStage=raw_stage,
+                           reasons=reasons, reason=reason, stage=stage,
                            atUs=rejection.get('atUs')))
     return result
 
@@ -321,10 +362,13 @@ def _in_window(record, instance):
 def _public_record(record):
     if record is None:
         return None
+    extra = ("rejectStage", "rejectionCode", "rejectOrigin", "rejectionReason", "rejectedUs", "typeConflict",
+            "localDepth", "sendLiquidity", "rejectionDepth", "decisionBook", "submissionBook", "entryMotion",
+            "executionTiming", "metadataReview", "transportCallStartedUs", "transportReturnedUs", "dueUs", "amountMode", "cap")
     keys = ("status", "orderId", "remoteId", "decisionUs", "executionUs", "submittedUs", "acknowledgedUs", "confirmedUs", "rawStatus", "orderType", "fok", "budget", "step", "initialCapital", "quantity", "vwap", "fee", "cost", "pnl")
     return dict(recordId=_id(record.get("source"), record.get("paperAccountId"), record.get("fingerprint"),
                            record.get("instanceId"), record.get("orderId"), record["market"], record["side"]),
-                **{key: record.get(key) for key in keys})
+                **{key: record.get(key) for key in keys}, **{key: record[key] for key in extra if key in record})
 
 
 def _row(paper, live, *, status=None, instances=None, blocking=None):
@@ -389,15 +433,22 @@ def _row(paper, live, *, status=None, instances=None, blocking=None):
     if any(value in reason_set for value in ("definitionHash不同", "sourceHash不同")):
         detail_codes.append("strategy_hash_mismatch")
     if blocking:
-        detail_codes.append("live_pre_sign_blocked" if blocking.get("stage") == "pre_sign" else "live_pre_send_blocked")
+        detail_codes.append({'pre_sign': 'live_pre_sign_blocked', 'prepare': 'live_prepare_blocked',
+                             'pre_send': 'live_pre_send_blocked'}.get(blocking.get('stage'), 'live_risk_blocked'))
         reasons.append(f"{DETAIL_LABELS[detail_codes[-1]]}：{blocking.get('reason') or '未记录原因'}")
     live_raw = str((live or {}).get("rawStatus") or "").upper()
     if live_raw == "UNKNOWN":
         detail_codes.append("live_unknown")
-    elif (live and not blocking and status != 'ambiguous' and live.get('fok') and not live.get('quantity')
-          and (live_raw in {'CANCELED', 'CANCELLED'} or (live_raw == 'REJECTED' and live.get('acknowledgedUs')))):
-        detail_codes.append("live_fok_zero_fill")
-        reasons.append("平台FOK订单未产生已确认成交")
+    elif live and not blocking and status != 'ambiguous' and live_raw in ('REJECTED', 'CANCELED', 'CANCELLED'):
+        venue = live.get('rejectOrigin') == 'venue'
+        if (not live.get('quantity') and not live.get('typeConflict') and live.get('fok') is not False and
+                ((venue and live.get('rejectionCode') == 'fok_not_filled') or
+                 (live_raw in ('CANCELED', 'CANCELLED') and live.get('fok') and live.get('remoteId')))):
+            detail_codes.append('live_fok_zero_fill')
+            reasons.append('平台FOK订单未产生已确认成交')
+        elif live_raw == 'REJECTED':
+            detail_codes.append('live_venue_rejected' if venue else 'live_reject_unknown')
+            reasons.append(live.get('rejectionReason') if venue else '拒绝阶段缺失或证据冲突，不判为平台 FOK 零成交')
     if not paper and live:
         detail_codes.append("live_only")
     elif paper and not live and not blocking:

@@ -8,11 +8,13 @@ import sqlite3
 import time
 import zlib
 
+from .order_evidence import LOCAL, project, reasons as safe_reasons
+
 
 MAX_BODY = 2 * 1024 * 1024
 KINDS = ("bundles", "instances", "orders", "fills", "positions")
 PAPER_KINDS = {"ACCOUNT_STARTED", "ATTEMPT", "FILLED", "SETTLED", "NO_FILL", "RESIZE_REJECTED"}
-EVENT_KINDS = ("ATTEMPT", "RISK_REJECTED", "LIVE_PAUSED", "INSTANCE_STOPPED", "STRATEGY_ACTIVATED", "LIVE_ENABLED", "PROCESS_STARTED")
+EVENT_KINDS = (*LOCAL, "ATTEMPT", "RISK_REJECTED", "LIVE_PAUSED", "INSTANCE_STOPPED", "STRATEGY_ACTIVATED", "LIVE_ENABLED", "PROCESS_STARTED")
 
 
 class ScanLimit(ValueError):
@@ -46,12 +48,13 @@ def _entity(kind, value):
                     runtime=_scalars(value.get("runtime"), ("sourceHash",)), sizing=_scalars(value.get("sizing"), ("mode",)),
                     **_scalars(value, ("definitionHash", "contentHash")))
     keys = {"instances": ("id", "contentHash", "createdUs", "configHash", "status"),
-            "orders": ("id", "instanceId", "side", "tokenId", "budget", "status", "remoteId", "createdUs", "decisionId", "orderType", "executionProfile"),
+            "orders": ("id", "instanceId", "side", "tokenId", "budget", "status", "remoteId", "createdUs", "decisionId"),
             "fills": ("id", "orderId", "status", "quantity", "price", "principal", "fee"),
             "positions": ("id", "orderId", "instanceId", "status", "quantity", "cost", "fee", "pnl")}[kind]
     result = _scalars(value, keys)
     if kind == "orders":
-        result.update(market=_market(value.get("market")), comparisonEvidence=_evidence(value.get("comparisonEvidence")))
+        result.update(market=_market(value.get("market")), comparisonEvidence=_evidence(value.get("comparisonEvidence")),
+                      audit=project(value))
     return result
 
 
@@ -173,12 +176,16 @@ def read_v2(path: Path, *, max_entities=20000, max_events=50000, max_decoded_byt
                 compact = _scalars(details, ("instanceId", "mode", "decisionId", "side"))
                 if kind == "ATTEMPT":
                     compact["account"] = _compact_account(details.get("account"))
-                if kind == "RISK_REJECTED":
-                    compact.update(_scalars(details, ("stage", "blockingStage", "phase", "rejectionStage",
-                                                      "reason", "message", "code", "rejectionCode", "orderType",
-                                                      "executionProfile")))
-                    reasons = details.get("reasons")
-                    compact["reasons"] = [value[:256] for value in reasons[:16] if isinstance(value, str)] if isinstance(reasons, list) else []
+                if kind in LOCAL:
+                    compact.update(_scalars(details, ('orderId',)))
+                    compact['audit'] = project(dict(details, rejectStage=kind))
+                if kind in LOCAL or kind == "RISK_REJECTED":
+                    stages = ('pre_sign', 'pre_send', 'preflight', 'prepare', *LOCAL)
+                    compact.update({k: details[k] for k in ('stage', 'blockingStage', 'phase', 'rejectionStage', 'rejectStage')
+                                    if details.get(k) in stages})
+                    raw = details.get('reasons')
+                    compact['reasons'] = safe_reasons([details.get('reason'), details.get('message'),
+                                                       *(raw[:16] if isinstance(raw, list) else [])])
                     if isinstance(details.get("market"), dict):
                         compact["market"] = _market(details["market"])
                 result["events"].append(dict(seq=seq, atUs=at, type=kind, details=compact))
