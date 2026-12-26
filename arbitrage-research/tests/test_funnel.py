@@ -60,6 +60,13 @@ def test_real_catalogue_grouping_and_summary_only(tmp_path):
         assert d['counts']['all']==937 and d['groups']==392 and d['page']==14
         assert len(f.listing(dict(pool='queue'))['rows'])==6
         assert e.db.total_changes==before and not f.file.exists()
+        group = next(group for group in f.listing({})['rows'] if len(group)>1)
+        for r in group[:2]:
+            f.change(dict(key=r['key'],focus='重点研究'))
+        pinned = f.listing(dict(pool='focus'))
+        assert pinned['groups']==2 and all(len(g)==1 for g in pinned['rows'])
+        assert {g[0]['key'] for g in pinned['rows']}=={r['key'] for r in group[:2]}
+        assert e.db.total_changes==before
     finally:
         e.close()
 
@@ -136,3 +143,66 @@ def test_motion_control_checkpoint_and_conflict_isolation(tmp_path):
     restarted.tick()
     assert '冲突' in restarted.error
     assert not restarted.listing({})['counts']['research']
+
+
+def test_focus_carries_failed_version_across_restart_without_reviving(tmp_path):
+    inv = inventory()
+    inv.public_state['accounts'][0].update(stopped=True,capLossCycles=1)
+    before = deepcopy(inv.public_state)
+    rows = list(trades([False, True]))
+    collect(tmp_path, rows[:3])
+    f = Funnel(Lab(tmp_path),inv)
+    key = 'inventory:'+RULE['id']
+    f.change(dict(rules=dict(DEFAULTS,automatic=False)))
+    f.change(dict(key=key,focus='尝试挽救'))
+    f.change(dict(key=key,focus='实盘中'))
+    f = Funnel(Lab(tmp_path),inv)
+    f.tick()
+    f.lab.thread.join(3)
+    f.tick()
+    d = f.listing(dict(pool='focus'))
+    assert d['counts']['focus']==d['counts']['failed']==1 and not d['counts']['passed']
+    assert d['rows'][0][0]['focus']=='实盘中' and d['rows'][0][0]['results']
+    assert 'trace' not in json.dumps(d)
+    with pytest.raises(ValueError):
+        f.change(dict(key=key,freeze=0))
+    f.change(dict(focusSettings=dict(enabled=False,limit=1)))
+    collect(tmp_path,rows[3:])
+    f = Funnel(Lab(tmp_path),inv)
+    f.tick()
+    assert f.lab.thread is None and not f.listing({'focus':'1'})['enabled']
+    f.change(dict(focusSettings=dict(enabled=True,limit=1)))
+    f.tick()
+    f.lab.thread.join(3)
+    orphan = Funnel(Lab(tmp_path))
+    assert orphan.listing({})['unavailable']==[key]
+    orphan.change(dict(key=key,focus=None))
+    f = Funnel(Lab(tmp_path),inv)
+    assert f.listing({'focus':'1'})['items']=={}
+    assert f.listing(dict(detail=key))['lab']['paths'][0]['n']==2
+    assert inv.public_state==before
+
+
+def test_focus_limits_fair_dispatch_and_storage_rollback(tmp_path,monkeypatch):
+    inv = inventory()
+    a = inv.public_state['accounts'][0]
+    inv.public_state['accounts'] += [dict(a,rule='other'),dict(a,rule='third')]
+    f = Funnel(Lab(tmp_path),inv)
+    key = 'inventory:'+RULE['id']
+    f.change(dict(focusSettings=dict(enabled=True,limit=2)))
+    f.change(dict(key=key,focus='实盘中'))
+    f.change(dict(key='inventory:other',focus='重点研究'))
+    for bad in [dict(key='inventory:third',focus='准备实盘'),dict(key='bad',focus='实盘中'),
+                dict(key=key,focus=True),dict(focusSettings=dict(enabled=1,limit=10)),
+                dict(focusSettings=dict(enabled=True,limit=1)),dict(focusSettings=dict(enabled=True,limit=31))]:
+        with pytest.raises(ValueError):
+            f.change(bad)
+    f.listing({})
+    assert [next(f._jobs())[0]['key'] for _ in range(4)]==[key,'inventory:other',key,'inventory:third']
+    assert len(list(f._jobs()))==3  # also ranked, not queued twice
+    def failed(save):
+        raise OSError('cannot write')
+    monkeypatch.setattr(f,'_store',failed)
+    with pytest.raises(OSError):
+        f.change(dict(key=key,focus=None))
+    assert f.listing({'focus':'1'})['items'][key]=='实盘中'

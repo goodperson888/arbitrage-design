@@ -434,6 +434,15 @@
         </section>
         <section class="panel">
           <div id="fn-pools" class="fn-tools" aria-label="观察池"></div>
+          <section id="fn-focus" hidden aria-label="重点监控设置">
+            <form id="fn-focus-form" class="fn-tools">
+              <label><input name="enabled" type="checkbox"> 后台重点监控</label>
+              <label>版本上限 <input name="limit" type="number" min="1" max="30" required></label>
+              <button type="submit">保存监控设置</button><span id="fn-focus-count"></span>
+            </form>
+            <p class="candidate-note">在策略详情选择标签并加入。只跟踪所选版本，关网页后由纸上程序继续更新。暂停或移出仅取消重点调度，排名和前向任务独立运行。实盘中只是标签，不会下单。</p>
+            <div id="fn-unavailable"></div>
+          </section>
           <div class="fn-tools">
             <label>搜索 <input id="fn-search" type="search" placeholder="名称或编号"></label>
             <label>排序 <select id="fn-sort"><option value="score">收益回撤比优先</option><option value="trades">已结笔数多</option><option value="completed">重置净额高</option><option value="pnl">截至净额高</option><option value="drawdown">回撤低</option><option value="streak">连亏少</option><option value="level">成交档位低</option><option value="per100">每百笔收益高</option></select></label>

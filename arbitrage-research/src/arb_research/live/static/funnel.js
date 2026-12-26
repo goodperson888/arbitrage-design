@@ -5,7 +5,7 @@
   const el = key => document.getElementById(`fn-${key}`);
   const steps = {all:'全部版本',survived:'生存通过',sample:'样本达标',passed:'质量通过',
     research:'已有对照',forward:'前向记录',review:'待复核'};
-  const pools = {growing:'积累中',queue:'优先队列',risk:'连亏超限',quality:'质量待改善',
+  const pools = {focus:'重点监控',growing:'积累中',queue:'优先队列',risk:'连亏超限',quality:'质量待改善',
     failed:'失败池',stopped:'资金暂停',error:'待核对',rescue:'挽救池'};
   let pool='all', page=1, data, requestId=0, timer, initialized=false, saving=false;
   const views=new Map();
@@ -21,10 +21,61 @@
     if (!res.ok) throw Error(value.error || '读取失败');
     return value;
   }
+  let focusInfo, focusRequest, focusAt=0, focusDirty=false;
+  function syncFocus(info) {
+    focusInfo=info;
+    focusAt=Date.now();
+    document.querySelectorAll('paper-focus').forEach(node=>node.render());
+  }
+  // One small configuration read shared by all open versions, never a request per list row.
+  customElements.define('paper-focus',class extends HTMLElement {
+    async connectedCallback() {
+      if (Date.now()-focusAt<15000) return this.render();
+      if (!this.childElementCount) this.textContent='读取重点监控设置…';
+      if (!focusRequest) {
+        const previous=focusInfo;
+        focusRequest=api({focus:1}).then(info=>{if(previous===focusInfo) syncFocus(info);})
+          .finally(()=>{focusRequest=null;});
+      }
+      try {await focusRequest; this.render();}
+      catch(e) {this.textContent=`重点监控暂不可用：${e.message}`; this.signature=null;}
+    }
+    render() {
+      if (!this.isConnected || !focusInfo) return;
+      const {items,limit,enabled,labels}=focusInfo, current=items[this.dataset.key];
+      const count=Object.keys(items).length;
+      const signature=JSON.stringify([current,limit,enabled,count]);
+      if (this.signature===signature) return;
+      this.signature=signature;
+      this.innerHTML=`<label>重点监控 · 11档基准 <select aria-label="重点监控标签">${labels.map(s=>`<option ${s===current?'selected':''}>${esc(s)}</option>`).join('')}</select></label>
+        <button type="button" data-pin>${current?'更新标签':'加入重点监控'}</button>
+        ${current?'<button type="button" data-unpin>移出重点监控</button>':''}
+        <span role="status">${current?`已加入 · ${esc(current)} · `:''}${count}/${limit} · ${enabled?'后台开启':'重点调度暂停'} · 仅研究，不下单</span>`;
+      this.onclick=async e=>{
+        const b=e.target.closest('button');
+        if (!b || b.disabled) return;
+        const key=this.dataset.key, focus=b.hasAttribute('data-unpin')?null:this.querySelector('select').value;
+        const message=this.querySelector('span');
+        this.querySelectorAll('button,select').forEach(x=>x.disabled=true);
+        message.textContent='保存中…';
+        try {
+          const result=await api(null,{key,focus});
+          this.signature=null;
+          syncFocus(result.focus);
+          if (panel.contains(this)) await load(key);
+        } catch(err) {message.textContent=err.message;}
+        finally {this.querySelectorAll('button,select').forEach(x=>x.disabled=false);}
+      };
+    }
+  });
   function buttons(labels) {
     return Object.entries(labels).map(([id,title])=>`<button data-pool="${id}" aria-pressed="${pool===id}">${title} <b>${data.counts[id]||0}</b></button>`).join('');
   }
   function status(r) {
+    if (r.focus) {
+      const progress=r.problem?esc(r.problem):data.active===r.rule?'计算中':r.total?`${r.done} / ${r.total} 块`:'等待调度';
+      return `${esc(r.focus)} · ${esc(r.reason)}<br>${r.error?'数据异常，暂缓':!data.focus.enabled?'重点调度暂停':progress}`;
+    }
     if (r.review) return '前向待复核';
     if (r.stage!=='ready') return esc(r.reason);
     if (!data.rules.automatic) return '自动研究已暂停';
@@ -52,15 +103,25 @@
     const markup=(id,html)=>{if(views.get(id)!==html){views.set(id,html);el(id).innerHTML=html;}};
     markup('steps',buttons(steps));
     markup('pools',buttons(pools));
+    syncFocus(d.focus);
+    el('focus').hidden=pool!=='focus';
+    if (!focusDirty) {
+      el('focus-form').elements.enabled.checked=d.focus.enabled;
+      el('focus-form').elements.limit.value=d.focus.limit;
+    }
+    el('focus-count').textContent=`占用 ${Object.keys(d.focus.items).length} / ${d.focus.limit} 个位置`;
+    markup('unavailable',d.unavailable.map(key=>`<p>${esc(key)} · 批次不可用，保留设置 <button data-drop="${esc(key)}">移出重点监控</button></p>`).join(''));
     const offset=d.progress?.skipped||0;
     const progress=d.active?`计算 ${d.active}：${d.progress.done-offset} / ${d.progress.target-offset} 块`:d.notice;
     const archive={OverflowError:'研究库容量已满',lowDisk:'磁盘可用不足 1 GiB'}[d.archiveError]||d.archiveError;
     el('status').textContent=[`至少 ${d.rules.minTrades} 笔 · 连亏 ≤ ${d.rules.maxStreak} 次`,
-      d.rules.automatic?`自动研究 ${d.rules.slots} 位`:'自动研究已暂停',progress,
+      d.rules.automatic?`自动研究 ${d.rules.slots} 位`:'自动研究已暂停',
+      d.focus.enabled?`重点监控 ${Object.keys(d.focus.items).length}/${d.focus.limit}`:'重点监控已暂停',progress,
       d.lastFlush?`最近采样 ${stamp(d.lastFlush)}`:'',archive?`采集暂停：${archive}`:'',
       d.errors.length?`批次异常：${d.errors.join('、')}`:''].filter(Boolean).join('　');
     el('total').textContent=`${steps[pool]||pools[pool]} · ${d.groups} 组`;
-    const note={rescue:'与失败、风险及质量池重叠。只手动对照，结果不覆盖原账本。',
+    const note={rescue:'与失败、风险及质量池重叠。可手动对照或加入重点监控，不重启原账户。',
+      focus:'每行一个版本。左侧为原纸上账户，动量列为独立回放。点击名称可改标签、移出或查看连亏。',
       research:'仅表示已有回放结果，含部分进度，不代表动量有效。',
       forward:'独立模拟记录，含已结束观察；不随筛选条件删除。',
       review:'前向样本达到冻结门槛、截至净额为正且未超风险线，仅供复核。'}[pool];
@@ -140,7 +201,9 @@
     saving=true;
     el('message').textContent='保存中…';
     try {
-      await api(null,body);
+      const result=await api(null,body);
+      syncFocus(result.focus);
+      if(body.focusSettings) focusDirty=false;
       if(body.rules) { page=1; initialized=false; el('config').open=false; }
       await load(body.key);
     } catch (e) { el('message').textContent=e.message; }
@@ -150,6 +213,7 @@
     const b=e.target.closest('button');
     if (!b) return;
     const {pool:chosen,group,version,end}=b.dataset;
+    if (b.dataset.drop) save({key:b.dataset.drop,focus:null});
     if (chosen) {pool=chosen;page=1;load();}
     if (group!=null) expand(b);
     if (version!=null) {
@@ -161,6 +225,14 @@
       save({key:box.dataset.key,freeze:Number(box.querySelector('[data-plan]').value)});
     if (end && confirm('结束后不再更新，本次记录保留且不可重开。确认结束？')) save({key:box.dataset.key,end});
   });
+  el('focus-form').oninput=()=>{focusDirty=true;};
+  el('focus-form').onsubmit=async e=>{
+    e.preventDefault();
+    const form=e.target, button=form.querySelector('button');
+    button.disabled=true;
+    try {await save({focusSettings:{enabled:form.elements.enabled.checked,limit:Number(form.elements.limit.value)}});}
+    finally {button.disabled=false;}
+  };
   el('rules').addEventListener('submit',e=>{
     e.preventDefault();
     if (!initialized) return;

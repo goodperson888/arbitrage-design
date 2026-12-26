@@ -10,6 +10,18 @@ from uuid import uuid4
 from ...market_clock import market_clock
 from .screen import Accounts, DEFAULTS, classify, settings
 
+LABELS = ('重点研究', '实盘中', '准备实盘', '尝试挽救')
+
+
+def focus_settings(value, count):
+    if (not isinstance(value, dict) or set(value) != {'enabled', 'limit'} or
+            type(value['enabled']) is not bool or type(value['limit']) is not int or
+            not 1 <= value['limit'] <= 30):
+        raise ValueError('重点监控上限应为 1 至 30 个版本')
+    if count > value['limit']:
+        raise ValueError('已超过重点监控上限，请先移出部分版本或调高上限')
+    return dict(value)
+
 
 def compact(info):
     result = info.get('result') or {}
@@ -61,6 +73,8 @@ def gate(r, pool):
         return r['stage'] == 'ready' and lab.get('done',0) > lab.get('skipped',0)
     if pool == 'forward':
         return bool(r.get('watch'))
+    if pool == 'focus':
+        return bool(r.get('focus'))
     if pool == 'rescue':
         return r['supported'] and r['stage'] in ('risk','failed','quality','stopped')
     if pool == 'queue':
@@ -76,12 +90,13 @@ class Funnel:
         self.accounts = Accounts(inventory, lab.manager)
         self.file = lab.folder/'funnel.sqlite3' if lab.folder else None
         self.rules, self.watches = dict(DEFAULTS), {}
+        self.focus, self.options = {}, dict(enabled=True, limit=10)
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.thread = None
         self.results = {}
         self.cursors, self.total = {}, 0
-        self.cursor = 0
+        self.turn, self.offsets = 0, [0, 0, 0]
         self.notice = '等待首次调度'
         self.error = None
         self.loaded = False
@@ -104,16 +119,28 @@ class Funnel:
                 db.execute('CREATE TABLE IF NOT EXISTS config(id INTEGER PRIMARY KEY, body TEXT)')
                 db.execute('INSERT OR REPLACE INTO config VALUES(1,?)',
                            (json.dumps([self.rules,self.watches],allow_nan=False),))
+                db.execute('INSERT OR REPLACE INTO config VALUES(2,?)',
+                           (json.dumps([self.options,self.focus],allow_nan=False),))
             else:
                 saved = db.execute('SELECT body FROM config WHERE id=1').fetchone()
                 if saved:
                     rules, watches = json.loads(saved[0])
                     self.rules, self.watches = settings(rules), watches
+                saved = db.execute('SELECT body FROM config WHERE id=2').fetchone()
+                if saved:
+                    options, focus = json.loads(saved[0])
+                    self.options, self.focus = focus_settings(options, len(focus)), focus
 
-    def _refresh(self, force=False):
+    def _load(self):
         if not self.loaded:
             self._store()
             self.loaded = True
+
+    def _focus_info(self):
+        return dict(**self.options, items=self.focus, labels=LABELS)
+
+    def _refresh(self, force=False):
+        self._load()
         if not force and self.rows and time.monotonic()-self.updated < 4:
             return
         rows = {}
@@ -121,6 +148,8 @@ class Funnel:
             r['stage'], r['reason'] = classify(r,self.rules)
             key = r['key']
             rows[key] = r
+            if key in self.focus:
+                r['focus'] = self.focus[key]
             if key in self.cursors:
                 skip = self.lab.method_skip if self.lab.methods and r['source']==self.lab.methods.batch_id else 0
                 r['lab'] = dict(done=self.cursors[key],total=self.total,skipped=skip or 0)
@@ -168,6 +197,39 @@ class Funnel:
     def _archive_error(self):
         return getattr(getattr(self.lab.manager,'ladder_archive',None),'error',None)
 
+    def _jobs(self):
+        # A forward watch has its own post-freeze checkpoint. Only historical
+        # replays share a key with ranked work. Rotate within and across lanes.
+        lanes = [[], [], []]
+        queued = []
+        for r in self.rows.values():
+            if r['error']:
+                continue
+            if self.rules['automatic'] and r.get('watch') and not r['watch'].get('ended'):
+                lanes[2].append((r, r['watch']))
+            if r.get('focus') and self.options['enabled']:
+                lanes[0 if r['focus']=='实盘中' else 1].append((r, None))
+            elif r.get('slot'):
+                queued.append(r)
+        lanes[2].extend((r,None) for r in sorted(queued,key=lambda x:x['slot']))
+        # Give live-labelled versions two turns in four, without starving others.
+        cycle = (0, 1, 0, 2)
+        start = self.turn
+        seen = set()
+        for i in range(len(cycle)):
+            turn = (start+i) % len(cycle)
+            lane = cycle[turn]
+            if lane in seen:
+                continue
+            seen.add(lane)
+            jobs = lanes[lane]
+            offset = self.offsets[lane]
+            for j in range(len(jobs)):
+                index = (offset+j) % len(jobs)
+                self.offsets[lane] = index+1
+                self.turn = (turn+1) % len(cycle)
+                yield jobs[index]
+
     def tick(self):
         with self.lock:
             self.error = None
@@ -180,8 +242,9 @@ class Funnel:
             if self._archive_error() == 'lowDisk':
                 self.notice = '磁盘空间不足，暂缓派发'
                 return
-            if self.loaded and not self.rules['automatic']:
-                self.notice = '已暂停自动研究，手动对照仍可使用'
+            self._load()
+            if not self.rules['automatic'] and not (self.options['enabled'] and self.focus):
+                self.notice = '后台研究已暂停或无重点版本，手动对照仍可使用'
                 return
             self.cursors, self.total, self.error = self.lab.checkpoints()
             # Only keep reports still published by this evidence database.
@@ -193,32 +256,25 @@ class Funnel:
             self._refresh(True)
             if self.error:
                 return
-            if not self.rules['automatic']:
-                self.notice = '已暂停自动研究，手动对照仍可使用'
-                return
-            jobs = [(r, r['watch']) for r in self.rows.values() if r.get('watch')
-                    and not r['watch'].get('ended') and not r['error']]
-            queued = (r for r in self.rows.values() if r.get('slot'))
-            jobs += [(r,None) for r in sorted(queued,key=lambda x:x['slot'])]
-            self.notice = '没有待计算的合格版本' if not jobs else '已追至最新采样'
-            if jobs and not self.total:
-                self.notice = '等待新版研究采样'
-                return
-            for _ in range(len(jobs)):
-                self.cursor %= len(jobs)
-                r, w = jobs[self.cursor]
-                self.cursor += 1
+            notice = None
+            for r, w in self._jobs():
+                if not self.total:
+                    self.notice = '等待新版研究采样'
+                    return
+                notice = notice or '已追至最新采样'
                 if not w and r['key'] in self.results and self.total and self.cursors.get(r['key'])==self.total:
                     continue
                 info = self._read_job(r,w)
                 self.updated = 0
                 if not info or info.get('message'):
-                    self.notice = info.get('message') or '部分任务需核对'
+                    notice = info.get('message') or '部分任务需核对'
                     continue
                 if info['done'] < info['total']:
                     self.lab.request(self._args(r),run=True,background=True,forward=w)
-                    self.notice = ('前向观察' if w else '动量与资金对照')+' · '+r['rule']
+                    label = '重点监控' if r.get('focus') and self.options['enabled'] else '动量与资金对照'
+                    notice = ('前向观察' if w else label)+' · '+r['rule']
                     break
+            self.notice = notice or '没有可调度的版本'
 
     def start(self):
         if not self.file or self.thread:
@@ -242,12 +298,24 @@ class Funnel:
             raise ValueError('请求格式无效')
         with self.lock:
             self._refresh(True)
-            old = self.rules, self.watches
+            old = self.rules, self.watches, self.options, self.focus
             if set(body)=={'rules'}:
                 self.rules = settings(body['rules'])
+            elif set(body)=={'focusSettings'}:
+                self.options = focus_settings(body['focusSettings'],len(self.focus))
+            elif set(body)=={'key','focus'} and isinstance(body['key'],str):
+                key, label = body['key'], body['focus']
+                if label is None:
+                    self.focus = {k:v for k,v in self.focus.items() if k != key}
+                else:
+                    if label not in LABELS or not self.rows.get(key,{}).get('supported'):
+                        raise ValueError('请选择支持动量回放的具体版本和有效标签')
+                    focus = {**self.focus,key:label}
+                    focus_settings(self.options,len(focus))
+                    self.focus = focus
             else:
                 key = body.get('key')
-                r = self.rows.get(key)
+                r = self.rows.get(key) if isinstance(key,str) else None
                 if not r or not r['supported']:
                     raise ValueError('未接入动量回放')
                 if set(body)=={'key','freeze'}:
@@ -275,14 +343,17 @@ class Funnel:
             try:
                 self._store(True)
             except Exception:
-                self.rules, self.watches = old
+                self.rules, self.watches, self.options, self.focus = old
                 raise
             self.updated = 0
-            self.notice = '等待下次调度' if self.rules['automatic'] else '已暂停，当前小批次完成后不再派发'
-            return dict(ok=True)
+            self.notice = '设置已保存，等待下次调度'
+            return dict(ok=True,focus=self._focus_info())
 
     def listing(self, args):
         with self.lock:
+            if args.get('focus') == '1':
+                self._load()
+                return self._focus_info()
             self._refresh()
             if args.get('detail'):
                 r = self.rows.get(args['detail'])
@@ -302,11 +373,11 @@ class Funnel:
             counts = Counter()
             groups = {}
             for r in self.rows.values():
-                for k in ('all','survived','sample','passed','research','forward','review','rescue','queue',r['stage']):
+                for k in ('all','survived','sample','passed','research','forward','review','rescue','queue','focus',r['stage']):
                     counts[k] += int(gate(r,k))
                 if not gate(r,pool) or query not in (r['name']+' '+r['key']).casefold():
                     continue
-                groups.setdefault(r['group'],[]).append(r)
+                groups.setdefault(r['key'] if pool=='focus' else r['group'],[]).append(r)
             def sort_key(r):
                 v = r[order]
                 return (v is None, v if order in ('drawdown','streak','level') else -(v or 0), r['key'])
@@ -326,6 +397,7 @@ class Funnel:
                 return item
             archive = getattr(self.lab.manager,'ladder_archive',None)
             return dict(rules=self.rules,counts=counts,groups=len(groups),pages=pages,page=page,
+                        focus=self._focus_info(), unavailable=[k for k in self.focus if k not in self.rows],
                         notice=self.error or self.notice,active=self.lab.active,progress=self.lab.progress,
                         archiveError=getattr(archive,'error',None),lastFlush=getattr(archive,'last_flush',None),
                         errors=list(getattr(self.lab.manager,'errors',{})),

@@ -15,6 +15,44 @@ PLANS = {'标准翻倍': STANDARD, '重复1': [1]+STANDARD[:-1],
          '后段减速': [1,2,4,8,16,32,64,96,144,216,324]}
 BASE = next(iter(PLANS))
 CENT = D('.01')
+WINDOWS = (1, 3, 5)
+STARTS = (1, 5, 8)
+TRACE_LIMIT = 11
+
+
+def trace_event(a, kind, details, baseline):
+    """Keep only a bounded loss example. Attribute filters on settled base trades only."""
+    trace = a['trace']
+    if kind == 'FILLED':
+        p = a['position']
+        if 'deltas' in p:  # an old checkpoint may already have an order in flight
+            trace['fill'] = dict(at=p['executionUs'], market=p['market']['marketId'],
+                                 side=p['side'], price=p['vwap'], level=a['step']+1,
+                                 deltas=p['deltas'], segment=trace['segment'])
+        return
+    entry = trace.pop('fill', None)
+    if not entry:
+        return
+    trace['count'] += 1
+    trace.setdefault('first', entry['at'])
+    won = details['won']
+    if baseline:
+        for seconds, delta in zip(WINDOWS, entry['deltas']):
+            for start in STARTS:
+                if entry['level'] < start:
+                    continue
+                tally = trace['filters'][f'{seconds}:{start}']
+                tally['checked'] += 1
+                if delta is None:
+                    tally['missing'] += 1
+                elif delta < 100:
+                    tally['wins' if won else 'losses'] += 1
+    if won:
+        trace['current'] = []
+        return
+    trace['current'] = (trace['current'] + [entry])[-TRACE_LIMIT:]
+    if a['lossStreak'] == a['maxLossStreak']:
+        trace['longest'] = trace['current']
 
 
 def budget_for_loss(levels, loss, cap):
@@ -63,6 +101,11 @@ class Path(InventoryEngine):
         self.sequence = spec.get('family') == 'T092'
         self.candle = 'group' in spec and 'signal' in spec
         self.a = saved or self._new_account(spec, 'martin11', 0)
+        if (self.baseline or seconds) and 'trace' not in self.a:
+            self.a['trace'] = dict(current=[], longest=[], count=0, segment=0)
+            if self.baseline:
+                self.a['trace']['filters'] = {f'{s}:{n}':dict(checked=0,wins=0,losses=0,missing=0)
+                                              for s in WINDOWS for n in STARTS}
         if not saved:
             self.a.update(filtered=0, missing=0, repeated=False, groups={}, capacity={}, tags=[],
                           intents=0, resizes=0, metered=0, differing=0)
@@ -74,7 +117,11 @@ class Path(InventoryEngine):
         a['repeated'] = False
 
     def _event(self, kind, now, account=None, **details):
-        if not self.baseline or kind not in ('FILLED', 'SETTLED'):
+        if kind not in ('FILLED', 'SETTLED'):
+            return
+        if 'trace' in self.a:
+            trace_event(self.a, kind, details, self.baseline)
+        if not self.baseline:
             return
         for key in self.a['tags']:
             item = self.a['groups'][key]
@@ -106,6 +153,8 @@ class Path(InventoryEngine):
         if a['stopped']:
             return
         if gap:
+            if 'trace' in a:
+                a['trace']['segment'] += 1
             self._gap(t)
         if changed:
             a['attempted'] = []
@@ -234,6 +283,8 @@ class Path(InventoryEngine):
         a['intents'] += 1
         a['pending'] = dict(market=m, side=side, budget=str(amount), cap=str(cap), decisionUs=t,
                             decisionVwap=fill['vwap'], dueUs=t+300_000)
+        if 'trace' in a:
+            a['pending']['deltas'] = [moves.get(f'delta{s}') for s in WINDOWS]
 
     def _capacity(self, frame, spec):
         p = self.a['pending']
@@ -256,7 +307,8 @@ class Path(InventoryEngine):
         name = self.plan if not self.seconds else label
         if self.response is not None:
             name = '现货响应 · '+RESPONSES[self.response]
-        return dict(name=name,
+        trace = {k:v for k,v in a.get('trace',{}).items() if k not in ('current','fill','segment')}
+        return dict(name=name, trace=trace, seconds=self.seconds, start=self.start,
                     open=bool(a['pending'] or a['position']), **{k:a.get(k) for k in fields})
 
 
@@ -267,7 +319,7 @@ class Replay:
         self.state = saved or dict(market=None, labels={}, first=None, last=None, gaps=0,
                                    grids=0, missed=0, activations=0, fired=False, accounts=[])
         # start=0 is the completeness control, never a positive-momentum filter.
-        policies = [(plan,0,1) for plan in PLANS] + [(BASE,s,n) for s in (1,3,5) for n in (0,1,5,8)]
+        policies = [(plan,0,1) for plan in PLANS] + [(BASE,s,n) for s in WINDOWS for n in (0,*STARTS)]
         if source == 'methods' and spec['family'] == 'T094':
             policies += [(BASE,0,1,i) for i in range(len(RESPONSES))]
         self.forward = forward

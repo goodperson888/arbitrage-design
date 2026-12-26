@@ -66,6 +66,47 @@ def test_delayed_depth_and_missing_motion_no_retry_or_step():
     assert r.paths[len(PLANS)].a['missing']==1
     assert all(not p.a['step'] and not p.a['position'] for p in r.paths)
     assert r.result()['capacity']['1']==[1,0]
+    assert r.paths[0].a['trace']['count']==0
+
+
+def test_base_attribution_uses_decision_delta_and_only_settled_fills():
+    rows = list(trades([False]*4+[True,False]))
+    rows[12]['moves']['UP'].update(delta1=99,delta3=None,delta5=100)
+    r = Replay(RULE,'inventory',FINGERPRINT)
+    r.block(rows[:14])
+    assert r.paths[0].a['trace']['count']==4
+    r = Replay(RULE,'inventory',FINGERPRINT,decode(encode(r.state)))
+    r.block(rows[14:])
+    trace = r.result()['policies'][0]['trace']
+    assert trace['count']==6 and 'current' not in trace and 'fill' not in trace
+    assert trace['filters']['1:1']==dict(checked=6,losses=1,wins=1,missing=0)
+    assert trace['filters']['1:5']==dict(checked=1,losses=0,wins=1,missing=0)
+    assert trace['filters']['3:5']==dict(checked=1,losses=0,wins=0,missing=1)
+    assert trace['filters']['5:5']==dict(checked=1,losses=0,wins=0,missing=0)
+    assert not trace['filters']['1:8']['checked']
+    assert [x['level'] for x in trace['longest']]==[1,2,3,4]
+    assert trace['longest'][0]['deltas']==[-100]*3
+    assert trace['longest'][0]['at']==rows[1]['t']
+
+
+def test_old_checkpoint_with_position_and_cross_gap_trace():
+    rows = list(trades([False]*14))
+    spec = dict(RULE,gapReset=True)  # otherwise the 11th loss stops this path
+    r = Replay(spec,'inventory',FINGERPRINT)
+    r.block(rows[:5])
+    for a in r.state['accounts']:
+        a.pop('trace',None)
+        if a['position']:
+            a['position'].pop('deltas',None)
+    rows[15]['gap']=True
+    r = Replay(spec,'inventory',FINGERPRINT,decode(encode(r.state)))
+    r.block(rows[5:])
+    base = r.result()['policies'][0]
+    assert base['losses']==base['maxLossStreak']==14 and base['maxSegmentLossStreak']==9
+    assert base['trace']['count']==12
+    example = base['trace']['longest']
+    assert len(example)==11 and example[0]['market']=='3' and example[-1]['market']=='13'
+    assert example[0]['segment']!=example[-1]['segment']
 
 
 def test_candle_next_eligible_depth_not_inventory_resize():
