@@ -225,7 +225,13 @@ test('actual comparison view loads a visible deep link, preserves expansion on r
   const document = { getElementById: node, hidden: false, activeElement: null, addEventListener() {} };
   const window = { PaperUI: { ...require('../../src/arb_research/live/static/paper-ui.js'),
     patch: (target, markup) => { target.innerHTML = markup; }, pagerMarkup: () => '', bindPager: () => () => {} },
-    fetch: async (...args) => { calls.push(args); return response(data); },
+    fetch: async (...args) => {
+      calls.push(args);
+      if (!args[0].endsWith('/export')) return response(data);
+      const decisionWindow = {basis:'live',side:'DOWN',anchorUs:1798218725001378,seconds:[{
+        offset:0,secondUs:1798218725000000,paper:{stage:{state:'observed',reason:'卖一超出上限'}},live:[]}]};
+      return {ok:true, blob:async () => new Blob([JSON.stringify({records:[{diagnostics:[{decisionWindow}]}]})])};
+    },
     addEventListener(type, handler) { events.set(type, handler); } };
   vm.runInNewContext(readFileSync(new URL('../../src/arb_research/live/static/live-comparison.js', import.meta.url), 'utf8'), {
     window, document, URLSearchParams, setInterval: (callback) => intervals.push(callback), Date,
@@ -237,9 +243,22 @@ test('actual comparison view loads a visible deep link, preserves expansion on r
   assert.match(node('lc-rows').innerHTML, /aria-expanded="true"/);
   node('lc-refresh').listeners.click(); await new Promise(setImmediate);
   assert.match(node('lc-rows').innerHTML, /aria-expanded="true"/);
+  assert.equal(calls.length, 2);
+  const read = () => node('lc-rows').listeners.click({ target: { closest: () => ({ dataset: { lcWindow: 'preserved' } }) } });
+  read(); read();
+  assert.match(node('lc-rows').innerHTML, /正在读取本机证据/);
+  await new Promise(setImmediate);
+  assert.deepEqual(JSON.parse(calls[2][1].body), {ids:['preserved']});
+  assert.match(node('lc-rows').innerHTML, /纸上当秒：卖一超出上限/);
+  node('lc-refresh').listeners.click(); await new Promise(setImmediate);
+  assert.match(node('lc-rows').innerHTML, /重新核对同秒/);
+  assert.equal(calls.filter(([url]) => url.endsWith('/export')).length, 1);
+  data.rows[0].paperAccountId = 'different';
+  node('lc-refresh').listeners.click(); await new Promise(setImmediate);
+  assert.doesNotMatch(node('lc-rows').innerHTML, /重新核对同秒|卖一超出上限/);
   node('panel-live-comparison').hidden = true;
   events.get('monitor-tab-change')(); intervals[0](); await new Promise(setImmediate);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 5);
 });
 
 test('decision replay distinguishes missing callbacks, depth, EMA, receipt and anonymous events', () => {
@@ -250,7 +269,7 @@ test('decision replay distinguishes missing callbacks, depth, EMA, receipt and a
     paper:{missing:18, samples:222, expected:240, status:'anomaly'} };
   const old = LC.roundsMarkup([row]);
   assert.match(old,/无回调证据/); assert.doesNotMatch(old,/理论报价深度不足|<script>|<unsafe>/);
-  assert.match(old,/EMA 未通过/); assert.match(old,/不绑定账户/); assert.match(old,/进入发送阶段/);
+  assert.match(old,/首探未允许/); assert.match(old,/不绑定账户/); assert.match(old,/进入发送阶段/);
   assert.match(old,/可见 1.1 份/); assert.match(old,/0.07 \/ 1/); assert.match(old,/缺 18 秒/);
   row.trace.probeQuotePassed=false;
   assert.match(LC.roundsMarkup([row]), /理论报价深度不足/);
@@ -300,4 +319,35 @@ test('explicit venue rejection, missing evidence and escaped details remain dist
   const unknown = LC.detailMarkup({statusDetail:'live_reject_unknown', live:{status:'rejected',fok:null,rejectionReason:'<script>'}});
   assert.match(unknown, /拒绝阶段证据不足/);
   assert.doesNotMatch(unknown, /<script>|平台FOK零成交|非FOK/);
+});
+
+test('decision window keeps both microsecond clocks and probe permission independent of EMA', () => {
+  const at = 1798218725001378, paperAt = at + 21622;
+  const row = { id: 'one', side: 'DOWN', live: {decisionUs:at} };
+  assert.match(LC.detailMarkup(row), /data-lc-window="one"[^>]*>查看同秒诊断 ±3 秒/);
+  const paper = {source:'inventory_snapshot', atUs:paperAt, spot:49517.19, anchor:49553.15, atr:35.25112565,
+    bookSide:'DOWN', book:{cap:'0.50',bestAsk:'.48',availableShares:'2.25',sourceUs:paperAt-20000,receivedUs:paperAt-3},
+    inferred:{score:-1.019739,side:'DOWN',quote1U:true},stage:{state:'observed',side:'DOWN',probe:'first',probeAtUs:paperAt,probeAllowed:true}};
+  const live = [{atUs:at,relation:'same_instant',side:'DOWN',probeAllowed:true,probeQuotePassed:true,paperMinusLiveUs:21622,
+    book:{freshnessSource:'clob_rest_snapshot',bestAsk:'0.48',availableShares:'1346.49',verifiedUs:at-1, cap:'0.50'}}];
+  const html = LC.windowMarkup({basis:'live',side:'DOWN',anchorUs:at,seconds:[
+    {offset:-1,secondUs:at-1000000,paper:{source:'missing',stage:{state:'gap'}},live:[]},
+    {offset:0,secondUs:at-1378,paper,live,paperMinusLiveUs:21622},
+    {offset:1,secondUs:at+1000000,paper:{source:'research_grid',atUs:paperAt+1000000,probeAllowed:false,probeAtUs:paperAt+1000000},live:[]},
+  ]});
+  for (const word of ['决策秒','01:12:05.001378','01:12:05.023000','晚 21.622 ms','同向同刻','回放推算','-1.019739',
+    '直接记录','REST 完整快照','1,346.49份','首探允许','首探未允许','该秒缺采','缺测，不代表未触发']) assert.ok(html.includes(word), word);
+  assert.equal((html.match(/class="is-anchor"/g) || []).length, 1);
+  assert.doesNotMatch(html,/EMA|NaN|undefined/);
+});
+
+test('missing or conflicting samples are not substituted by a prior reason or another side', () => {
+  const html = LC.windowMarkup({basis:'live',side:'DOWN',anchorUs:1798218725001378,seconds:[{
+    offset:0,secondUs:1798218725000000,paper:{source:'missing',issue:'<bad>',stage:{state:'not_saved'}},
+    live:[{atUs:1798218725008000,side:'UP',relation:'opposite',stage:'signal',book:{cap:'<unsafe>'}}],
+  }]});
+  assert.match(html,/不能用首次或整场原因代替当秒结论/);
+  assert.match(html,/反方向，仅供对照/); assert.match(html,/&lt;bad&gt;/);
+  assert.doesNotMatch(html,/<bad>|<unsafe>|采样晚|采样早|首探允许/);
+  assert.match(LC.windowMarkup(null), /不能推断漏单/);
 });

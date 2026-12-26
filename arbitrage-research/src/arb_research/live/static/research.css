@@ -211,6 +211,13 @@
 .lc-badge:is([data-status="account_mismatch"],[data-status="insufficient_evidence"],[data-status="ambiguous"]) { color: var(--color-warning); }
 .lc-badge[data-status="pending"] { color: var(--color-primary); }
 .lc-detail { box-sizing: border-box; width: min(1120px, calc(100vw - 100px)); }
+.lc-window { white-space: normal; margin-block: 12px; }
+.lc-seconds { margin-top: 12px; font-size: 13px; line-height: 1.65; text-align: left; }
+.lc-seconds .lc-inferred { color: var(--color-primary); font-weight: 550; }
+.lc-seconds .lc-fact-table { min-width: 760px; width: 100%; }
+.lc-seconds .lc-fact-table :is(th,td) { text-align: left; vertical-align: top; font-variant-numeric: tabular-nums; }
+.lc-seconds .lc-fact-table th:first-child { width: 92px; }
+.lc-seconds .lc-fact-table .is-anchor > * { background: color-mix(in srgb, var(--color-primary) 9%, transparent); border-block: 1px solid var(--color-primary); }
 .lc-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 24px; margin-block: 20px; }
 .lc-facts > div { min-width: 0; }
 .lc-facts dt { color: var(--color-secondary-text); font-size: 12px; margin-bottom: 5px; }

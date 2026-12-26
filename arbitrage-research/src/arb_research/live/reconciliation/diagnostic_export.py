@@ -7,6 +7,8 @@ import sqlite3
 import time
 import zlib
 
+from .decision_window import DIRECTION_REASONS, inventory_spec, plan, window
+from .paper_seconds import Samples
 from .order_evidence import LOCAL, MOVES, REASONS, safe_details
 from .history import DecisionHistory, diagnostics_path
 from .matcher import DETAIL_LABELS, LABELS
@@ -21,7 +23,7 @@ _BLOCKS = ('盘口缺失', '盘口时间戳缺失', '盘口来源超过2秒', '�
            '有效卖盘缺失', '卖一低于下限', '卖一超出上限', '限价内深度未通过1U检查',
            '校时未就绪或已过期', '等待新鲜已收盘指标', 'Spot陈旧或缺少本场精确开盘价',
            'ATR或价格预热中', '等待本场60秒Spot历史', '距离时间分数不足1', '趋势与距离方向不一致',
-           '等待同向真实翻转交集', '盘口陈旧', '盘口超过2秒')
+           '等待同向真实翻转交集', '盘口陈旧', '盘口超过2秒', *DIRECTION_REASONS)
 _ENUMS = dict(status=_STATUS, statusDetail=tuple(DETAIL_LABELS), side=SIDES, sizing=('fixed', 'martin11'),
               mode=('live', 'paper'), stage=(*PHASES, 'pre_sign', 'pre_send', 'prepare', 'unknown'),
               rejectStage=tuple(LOCAL), rejectOrigin=('local', 'venue', 'unknown', 'conflict'),
@@ -43,7 +45,7 @@ plannedDelayMs schedulerLatenessMs priceCap depthAtCapShares samples expected mi
 
 def _numeric(value):
     return ((type(value) in (float, int) and abs(value) < 2**53 and math.isfinite(value)) or
-            (isinstance(value, str) and re.fullmatch(r'-?[0-9]{1,16}(?:\.[0-9]{1,24})?', value)))
+            (isinstance(value, str) and re.fullmatch(r'-?(?:[0-9]{1,16}(?:\.[0-9]{1,24})?|\.[0-9]{1,24})', value)))
 
 
 def _fields(obj):
@@ -89,14 +91,11 @@ def _first(directions, probes):
 
 def _paper(directory, inst, row):
     source, account = inst['source'], inst['paperAccountId']
-    if source == 'inventory':
-        from ..candidates.inventory import FINGERPRINT, REGISTRY
-        expected = f'{REGISTRY["version"]}:{inst["strategyId"]}:{inst["sizing"]}'
-        if account != expected or inst['fingerprint'] != FINGERPRINT:
-            return {}
+    if source == 'inventory' and not inventory_spec(inst):
+        return {}, {}
     data = paper_slot(diagnostics_path(directory), source, account, row['startUs'])
     if not data or data['marketId'] != row['slug']:
-        return {}
+        return {}, {}
     stages = data.get('stages', {})
     result = dict(_fields(data), **_fields(stages), **_first(stages.get('firstDirection', {}), stages.get('firstProbe', {})))
     result['attempts'] = [_fields(a) for a in data.get('attempts', []) if a.get('side') == row['side']][:32]
@@ -104,7 +103,7 @@ def _paper(directory, inst, row):
     for group in ('directionBlocks', 'probeBlocks'):
         result[group] = {k: v for k, v in stages.get(group, {}).items() if k in _BLOCKS and _numeric(v)}
     result['gaps'] = [g for g in stages.get('gaps', []) if len(g) == 2 and all(_numeric(x) for x in g)]
-    return result
+    return result, data
 
 
 def _read(path, targets):
@@ -192,6 +191,15 @@ def build(path, directory, selected, instances):
         groups, traces = _read(path, {key: by_id[key[0]] for key in keys if key})
     except (sqlite3.Error, OSError, ScanLimit) as exc:
         raise ValueError('诊断读取失败或超出限额，请检查关联或缩小日期范围') from exc
+    wanted, specs = set(), {}
+    for row, key in zip(selected, keys):
+        if key and not groups.get((*key, 'live'), {}).get('conflict'):
+            if key[0] not in specs:
+                specs[key[0]] = inventory_spec(by_id[key[0]])
+            center = plan(row)
+            if specs[key[0]] and center:
+                wanted.update(center[2])
+    paper_samples = Samples(directory, wanted)
     records, size = [], 0
     for n, (row, key) in enumerate(zip(selected, keys), 1):
         diagnostics = []
@@ -201,20 +209,21 @@ def build(path, directory, selected, instances):
             if not slot.get('conflict'):
                 anchor = (row.get('paper') or {}).get('decisionUs')
                 try:
-                    paper = _paper(directory, by_id[key[0]], row)
-                except (sqlite3.Error, ValueError, OSError, KeyError, TypeError, zlib.error):
-                    paper = {}
+                    paper, raw = _paper(directory, by_id[key[0]], row)
+                except (sqlite3.Error, ValueError, OSError, KeyError, TypeError, IndexError, AttributeError, RecursionError, zlib.error):
+                    paper, raw = {}, {}
                 anchor = anchor or (row.get('live') or {}).get('decisionUs')
                 timeline, same = _timeline(traces[key], anchor)
                 samples = slot.get('samples', 0)
-                diagnostics.append(dict(paper=paper, anchorUs=anchor, traceTimeline=timeline,
+                paired = window(row, raw, specs[key[0]], paper_samples, traces[key], _fields, _BLOCKS)
+                diagnostics.append(dict(paper=paper, anchorUs=anchor, traceTimeline=timeline, decisionWindow=paired,
                     sameSecondSaved=same, observationSeconds=samples.bit_count(),
                     observationHoles=(samples.bit_length() - (samples & -samples).bit_length() + 1 - samples.bit_count()) if samples else None,
                     phases={k: v.bit_count() for k, v in slot.get('phases', {}).items() if k in PHASES},
                     bookStates={k: v.bit_count() for k, v in slot.get('books', {}).items() if k in _STATES},
                     **_first(slot.get('first', {}), slot.get('probes', {}))))
                 boundary = ('纸上阶段记录可用' if paper else '纸上阶段证据缺失或无法核对') + '；' + (
-                    '实盘同秒有记录' if same else '实盘未取得同秒证据，不代表未触发')
+                    '原时间线锚点同秒有实盘记录' if same else '原时间线锚点未取得实盘同秒证据，不代表未触发')
         record = dict(number=n, comparison=_comparison(row), diagnostics=diagnostics, evidenceBoundary=boundary)
         size += len(json.dumps(record, ensure_ascii=False).encode())
         if size > 12 * 1024 * 1024:
