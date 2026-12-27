@@ -3,8 +3,36 @@ from contextlib import closing
 import json
 import sqlite3
 
-from .candle_signals import BATCH, RULES
+from ...portable_strategy import t121_bundle
+from .candle_signals import BATCH, RULES, fingerprint
 from ..paper_analytics import filter_rows
+
+
+def live_compatible(engine, uid):
+    # Never advertise a different rule under the same ID. Recheck the whole
+    # fingerprint only on explicit export, not on five-second summary polls.
+    if engine.fingerprint != t121_bundle.FINGERPRINT:
+        return False
+    try:
+        expected = t121_bundle.definition(uid)
+        spec = engine.specs[uid]
+        group = engine.groups[spec['group']]
+        return (all(spec[k] == expected[k] for k in ('id', 'signal', 'group', 'action', 'horizon',
+                                                      'minRemaining', 'gapReset')) and
+                group['params'] == expected['params'] and group['name'] == expected['name'])
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def export_live(manager, uid, sizing):
+    engine = _enabled(manager)
+    if sizing != 'martin11':
+        raise ValueError('爆量与锥形只支持11档倍投，不能导出固定金额版本')
+    if uid not in engine.specs:
+        raise LookupError('未找到该爆量与锥形版本')
+    if not live_compatible(engine, uid) or fingerprint(engine.groups, engine.specs) != engine.fingerprint:
+        raise ValueError('T121 规则与冻结指纹不一致，已拒绝导出')
+    return t121_bundle.build_bundle(uid), f'{BATCH}-{uid}-martin11.strategy.json'
 
 
 def listing(engine, args):
@@ -39,6 +67,8 @@ def listing(engine, args):
     visible = list(groups.values())[(page-1)*size:page*size]
     for group in visible:
         group['revision'] = max(snapshot[k]['detailRevision'] for k in engine.groups[group['id']]['versions'])
+        row = group['best']
+        row['liveCompatible'] = live_compatible(engine, row['id'])
     return dict(rows=visible,page=page,totalPages=pages,
                 total=len(groups),versions=len(rows),bars=engine.ready_bars,start=engine.started,
                 tick=engine.last_tick,revision=engine.revision,session=engine.session,market=engine.market_id,
@@ -67,15 +97,21 @@ def detail(engine, uid, args):
     return dict(account={k:a[k] for k in ('cash','pnl','wins','losses','maxDrawdown','maxLossStreak',
         'maxSegmentLossStreak','noFills','completedPnl','completedRounds','cyclePnl','gapPnl','stopPnl',
         'failurePnl','negativeWinCycles','bestRound','levels','maxBudget','step','fees','stopped')},
-        versions=[dict(engine.specs[k],**summary[k]) for k in group['versions']],
+        comparisonBatch=BATCH, runtimeFamily='t121',
+        versions=[dict(engine.specs[k],liveCompatible=live_compatible(engine,k),**summary[k]) for k in group['versions']],
         name=group['name'],events=events[:limit],more=len(events)>limit,params=group['params'])
 
 
-def query(manager,args):
+def _enabled(manager):
     engine = getattr(manager,'candle',None)
     error = getattr(manager,'errors',{}).get(BATCH)
-    if not engine or error or engine.failure:
+    if not engine or error or engine.failure or engine.closed:
         raise ValueError(error or getattr(engine,'failure',None) or '爆量与锥形批次未启用')
+    return engine
+
+
+def query(manager,args):
+    engine = _enabled(manager)
     uid = args.get('id')
     if uid is None:
         return listing(engine,args), None

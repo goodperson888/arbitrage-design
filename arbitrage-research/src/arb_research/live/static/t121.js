@@ -4,6 +4,7 @@
   const el = key => document.getElementById(`t121-${key}`);
   const visible = () => !document.hidden && !document.getElementById('panel-strategies').hidden && !document.getElementById('panel-t121').hidden;
   const label = v => `${v.signal} · ${v.action}向 · ${v.horizon ? v.horizon+'局' : '至赢'}`;
+  const compatibility = v => v.liveCompatible ? '实盘兼容 · T121' : '仅纸上';
   const rate = a => a.settledTrades ? pct(100*a.wins/a.settledTrades) : '—';
   const buttons = (items,selected,field) => items.map(([value,text]) =>
     `<button type="button" data-${field}="${esc(value)}" aria-pressed="${value===selected}">${esc(text)}</button>`).join('');
@@ -38,7 +39,7 @@
     ui.patch(el('rows'),latest.rows.map(group=>{
       const a=group.best, open=expanded===group.id;
       return `<tr data-group="${group.id}"><td><button type="button" aria-expanded="${open}">${open?'▾':'▸'} ${esc(group.name)}</button></td>
-        <td>${group.matched.length} / ${group.total}</td><td>${label(a)} · ${a.pool}</td><td>${a.fills} / ${rate(a)}</td>
+        <td>${group.matched.length} / ${group.total}</td><td>${label(a)} · ${a.pool}<br><small>${compatibility(a)}</small></td><td>${a.fills} / ${rate(a)}</td>
         <td>${money(a.pnl)}</td><td>${pct(a.roiPct)}</td><td>${num(a.maxDrawdown)}U</td><td>${a.maxLossStreak}</td><td>${esc(a.status)}</td></tr>
         ${open?`<tr><td class="t121-expanded" colspan="9"><div id="t121-detail" data-persist-key="t121-${group.id}"></div></td></tr>`:''}`;
     }).join('') || '<tr><td colspan="9">没有符合条件的版本</td></tr>');
@@ -99,14 +100,20 @@
       const matched=latest.rows.find(g=>g.id===expanded).matched;
       const dirs=[...new Set(data.versions.map(x=>x.action))];
       const windows=data.versions.filter(x=>x.action===v.action);
+      const exporter=window.InventoryStrategyExport;
+      const download=!v.liveCompatible ? '<p class="candidate-note">未确认兼容的冻结版本，仅可导出纸上规则。</p>' :
+        exporter?.exportMount && exporter?.handleExport ? exporter.exportMount('t121-v1',id,'martin11') :
+        '<p role="alert">策略导出组件未就绪，请用 Ctrl + F5 刷新。</p>';
       const desc={P1:'实体小于振幅1/3',P2:'实体小于振幅1/4',P3:'实体小于主影线1/3',P4:'实体小于主影线1/4',大:'实体占振幅至少70%',中:'实体占振幅30%至不足70%',小:'实体占振幅不足30%'}[data.params[2]];
       ui.patch(node,`<div class="t121-tabs">${buttons(dirs.map(d=>[d,d==='顺'?'顺向跟随':'反向投注']),v.action,'dir')}
         ${buttons(windows.map(x=>[x.id,(x.horizon?x.horizon+'局':'至首次获胜')+(matched.includes(x.id)?' ✓':'')]),id,'version')}
-        <a href="/api/t121?id=${id}&amp;export=1" download>导出当前纸上策略</a> <a href="#partners" data-find-partner="t121-v1/${esc(id)}">寻找搭档</a></div>
-        <p><strong>${esc(data.name)} · ${label(v)} · ${v.pool}组</strong>　${matched.includes(id)?'✓ 符合筛选':'当前版本未命中筛选'}　${v.historicalGapStreak>9?`历史跨缺口拼接 ${v.historicalGapStreak} 连亏，缺口胜负未知`:''}</p>
+        <a href="/api/t121?id=${encodeURIComponent(id)}&amp;export=1" download>纸上规则备份 (.paper.json)</a> <a href="#partners" data-find-partner="t121-v1/${esc(id)}">寻找搭档</a></div>
+        <p><strong>${esc(id)} · ${esc(data.name)} · ${label(v)} · ${v.pool}组</strong>　${compatibility(v)}　${matched.includes(id)?'✓ 符合筛选':'当前版本未命中筛选'}　${v.historicalGapStreak>9?`历史跨缺口拼接 ${v.historicalGapStreak} 连亏，缺口胜负未知`:''}</p>
+        ${download}
         ${window.LadderLab?.mount('t121-v1',id,id)||''}
-        <details data-fold="rules"><summary>开仓规则和导出说明</summary>币安 BTCUSDT 上一根已收盘5分钟线。${desc||''}。${data.params[2].startsWith('P')?'实体整体高于中点为涨锥，低于中点为跌锥。涨锥比较前低，跌锥比较前高。':'按阳线涨、阴线跌。'}量倍数参照此前20根。顺向跟随信号，反向取相反方向，窗口内方向不变，赢一次停止。窗口到期保留档位。所有成交价须低于0.50，末60秒不入场，盘口不超过2秒，300毫秒后全额模拟成交或取消。11档失败停止。导出文件仅含当前版本规则，现有实盘端不支持导入。</details>
-        <div class="t121-comparison">${data.versions.map(x=>`<button data-version="${x.id}" data-action="${x.action}" aria-pressed="${x.id===id}">${label(x)} · ${x.fills}笔 · ${rate(x)} · ${money(x.pnl)} · 回撤${num(x.maxDrawdown)}U</button>`).join('')}</div>
+        <p class="candidate-note">对照批次：爆量与锥形（${esc(data.comparisonBatch || 't121-v1')}）→ ${esc(id)} → 11档倍投。按同场、方向和实际档位核对本页成交记录，不用原81的 FOK / REST 账本。未成交或无逐秒证据时不能推断两端一致。</p>
+        <details data-fold="rules"><summary>开仓规则和导出说明</summary>币安 BTCUSDT 上一根已收盘5分钟线。${desc||''}。${data.params[2].startsWith('P')?'实体整体高于中点为涨锥，低于中点为跌锥。涨锥比较前低，跌锥比较前高。':'按阳线涨、阴线跌。'}量倍数参照此前20根。顺向跟随信号，反向取相反方向，窗口内方向不变，赢一次停止。窗口到期保留档位。所有成交价须低于0.50，末60秒不入场，盘口不超过2秒，300毫秒后全额模拟成交或取消。等当前档完整报价，不做首个1U探测；同场首次提交后不补单。采样间隔超过10秒或切场不连续才按断档处理；持仓等结算后处理。11档失败停止。实盘端需支持相同 T121 核心及源码哈希，只导入 .strategy.json；.paper.json 仅供纸上备份。两端独立采集，不保证成交和收益一致。</details>
+        <div class="t121-comparison">${data.versions.map(x=>`<button data-version="${x.id}" data-action="${x.action}" aria-pressed="${x.id===id}">${label(x)} · ${compatibility(x)} · ${x.fills}笔 · ${rate(x)} · ${money(x.pnl)} · 回撤${num(x.maxDrawdown)}U</button>`).join('')}</div>
         <p>胜 / 负 ${a.wins} / ${a.losses}　归1U ${a.completedRounds}轮 ${money(a.completedPnl)}　断档 ${money(a.gapPnl)}　未完成 ${money(a.cyclePnl)}　失败 ${money(a.failurePnl)}　余额停止 ${money(a.stopPnl)}　${a.stopped?'已停止':`当前档预算 ${2**a.step}U`}　未成交 ${a.noFills} 次　余额 ${num(a.cash)}U</p>
         <p>赢单归 1U 后整轮仍亏 ${a.negativeWinCycles} 轮 · 累计手续费 ${num(a.fees,5)}U（已计入成本） · 统计截至 ${stamp(latest.tick)}</p>
         <div class="t121-tabs">${buttons(tabs,tab,'view')}</div>${history(data)}`);
@@ -119,6 +126,8 @@
     finally{if(current===pending)pending=null;}
   }
   el('rows').onclick=event=>{
+    const button=event.target.closest('button[data-export-strategy]');
+    if(button){window.InventoryStrategyExport.handleExport(button);return;}
     const row=event.target.closest('[data-group]');
     if(row){
       pending?.abort();expanded=expanded===row.dataset.group?'':row.dataset.group;draw();

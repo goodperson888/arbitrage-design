@@ -25,6 +25,7 @@
     <script src="/t121.js" defer></script>
     <script src="/funnel.js" defer></script>
     <script src="/partners.js" defer></script>
+    <script src="/comparison-clients.js" defer></script>
     <script src="/live-comparison.js" defer></script>
     <script src="/data-hub.js" defer></script>
   </head>
@@ -323,7 +324,7 @@
             <label>排序<select id="t121-sort"><option value="signal">信号编号</option><option value="pnl">收益从高到低</option><option value="fills">成交从多到少</option><option value="maxDrawdown">回撤从低到高</option><option value="maxLossStreak">连亏从少到多</option></select></label>
           </div>
           <div id="t121-filters"></div>
-          <p class="candidate-note">每行展示当前排序下第一个命中版本的纸上数据。展开可对比同组全部版本，收益不可相加。历史分组仅供识别，账户从启用起计算。</p>
+          <p class="candidate-note">每行展示当前排序下第一个命中版本的纸上数据。展开可对比同组全部版本，收益不可相加。历史分组仅供识别，账户从启用起计算。实盘兼容指规则可导出，需配套 T121 核心，不代表已接入或下单。</p>
           <div class="table-scroll"><table class="candidate-table"><thead><tr><th>开仓条件</th><th>命中 / 全部</th><th>展示版本</th><th>成交 / 胜率</th><th>已结算收益</th><th>本金收益率</th><th>最大回撤</th><th>最长连亏</th><th>状态</th></tr></thead><tbody id="t121-rows"></tbody></table></div>
           <div id="t121-pagination"></div>
         </article>
@@ -514,7 +515,27 @@
         </details>
       </section>
       <section id="panel-live-comparison" class="monitor-pane" role="tabpanel" aria-labelledby="tab-live-comparison" hidden>
+        <article class="panel lc-clients">
+          <div class="panel-heading"><h2>选择对照来源</h2><span class="mode-badge">仅本机保存</span></div>
+          <div class="lc-filters lc-client-picker">
+            <label>本机或客户设备<select id="lc-customer"><option value="">本机 V2 关联</option></select></label>
+            <button type="button" id="lc-client-refresh">刷新列表</button>
+          </div>
+          <div id="lc-client-options" class="lc-filters lc-client-picker" hidden>
+            <label>客户实例 · 自动识别策略与金额模式<select id="lc-customer-instance"></select></label>
+            <label>当前客户别名<input id="lc-alias" maxlength="40" autocomplete="off"></label>
+            <button type="button" id="lc-rename">保存别名</button>
+          </div>
+          <form id="lc-client-import" class="lc-filters lc-client-picker">
+            <label>V2 客户脱敏对照包<input id="lc-client-file" type="file" accept=".comparison.json,.json" required></label>
+            <label>导入别名（可选）<input id="lc-new-alias" maxlength="40" placeholder="留空保留已有别名" autocomplete="off"></label>
+            <button type="submit" id="lc-import-save">导入并保存</button>
+          </form>
+          <p class="candidate-note">另一台电脑在 V2 导出 .comparison.json 后带到这里。单包最多 24 小时、16 MiB。按匿名设备和实例分别保存，重复导入不累加成交；不需要填写策略或金额模式，不改变本机关联。</p>
+          <p id="lc-client-message" class="candidate-note" role="status" aria-live="polite"></p>
+        </article>
         <article class="panel lc-intro">
+          <div id="lc-machine">
           <div class="panel-heading"><div><p class="section-label">本机记录 · 只读关联</p><h2>把实盘成交与纸上记录放在一起看</h2></div><span class="mode-badge">只读对照</span></div>
           <p>关联本机V2数据目录或 <code>live-v2.sqlite3</code>，按策略实例核对决策、盘口与成交结果。此页不需要交易密钥，也不能下单。</p>
           <form id="lc-link-form" class="lc-link-form">
@@ -522,6 +543,7 @@
             <button id="lc-link" type="submit">连接数据</button><button id="lc-unlink" type="button" disabled>解除关联</button><button id="lc-refresh" type="button">刷新对照</button>
           </form>
           <p id="lc-path-help" class="candidate-note">路径属于运行纸上服务的这台电脑。仅读取已保存记录；解除关联不删除数据，也不停止V2程序。</p>
+          </div>
           <p id="lc-status" class="candidate-note" role="status" aria-live="polite">打开本页后读取关联状态；仅在本页可见时每10秒刷新。</p>
           <p id="lc-error" class="paper-detail-error" role="alert" hidden></p>
           <div id="lc-warnings" class="lc-warnings"></div>
@@ -529,9 +551,10 @@
         </article>
         <article class="panel">
           <div class="panel-heading"><h2>同场决策回放</h2><span class="mode-badge">不参与收益配对</span></div>
-          <p class="candidate-note">已关联时，从保存的检查和逐秒快照增量读取已结束场次。按下方实例与日期筛选，最近 24 组，不限配对状态。缺测不等于未触发，预检和理论探测不等于发单。</p>
+          <p id="lc-client-hint" class="candidate-note" hidden>仅查看所选客户实例最近 24 组已保存的决策轨迹，不是逐秒全量。下方逐单对照可查询更早场次。</p>
+          <p id="lc-local-hint" class="candidate-note">已关联时，从保存的检查和逐秒快照增量读取已结束场次。按下方实例与日期筛选，最近 24 组，不限配对状态。缺测不等于未触发，预检和理论探测不等于发单。</p>
           <div id="lc-rounds"></div>
-          <details data-fold="lc-import"><summary>另一台电脑？用 V2 脱敏入场报告核对原81</summary>
+          <details data-fold="lc-import"><summary>旧 entryHistory 报告：临时回放原81（不保存）</summary>
             <p class="candidate-note">在纸上运行机本机打开。手动选择对应策略和金额模式，报告只送至本机服务临时分析，不保存、不绑定实例。脱敏事件只代表同场证据。</p>
             <form id="lc-replay" class="lc-filters">
               <label>原81策略 ID<input name="rule" placeholder="例如 T073_A5_NONE" required maxlength="64"></label>
@@ -545,13 +568,14 @@
         <article class="panel">
           <h2>筛选对照记录</h2>
           <form id="lc-filter-form" class="lc-filters">
-            <label>策略实例<select id="lc-instance"><option value="">全部实例</option></select></label>
+            <label id="lc-local-filter">策略实例<select id="lc-instance"><option value="">全部实例</option></select></label>
             <label>开始日期（北京时间）<input id="lc-from" type="date"></label>
             <label>结束日期（含当天）<input id="lc-to" type="date"></label>
             <label>配对状态<select id="lc-filter-status"><option value="">全部状态</option><option value="matched">已配对</option><option value="budget_mismatch">预算不同</option><option value="step_mismatch">倍投档位不同</option><option value="initial_capital_mismatch">初始分配不同</option><option value="strategy_hash_mismatch">策略/核心哈希不同</option><option value="live_pre_sign_blocked">实盘签名前拦截</option><option value="live_pre_send_blocked">发送前拦截</option><option value="live_prepare_blocked">本地准备订单失败</option><option value="live_risk_blocked">本地风控拦截</option><option value="live_venue_rejected">平台拒绝</option><option value="live_reject_unknown">拒绝阶段证据不足</option><option value="live_fok_zero_fill">平台FOK零成交</option><option value="live_unknown">UNKNOWN未确认</option><option value="paper_only">纸上仅记录</option><option value="live_only">实盘仅记录</option><option value="account_mismatch">账户状态不同（旧分类）</option><option value="insufficient_evidence">缺少证据</option><option value="pending">未决</option><option value="ambiguous">无法唯一配对</option></select></label>
             <button type="submit">应用筛选</button><button id="lc-filter-reset" type="button">重置筛选</button><button id="lc-export" type="button" disabled>导出当前范围差异</button><span id="lc-export-status" class="candidate-note" role="status"></span>
           </form>
           <p class="candidate-note">所有条件同时生效，日期范围最多366天。账户预算、档位或本金不同的记录单独标注；不能把全部利润差直接当作执行误差。导出会按当前日期、实例和状态读取全部匹配场次（最多288场），不受当前分页和最近24组展示限制。</p>
+          <div id="lc-offline-summary" class="lc-scope" hidden></div>
           <div id="lc-scope" class="lc-scope"><p class="candidate-note">关联后显示对照范围和数据截止时间。</p></div>
           <div id="lc-summary"><p class="candidate-note">关联后显示统计；缺少证据或未结算金额显示“—”。</p></div>
         </article>

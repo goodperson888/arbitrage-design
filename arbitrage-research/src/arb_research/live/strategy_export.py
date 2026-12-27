@@ -8,8 +8,11 @@ from ..portable_strategy.bundle import BundleValidationError, build_bundle, sizi
 from .candidates.inventory import FINGERPRINT, REGISTRY
 
 
-def export_strategy(state: dict, source: str, strategy_id: str, sizing: str) -> tuple[dict, str]:
+def export_strategy(state: dict, source: str, strategy_id: str, sizing: str, *, candle_manager=None) -> tuple[dict, str]:
     sizing_definition(sizing)
+    if source == "t121-v1":
+        from .candidates.candle_view import export_live
+        return export_live(candle_manager, strategy_id, sizing)
     if source == "inventory":
         definitions, fingerprint, version = REGISTRY["strategies"], FINGERPRINT, "T087-v1"
         namespace = REGISTRY["version"]

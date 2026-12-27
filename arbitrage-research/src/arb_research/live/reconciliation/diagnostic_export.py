@@ -45,7 +45,7 @@ plannedDelayMs schedulerLatenessMs priceCap depthAtCapShares samples expected mi
 
 def _numeric(value):
     return ((type(value) in (float, int) and abs(value) < 2**53 and math.isfinite(value)) or
-            (isinstance(value, str) and re.fullmatch(r'-?(?:[0-9]{1,16}(?:\.[0-9]{1,24})?|\.[0-9]{1,24})', value)))
+            (isinstance(value, str) and re.fullmatch(r'-?(?:[0-9]{1,16}(?:\.[0-9]{1,32})?|\.[0-9]{1,32})', value)))
 
 
 def _fields(obj):
@@ -68,7 +68,9 @@ def _fields(obj):
 
 def _comparison(row):
     result = _fields(row)
-    if re.fullmatch(r'T[0-9]{3}(?:_[A-Z0-9]{1,12}){1,5}', row.get('strategyId', '')):
+    from ..candidates.inventory import REGISTRY
+    if (re.fullmatch(r'T[0-9]{3}(?:_[A-Z0-9]{1,12}){1,5}', row.get('strategyId', '')) or
+            any(s['id'] == row.get('strategyId') for s in REGISTRY['strategies'])):
         result['strategyId'] = row['strategyId']
     if re.fullmatch(r'(?:btc|eth|sol|xrp)-updown-5m-[0-9]{10}', row.get('slug', '')):
         result['slug'] = row['slug']
@@ -184,11 +186,13 @@ def _timeline(traces, anchor):
     return before[-3:] + same + after[:3], bool(same)
 
 
-def build(path, directory, selected, instances):
+def build(path, directory, selected, instances, *, evidence=None):
     by_id = {i['instanceId']: i for i in instances}
     keys = [_target(row, by_id) for row in selected]
     try:
-        groups, traces = _read(path, {key: by_id[key[0]] for key in keys if key})
+        # Imported snapshots provide their own validated traces. They must never
+        # fall through to the connected database, even with no saved samples.
+        groups, traces = evidence if evidence is not None else _read(path, {key: by_id[key[0]] for key in keys if key})
     except (sqlite3.Error, OSError, ScanLimit) as exc:
         raise ValueError('诊断读取失败或超出限额，请检查关联或缩小日期范围') from exc
     wanted, specs = set(), {}

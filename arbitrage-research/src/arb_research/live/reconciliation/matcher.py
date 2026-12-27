@@ -482,9 +482,35 @@ def _row(paper, live, *, status=None, instances=None, blocking=None):
                    blockingReason=blocking.get("reason") if blocking else None), notes=notes)
 
 
-def compare(snapshot, paper_sources):
+def compare(snapshot, paper_sources, *, intervals=None, coverage=None):
     papers = paper_records(paper_sources)
     lives, instances = live_records(snapshot)
+    if coverage is not None:
+        # Imported intervals are disjoint, sorted and half-open. Even if the
+        # market slug matches, two partial files cannot bridge an uncovered gap.
+        from bisect import bisect_right
+        starts = [span['fromUs'] for span in coverage]
+
+        def segment(at):
+            if at is None:
+                return None
+            index = bisect_right(starts, at) - 1
+            return index if index >= 0 and at < coverage[index]['toUs'] else None
+
+        papers = [p for p in papers if segment(p.get('decisionUs')) is not None]
+        for live in lives:
+            # Imported IDs are device aliases, not shared decision IDs. Local
+            # risk event correlation already ran inside live_records().
+            live['decisionId'] = ''
+            if not snapshot['orders'][live['orderId']]['comparisonEvidence'].get('decisionUs'):
+                # The local legacy attempt fallback is not an authoritative
+                # decision time for an imported order from a partial file.
+                live['decisionUs'] = None
+    if intervals is not None:
+        # An offline package proves activation only within its own covered slices.
+        for inst in instances:
+            enabled = intervals.get(inst['instanceId'], [])
+            inst.update(activeIntervals=enabled, coverageKnown=bool(enabled))
     rejected = _rejections(snapshot)
     index = defaultdict(set)
     for i, paper in enumerate(papers):
@@ -500,6 +526,8 @@ def compare(snapshot, paper_sources):
                 candidates.update(index.get((_base(live), name, live["market"][name]), ()))
         for i in candidates:
             paper = papers[i]
+            if coverage is not None and segment(live.get('decisionUs')) != segment(paper['decisionUs']):
+                continue
             if _same_market(paper["market"], live["market"]) and (live.get("createdUs") is None or paper.get("decisionUs") is None or paper["decisionUs"] >= live["createdUs"]):
                 edges[j].append(i)
                 reverse[i].append(j)
@@ -529,6 +557,7 @@ def compare(snapshot, paper_sources):
             row = _row(paper, None, status="ambiguous" if paper["_ambiguous"] or len(related) > 1 else None,
                        instances=[inst["instanceId"] for inst in related])
             candidates = [item for item in rejected if item["instanceId"] in row["instanceIds"] and
+                          (coverage is None or segment(item.get('atUs')) == segment(paper['decisionUs'])) and
                           item["side"] == paper["side"] and _same_market(item["market"], paper["market"])]
             if len(candidates) == 1 and not paper["_ambiguous"]:
                 row = _row(paper, None, status="ambiguous" if paper["_ambiguous"] or len(related) > 1 else None,

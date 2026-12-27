@@ -185,6 +185,12 @@
 #panel-live-comparison :is(button,input,select,.table-scroll):focus-visible { outline: 3px solid var(--color-accent); outline-offset: 3px; }
 #panel-live-comparison button:disabled { opacity: .55; cursor: default; }
 #panel-live-comparison :is(p,dd,li,code) { overflow-wrap: anywhere; }
+.lc-clients .lc-client-picker { display: flex; flex-wrap: wrap; margin-block: 12px; }
+.lc-clients .lc-client-picker label { flex: 1 1 200px; }
+.lc-clients .lc-client-picker label:first-child { flex: 2 1 330px; }
+.lc-clients .lc-client-picker button { min-height: 44px; }
+.lc-clients #lc-import-save { color: var(--color-primary); border-color: var(--color-primary); }
+#panel-live-comparison :is(.lc-client-picker, #lc-local-filter, #lc-machine, #lc-offline-summary)[hidden] { display: none; }
 .lc-link-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
 .lc-link-form > label { flex: 1 1 440px; }
 .lc-link-form label, .lc-filters label { display: grid; min-width: 0; gap: 6px; color: var(--color-secondary-text); font-size: 13px; }

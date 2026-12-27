@@ -19,6 +19,8 @@ from .paper_quality import PaperQualityObserver
 from .candidates.rulebook import build_rulebook
 from .strategy_export import export_strategy
 from .reconciliation.service import LiveComparisonObserver
+from .reconciliation import client_http
+from .reconciliation.client_view import ClientComparison
 from .data_hub.service import DataHub
 from .data_hub import http as data_hub_http
 
@@ -136,6 +138,7 @@ class DashboardServer:
                                         else PaperAnalyticsObserver(path, source)) for source, path in sources.items()}
         self.paper_quality = PaperQualityObserver(data_dir, audit_reports_dir)
         self.live_comparison = LiveComparisonObserver(data_dir, sources)
+        self.client_comparison = ClientComparison(data_dir, sources)
         self.execution_diagnostics_path = Path(data_dir) / 'execution_diagnostics/diagnostics.sqlite3' if data_dir else None
         from .candidates import inventory as inventory_definitions, engine as legacy_definitions
         from .partner_service import PartnerService
@@ -306,6 +309,8 @@ class DashboardServer:
                     return
                 if data_hub_http.get(self, data_hub, url):
                     return
+                if client_http.handle(self, dashboard.client_comparison, url):
+                    return
                 if url.path == "/api/live-comparison":
                     if not self._local_request():
                         return
@@ -338,8 +343,10 @@ class DashboardServer:
                         if not strategy_id:
                             raise ValueError("请选择要导出的策略")
                         source = args.get("source", ["inventory"])[0]
-                        payload, filename = export_strategy(scoped_state("candidates" if source == "legacy" else "inventory", source), source,
-                                                            strategy_id, args.get("sizing", ["fixed"])[0])
+                        state = {} if source == 't121-v1' else scoped_state(
+                            'candidates' if source == 'legacy' else 'inventory', source)
+                        payload, filename = export_strategy(state, source, strategy_id, args.get('sizing', ['fixed'])[0],
+                                                            candle_manager=dashboard.candle_manager)
                     except LookupError as exc:
                         self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 404)
                         return
@@ -467,6 +474,8 @@ class DashboardServer:
                 self._send(*asset)
 
             def do_POST(self) -> None:  # noqa: N802
+                if client_http.handle(self, dashboard.client_comparison):
+                    return
                 if data_hub_http.post(self, data_hub):
                     return
                 replay = self.path == '/api/live-comparison/replay'

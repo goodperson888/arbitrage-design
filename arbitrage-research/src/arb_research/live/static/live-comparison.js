@@ -46,6 +46,7 @@
       ? `<p>所选实例实盘启用范围：${(selected.activeIntervals || []).map((interval) => `${stamp(interval.fromUs)} 至 ${interval.toUs == null ? "仍在启用" : stamp(interval.toUs)}`).map(esc).join("；") || "没有启用区间"}。</p>`
       : '<p class="lc-caution">所选实例缺少实盘启用范围证据，不能把纸上单直接判为实盘漏单。</p>'
       : '<p>逐单对照按各实例实际启用范围判断；缺少启用证据时会标为缺少证据。</p>';
+    if (data.offline) return `<p>当前客户实例筛选结果（北京时间）：纸上决策 ${range(coverage.matchedPaper?.firstDecisionUs, coverage.matchedPaper?.lastDecisionUs)}；实盘决策 ${range(coverage.live?.firstDecisionUs, coverage.live?.lastDecisionUs)}。起止只表示保存的记录，不代表每秒都有证据。</p>${window}`;
     return `<p>当前筛选日期：${esc(filters.from || "未指定起日")} 至 ${esc(filters.to || "未指定止日")}（北京时间，含结束日）。本次对照快照截止：${stamp(coverage.cutoffUs)}。</p><p>关联源已有记录覆盖（全部实例，未按筛选缩小）：纸上决策 ${range(first.length ? Math.min(...first) : null, last.length ? Math.max(...last) : null)}；实盘决策 ${range(coverage.live?.firstDecisionUs, coverage.live?.lastDecisionUs)}。</p><p>双方记录重叠范围：${range(coverage.overlap?.firstDecisionUs, coverage.overlap?.lastDecisionUs)}。数据起止只表示已保存记录范围，不代表期间每一秒都有完整证据。</p>${window}`;
   }
   const instant = us => finite(us) ? `${stamp(us)}.${String(Number(us)%1000000).padStart(6,'0')}` : '—';
@@ -176,6 +177,7 @@
       ["本机收到回执", stamp(p.acknowledgedUs), stamp(l.acknowledgedUs)],
       ["本机确认观察", stamp(p.confirmedUs), stamp(l.confirmedUs)],
       ["本笔预算", amount(p.budget), amount(l.budget)],
+      ["预算口径", row.source === 'inventory' ? '含费' : '—', ({principal:'本金',total:'含费',fee_inclusive:'含费'})[l.amountMode] || '未记录'],
       ["下注档位（原记录值）", number(p.step, 0), number(l.step, 0)],
       ["账户初始本金", amount(p.initialCapital), amount(l.initialCapital)],
       ["订单类型", "纸上模拟", l.typeConflict ? "类型证据冲突" : l.orderType || "未记录"],
@@ -185,7 +187,7 @@
       ["成交VWAP", number(p.vwap, 4), number(l.vwap, 4)],
       ["费用", amount(p.fee, "U", 5), amount(l.fee, "U", 5)],
       ["成本", amount(p.cost), amount(l.cost)],
-      ["已结算净收益", amount(p.pnl), amount(l.pnl)],
+      ["已结算净收益", amount(p.pnl,"U",6), amount(l.pnl,"U",6)],
     ];
     const reasons = [...(match.reasons || []), ...(row.notes || [])];
     const missing = (match.missing || []).map(evidenceText).filter(Boolean);
@@ -197,7 +199,7 @@
   }
   async function exportRequest(parameters = {}, ids = [], dependencies = {}) {
     const request = dependencies.fetch || ((...args) => root.fetch(...args));
-    const response = await request('/api/live-comparison/export', {
+    const response = await request(parameters.clientId ? '/api/live-comparison/clients/export' : '/api/live-comparison/export', {
       method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({...parameters, ids}),
     });
@@ -256,7 +258,8 @@
       const controller = abortController(); activeRead = controller;
       loading = true; emit();
       try {
-        const data = await readJson(`/api/live-comparison?${new URLSearchParams(parameters)}`, {}, controller);
+        const endpoint = parameters.clientId ? '/api/live-comparison/clients/query' : '/api/live-comparison';
+        const data = await readJson(`${endpoint}?${new URLSearchParams(parameters)}`, {}, controller);
         if (token !== version) return { stale: true };
         lastData = data; onData(data); return { ok: true, data };
       } catch (error) {
@@ -336,7 +339,19 @@
   const get = (id) => document.getElementById(id), expanded = new Set();
   let page = 1, pageSize = 30, lastData, instanceOptions = "", lastReadAt = 0;
   const visible = () => !get("panel-live-comparison").hidden && !document.hidden;
-  const parameters = () => ({ instanceId: get("lc-instance").value, from: get("lc-from").value, to: get("lc-to").value, status: get("lc-filter-status").value, page, pageSize });
+  const clients = root.ComparisonClients?.mount(get, changeSource);
+  const selection = () => clients?.selected();
+  const exportScope = () => selection() ? {...selection(),revision:lastData?.offline?.revision} : {};
+  function changeSource() {
+    controller.invalidate(); expanded.clear(); secondsCache.clear(); lastData = null; page = 1;
+    for (const id of ['lc-instance','lc-from','lc-to','lc-filter-status']) get(id).value = '';
+    for (const id of ['lc-rounds','lc-scope','lc-execution-diagnostics','lc-rows','lc-summary','lc-warnings','lc-offline-summary']) UI.patch(get(id), '');
+    get('lc-count').textContent = '正在切换来源…'; get('lc-status').textContent = '正在读取所选来源…';
+    get('lc-export-status').textContent = ''; get('lc-export').disabled = true;
+    updatePager({page:1,pageSize,total:0,totalPages:1});
+    void controller.refresh(parameters());
+  }
+  const parameters = () => ({ instanceId: get("lc-instance").value, ...selection(), from: get("lc-from").value, to: get("lc-to").value, status: get("lc-filter-status").value, page, pageSize });
   function error(message) { get("lc-error").hidden = !message; get("lc-error").textContent = message || ""; }
   async function loadWindow(id) {
     const row = lastData?.rows?.find(r => r.id === id);
@@ -348,7 +363,7 @@
     paint();
     try {
       // Same local, redacted projection as the one-row download. No read on polling.
-      const {blob} = await exportRequest({}, [id]);
+      const {blob} = await exportRequest(exportScope(), [id]);
       const record = JSON.parse(await blob.text()).records?.[0];
       const view = record?.diagnostics?.[0]?.decisionWindow;
       if (view) state.view = windowMarkup(view);
@@ -357,12 +372,14 @@
     finally { state.busy = false; if (secondsCache.get(key) === state) paint(); }
   }
   async function downloadExport(ids = [], statusNode = get('lc-export-status'), button = get('lc-export')) {
-    const parameters = {instanceId: get('lc-instance').value, from: get('lc-from').value,
+    const parameters = {instanceId: get('lc-instance').value, ...exportScope(), from: get('lc-from').value,
       to: get('lc-to').value, status: get('lc-filter-status').value};
     if (button) button.disabled = true;
     if (statusNode) statusNode.textContent = ids.length ? '正在导出本场诊断…' : '正在按当前日期和实例导出…';
     try {
       const result = await exportRequest(parameters, ids);
+      if ((parameters.clientId || '') !== (selection()?.clientId || '') ||
+          (parameters.clientId && parameters.instanceId !== selection()?.instanceId)) return;
       const url = URL.createObjectURL(result.blob), anchor = document.createElement('a');
       anchor.href = url; anchor.download = result.filename; anchor.hidden = true;
       document.body.append(anchor); anchor.click(); anchor.remove(); URL.revokeObjectURL(url);
@@ -399,30 +416,40 @@
     finally { button.disabled = false; }
   });
   function render(data) {
+    if (Boolean(selection()) !== Boolean(data.offline)) return;
+    if (data.offline && data.filters?.instanceId !== selection()?.instanceId) return;
+    if (data.offline && lastData?.offline?.revision !== data.offline.revision) secondsCache.clear();
+    const offline = get('lc-offline-summary');
+    if (offline) {
+      offline.hidden = !data.offline;
+      UI.patch(offline, data.offline ? root.ComparisonClients.details(data) : '');
+    }
     if (get('lc-rounds')) {
       const count = data.rounds?.length || 0;
-      const body = roundsMarkup(data.rounds);
+      const body = data.offline && !count ? '<p class="candidate-note">所选实例在此日期范围内没有保存的决策轨迹，不代表未触发。</p>' : roundsMarkup(data.rounds);
       UI.patch(get('lc-rounds'), count > 3 ? `<details data-fold="lc-history"><summary>展开最近 ${count} 组（当前筛选共 ${number(data.roundCount,0)} 组）</summary>${body}</details>` : body);
     }
     const visibleKeys = new Set((data.rows || []).filter(r => expanded.has(r.id)).map(windowKey));
     for (const key of secondsCache.keys()) if (!visibleKeys.has(key) || data.link?.path !== lastData?.link?.path) secondsCache.delete(key);
     lastData = data; lastReadAt = Date.now(); error(data.meta?.error || "");
     const linked = data.link?.linked === true, states = { unlinked: "尚未关联实盘数据", waiting: "已关联，等待可读取记录", ready: "已读取", incomplete: "证据或覆盖不完整", error: "读取异常，结果可能已过期" };
-    get("lc-status").textContent = `${states[data.meta?.status] || "读取状态尚未确认"}${linked && data.link.path ? ` · ${data.link.path}` : ""} · 最近读取 ${stamp(data.meta?.refreshedAtUs)}（北京时间）${data.meta?.refreshing ? " · 后台正在整理，请稍后刷新" : ""}。仅本页可见时每10秒读取。`;
-    if (linked && document.activeElement !== get("lc-path")) get("lc-path").value = data.link.path || "";
-    get("lc-unlink").disabled = !linked;
+    get("lc-status").textContent = data.offline ? `客户脱敏包 · 独立于本机关联，已保存 · 读取时间 ${stamp(data.meta.refreshedAtUs)}。仅按需读取，不自动轮询。` : `${states[data.meta?.status] || "读取状态尚未确认"}${linked && data.link.path ? ` · ${data.link.path}` : ""} · 最近读取 ${stamp(data.meta?.refreshedAtUs)}（北京时间）${data.meta?.refreshing ? " · 后台正在整理，请稍后刷新" : ""}。仅本页可见时每10秒读取。`;
+    if (!data.offline && linked && document.activeElement !== get("lc-path")) get("lc-path").value = data.link.path || "";
+    get("lc-unlink").disabled = Boolean(data.offline) || !linked;
     const warnings = data.meta?.warnings || [];
     UI.patch(get("lc-warnings"), warnings.map((warning) => `<p class="lc-caution">${esc(text(warning))}</p>`).join(""));
     UI.patch(get("lc-scope"), scopeMarkup(data));
     const options = '<option value="">全部实例</option>' + (data.instances || []).map((instance) => `<option value="${esc(instance.instanceId)}">${esc(instance.strategyName || instance.strategyId || "策略")} · ${esc(instance.instanceId)}${instance.sizing ? ` · ${esc(instance.sizing === "martin11" ? "11档倍投" : instance.sizing === "fixed" ? "固定金额" : instance.sizing)}` : ""}</option>`).join("");
-    if (options !== instanceOptions) { const selected = get("lc-instance").value; get("lc-instance").innerHTML = options; get("lc-instance").value = selected; instanceOptions = options; }
+    if (!data.offline && options !== instanceOptions) { const selected = get("lc-instance").value; get("lc-instance").innerHTML = options; get("lc-instance").value = selected; instanceOptions = options; }
     UI.patch(get("lc-summary"), linked ? summaryMarkup(data) : '<p class="candidate-note">请先连接本机V2数据。没有关联记录不等于收益为0或没有差异。</p>');
     const diagnosticMount = get('lc-execution-diagnostics');
-    if (diagnosticMount) {
+    if (diagnosticMount && data.offline) UI.patch(diagnosticMount, '');
+    else if (diagnosticMount) {
       const instance = get('lc-instance').value;
       UI.patch(diagnosticMount, linked && instance ? root.ExecutionDiagnostics?.mount('v2', instance, 'live') || '' : '<p class="candidate-note">选择一个实盘策略实例后，可展开执行质量诊断。</p>');
     }
-    UI.patch(get("lc-rows"), linked ? (data.rows || []).length ? rowsMarkup(data.rows, expanded) : '<tr><td colspan="10">当前范围没有可显示的对照记录。已连接不代表已有实盘成交；请核对策略实例、筛选日期和V2保存情况。缺少记录不能按0收益或判输处理。</td></tr>' : '<tr><td colspan="10">请先连接本机V2数据。尚未读取实盘订单，不能判断收益和差异。</td></tr>');
+    const empty = data.offline ? '所选客户实例在当前范围没有可显示的对照记录。请核对文件覆盖时段、筛选状态和启用区间；缺测不等于未触发或零收益。' : '当前范围没有可显示的对照记录。已连接不代表已有实盘成交；请核对策略实例、筛选日期和V2保存情况。缺少记录不能按0收益或判输处理。';
+    UI.patch(get("lc-rows"), linked ? (data.rows || []).length ? rowsMarkup(data.rows, expanded) : `<tr><td colspan="10">${empty}</td></tr>` : '<tr><td colspan="10">请先连接本机V2数据。尚未读取实盘订单，不能判断收益和差异。</td></tr>');
     page = data.page || 1;
     get("lc-count").textContent = linked ? `${number(data.total, 0)}条记录 · 只读对照` : "尚未关联 · 等待数据";
     if (get('lc-export')) get('lc-export').disabled = !linked || !data.total;
@@ -430,11 +457,12 @@
   }
   const controller = createController({ getParameters: parameters, onData: render, onError: error,
     onState: (state) => {
+      if (clients) get('lc-customer').disabled = state.mutating || get('lc-import-save').disabled;
       get("lc-refresh").disabled = state.loading || state.mutating;
       get("lc-refresh").textContent = state.loading ? "读取中…" : "刷新对照";
       get("lc-link").disabled = state.mutating; get("lc-link").textContent = state.mutating ? "处理中…" : "连接数据";
       get("lc-path").disabled = state.mutating;
-      get("lc-unlink").disabled = state.mutating || !lastData?.link?.linked;
+      get("lc-unlink").disabled = Boolean(selection()) || state.mutating || !lastData?.link?.linked;
       get("lc-link-form").setAttribute("aria-busy", String(state.mutating));
       get("lc-summary").setAttribute("aria-busy", String(state.loading));
     },
@@ -460,8 +488,13 @@
     } else expanded.add(id);
     if (lastData) UI.patch(get("lc-rows"), rowsMarkup(lastData.rows, expanded));
   });
-  root.addEventListener("monitor-tab-change", () => { if (visible()) void controller.refresh(parameters()); else controller.invalidate(); });
-  document.addEventListener("visibilitychange", () => { if (visible() && Date.now() - lastReadAt >= 10000) void controller.refresh(parameters()); else if (!visible()) controller.invalidate(); });
-  setInterval(() => { const state = controller.snapshot(); if (visible() && !state.loading && !state.mutating && Date.now() - lastReadAt >= 10000) void controller.refresh(parameters()); }, 10000);
-  if (visible()) void controller.refresh(parameters());
+  function openView() {
+    if (!visible()) { controller.invalidate(); return; }
+    void clients?.load();
+    if (!selection() || !lastData) void controller.refresh(parameters());
+  }
+  root.addEventListener("monitor-tab-change", openView);
+  document.addEventListener("visibilitychange", () => { if (visible() && Date.now() - lastReadAt >= 10000) openView(); else if (!visible()) controller.invalidate(); });
+  setInterval(() => { const state = controller.snapshot(); if (visible() && !selection() && !state.loading && !state.mutating && Date.now() - lastReadAt >= 10000) void controller.refresh(parameters()); }, 10000);
+  if (visible()) openView();
 })(typeof window !== "undefined" ? window : globalThis);
