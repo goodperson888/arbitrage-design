@@ -292,6 +292,30 @@
     if (meta.status === 'ready') return '等待该账户的首条账本记录。';
     return '下方进度覆盖本批次所有账户。读到本账户记录后会先展示已核对的历史。';
   }
+  function riskMarkup(data, key) {
+    const {metrics:m, risk:r}=data;
+    if (!r) return '';
+    if (!r.verified) return '<p class="paper-detail-error">轮次与已结算流水未对齐，暂不展示回撤拆分。</p>';
+    const event=m.maxDrawdownEvent, recovery=m.recovery;
+    const kinds={gap:'断档中断',failure:'11档打穿',stop:'余额停止',shortfall:'赢后未回本',win:'赢后回本（含持平）',
+      partial:'跨峰值的轮次片段',openAtLow:'谷底时尚未结束'};
+    const rows=Object.entries(r.breakdown).map(([k,g])=>`<tr><td>${esc(kinds[k]||k)}</td><td>${g.rounds}</td><td>${g.trades}</td><td>${money(g.pnl)}</td></tr>`);
+    const range=event.endTs!=null?`${stamp(event.startTs)} → ${stamp(event.endTs)}`:'尚无已结算回撤';
+    return `<dl class="paper-summary">
+      <div><dt>当前连亏（跨断档） / 本轮已结</dt><dd>${m.currentLossStreak} 笔 / ${r.openTrades} 笔</dd></div>
+      <div><dt>历史单轮内最大亏损</dt><dd>${num(r.maxRoundLoss,3)}U</dd></div>
+      <div><dt>当前回撤 / 历史最大回撤</dt><dd>${num(m.currentDrawdown,3)}U / ${num(m.maxDrawdown,3)}U</dd></div>
+    </dl>
+    <p class="candidate-note">全程：赢后未回本 ${recovery.negative} 轮（${money(recovery.shortfall)}） · 断档中断 ${r.gapRounds} 轮（${money(r.gapPnl)}） · 未完轮已结 ${money(r.openPnl)}</p>
+    <details data-fold="${esc(key)}:drawdown"><summary>最大回撤拆分 · ${range}</summary>
+      ${rows.length?`<p>从已结算收益峰值之后到谷底（北京时间），${r.wins} 胜 ${r.losses} 负，合计 ${money(-event.lossU)}。只计这段时间发生的结算。</p>
+        ${table(['谷底时的轮次状态','轮数','已结笔数','区间净损益'],rows)}
+        <p class="candidate-note">赢单会结束连亏，但未必补足整轮亏损。断档可能重置档位，不会抹掉亏损。谷底之后才发生的赢单或重置不算进这次回撤。</p>`:''}
+      ${r.maxRoundLoss?`<p>单轮内最深亏损 ${num(r.maxRoundLoss,3)}U：${stamp(r.roundStart)} 开始，第 ${r.roundTrades} 笔结算时（${stamp(r.roundLow)}）触底。该轮${r.roundKind==='unfinished'?'尚未结束，已结':'最终'}净损益 ${money(r.roundNet)}。</p>`:''}
+      <p>单轮最大净亏损 ${num(Math.abs(r.worstNet),3)}U（未完轮只算已结部分）。赢单重置 ${recovery.resets} 轮，盈利 ${recovery.profitable}、持平 ${recovery.flat}、仍亏 ${recovery.negative}。${recovery.negative?`其中亏损最多的一轮为 ${money(recovery.worst)}。`:''}</p>
+    </details>`;
+  }
+
   function analyticsMarkup(data, node) {
     if (data.meta?.accountPending) {
       return `<div class="paper-tail-events">${recentMarkup(data.recentEvents)}</div><p class="paper-detail-error" role="status"></p><div data-analysis-progress></div>`;
@@ -309,9 +333,9 @@
       return `<tr><td>${stamp(t.executionUs)}</td><td>${a ? num(a.fee,6) : '未知'}</td><td>${a ? num(a.effective,6) : '—'}</td><td>${a?.rate==null?'未留存':esc(a.rate)+' / '+esc(a.exponent)}</td><td>${a?.referenceFee==null?'—':num(a.referenceFee,6)}</td><td>${a?.costMatches===false || a?.feeMatches===false?'需复核':a?.feeMatches===true?'单档费率相符':a?.costMatches===true?'成本相符 · 费率待核':'证据不足'}</td></tr>`;
     });
     const pages = (kind, page) => page && !data.meta?.overview ? `<div class="paper-detail-pages"><span>第${page.page} / ${Math.max(1, page.totalPages)}页 · 共${num(page.total, 0)}条</span><button type="button" data-account-page="${kind}" data-page="${page.page - 1}" ${page.page <= 1 ? "disabled" : ""}>上一页</button><button type="button" data-account-page="${kind}" data-page="${page.page + 1}" ${page.page >= page.totalPages ? "disabled" : ""}>下一页</button></div>` : "";
-    return `<p class="paper-detail-error" role="status" ${data.meta?.complete === false ? "" : "hidden"}>${data.meta?.complete === false ? "账本回读中，当前统计尚未完整；页面会继续刷新。" : ""}</p>${summaryMarkup(m, fixed)}<p class="candidate-note">记录起点 ${stamp(m.observationStartUs)} · 截止 ${stamp(m.lastObservedAtUs || m.observationEndUs)}（北京时间） · 观察跨度包含中断，不代表有效完整覆盖；${m.gapCoverageComplete === false ? "旧账缺少精确断档事件，断档总数未知" : `明确断档${num(m.dataGapCount, 0)}次`}。</p><div class="paper-chart-toolbar"><span>已结算净值与回撤联动 · 北京时间</span><button type="button" data-chart-reset="${esc(key)}">重置缩放</button></div><div class="paper-chart" data-chart-key="${esc(key)}" role="img" aria-label="已结算净值和回撤交互曲线"></div><p class="candidate-note">滚轮或拖动底部滑块缩放，悬停查看时间与数值，点击图例开关系列。指标按上述截止时间内的记录计算，曲线最多${num(data.curveInfo?.returnedPoints ?? 400, 0)}个展示点。</p>
+    return `<p class="paper-detail-error" role="status" ${data.meta?.complete === false ? "" : "hidden"}>${data.meta?.complete === false ? "账本回读中，当前统计尚未完整；页面会继续刷新。" : ""}</p>${summaryMarkup(m, fixed)}${riskMarkup(data,key)}<p class="candidate-note">记录起点 ${stamp(m.observationStartUs)} · 截止 ${stamp(m.lastObservedAtUs || m.observationEndUs)}（北京时间） · 观察跨度包含中断，不代表有效完整覆盖；${m.gapCoverageComplete === false ? "旧账缺少精确断档事件，断档总数未知" : `明确断档${num(m.dataGapCount, 0)}次`}。</p><div class="paper-chart-toolbar"><span>已结算净值与回撤联动 · 北京时间</span><button type="button" data-chart-reset="${esc(key)}">重置缩放</button></div><div class="paper-chart" data-chart-key="${esc(key)}" role="img" aria-label="已结算净值和回撤交互曲线"></div><p class="candidate-note">滚轮或拖动底部滑块缩放，悬停查看时间与数值，点击图例开关系列。指标按上述截止时间内的记录计算，曲线最多${num(data.curveInfo?.returnedPoints ?? 400, 0)}个展示点。</p>
       <details data-fold="${esc(key)}:loss"><summary>连亏起止日期与长度 · ${num(data.lossRunsPage?.total ?? runRows.length, 0)}段</summary><p class="candidate-note">${esc(histogram || "尚无已结算亏损")}。按完整连续段计数，包含当前未结束段。</p>${table(["开始（北京时间）", "最近亏损（北京时间）", "长度", "净亏损", "状态"], runRows, "尚无连亏段；未结算订单不算亏损。")}${pages("loss", data.lossRunsPage)}</details>
-      ${recovery && !fixed ? `<p>赢单归 1U 共 ${num(recovery.resets,0)} 轮 · 盈利 ${num(recovery.profitable,0)} · 持平 ${num(recovery.flat,0)} · 仍亏 ${num(recovery.negative,0)}（合计 ${money(recovery.shortfall)}，最差 ${money(recovery.worst)}）</p>` : ''}
+      ${recovery && !fixed && !data.risk ? `<p>赢单归 1U 共 ${num(recovery.resets,0)} 轮 · 盈利 ${num(recovery.profitable,0)} · 持平 ${num(recovery.flat,0)} · 仍亏 ${num(recovery.negative,0)}（合计 ${money(recovery.shortfall)}，最差 ${money(recovery.worst)}）</p>` : ''}
       <details data-fold="${esc(key)}:rounds"><summary>全程轮次拆分${fixed ? " · 固定1U无11档失败轮" : ""}</summary>${table(["开始", "结束", "结束原因", "结算笔数", "轮净收益"], rounds, "暂无已结束轮次。")}${pages("round", data.roundsPage)}</details>
       <details data-fold="${esc(key)}:fees"><summary>手续费核对 · 累计 ${recovery?.fees==null?'未知':num(recovery.fees,5)+'U'}</summary><p class="candidate-note">按本页成交对比；0.05 是固定份数、指数 1 的情景估算，不代表历史实际费率，不改余额。缺少逐档证据不核定多档费率。</p>${table(['入场','记账费 U','含费单价','市场参数 / 指数','0.05 对照 U','核对结果'],auditRows)}${pages('trade',data.tradesPage)}</details>
       <details data-fold="${esc(key)}:trades"><summary>成交与结算明细 · ${num(data.tradesPage?.total ?? trades.length, 0)}笔</summary>${table(["入场（北京时间）", "市场", "方向", "成本", "已结算净收益"], trades, "暂无成交记录。")}${pages("trade", data.tradesPage)}</details>
@@ -405,7 +429,9 @@
           const hint = node.querySelector('[data-query-time]') || document.createElement('small');
           hint.dataset.queryTime='1';
           hint.className='candidate-note';
-          hint.textContent=`本次读取及显示 ${Date.now()-sent} ms · 生成统计时：排队 ${t.queue} / 索引 ${t.index} / 汇总 ${t.aggregate} ms`;
+          const stages = [['排队',t.queue],['索引',t.index],['汇总',t.aggregate]]
+            .filter(([,ms])=>Number.isFinite(ms)).map(([label,ms])=>`${label} ${ms}`).join(' / ');
+          hint.textContent=`本次读取及显示 ${Date.now()-sent} ms${stages?` · 生成统计时：${stages} ms`:''}`;
           node.append(hint);
         }
       }

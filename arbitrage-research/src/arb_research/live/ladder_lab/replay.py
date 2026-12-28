@@ -92,11 +92,12 @@ class Path(InventoryEngine):
     account_namespace = 'lab'
     stop_after_failure = True
 
-    def __init__(self, spec, plan, seconds=0, start=1, response=None, saved=None):
-        self.specs = {spec['id']: spec}
+    def __init__(self, spec, plan, seconds=0, start=1, response=None, saved=None, *, gap_mode=None):
+        self.keep_level = gap_mode == 'keep'
+        self.specs = {spec['id']: dict(spec, gapReset=False) if self.keep_level else spec}
         self.plan, self.seconds, self.start = plan, seconds, start
         self.response = response
-        self.baseline = plan == BASE and not seconds and response is None
+        self.baseline = plan == BASE and not seconds and response is None and gap_mode is None
         self.method = spec.get('mode') == 'NEW'
         self.sequence = spec.get('family') == 'T092'
         self.candle = 'group' in spec and 'signal' in spec
@@ -153,6 +154,11 @@ class Path(InventoryEngine):
         if a['stopped']:
             return
         if gap:
+            if self.keep_level:
+                # Retain losses and step, never a pre-gap signal or pending order.
+                # _gap still cancels pending intents and marks held positions for
+                # segment reset after official settlement, without closing the round.
+                a['window'] = None
             if 'trace' in a:
                 a['trace']['segment'] += 1
             self._gap(t)
@@ -300,7 +306,7 @@ class Path(InventoryEngine):
 
     def summary(self):
         a = self.a
-        fields = ('wins losses fills noFills completedRounds completedPnl negativeWinCycles gapPnl '
+        fields = ('wins losses fills noFills completedRounds completedPnl negativeWinCycles gapPnl gapRounds capLossCycles '
                   'failurePnl stopPnl cyclePnl pnl maxDrawdown maxLossStreak maxSegmentLossStreak '
                   'stopReason maxBudget filtered missing intents resizes byOutcome fees').split()
         label = f'{self.seconds}秒正向 · 第{self.start}档起' if self.start else f'{self.seconds}秒 · 仅剔除缺测'
@@ -329,6 +335,18 @@ class Replay:
         self.paths = [Path(spec,*p,saved=self.state['accounts'][i] if saved else None)
                       for i,p in enumerate(policies)]
         self.state['accounts'] = [p.a for p in self.paths]
+        self.runners = self.paths
+        self.pair = None
+        if not forward and spec.get('gapReset') and (self.window or source == 'candle'):
+            # Keep the frozen policy indices and v1 checkpoints intact. A new
+            # replay shares its baseline; old caches start two matched fresh paths.
+            pair = self.state.setdefault('gapTest',dict(after=self.state['last'],first=None,gaps=0,accounts=[]))
+            modes = ('keep',) if pair['after'] is None else ('reset','keep')
+            extra = [Path(spec,BASE,gap_mode=mode,saved=pair['accounts'][i] if pair['accounts'] else None)
+                     for i,mode in enumerate(modes)]
+            pair['accounts'] = [p.a for p in extra]
+            self.pair = [self.paths[0],*extra] if len(extra)==1 else extra
+            self.runners = self.paths + extra
         self.method_active = self._method_active() if source == 'methods' else False
 
     def _method_active(self):
@@ -398,19 +416,38 @@ class Replay:
             if self.source == 'methods':
                 if not (side or gap or changed or state['labels'] or self.method_active):
                     continue
-            elif not (r['grid'] or gap or r['labels'] or any(p.a['pending'] for p in self.paths)):
+            elif not (r['grid'] or gap or r['labels'] or any(p.a['pending'] for p in self.runners)):
                 continue
+            runners = self.runners
+            if self.pair:
+                pair = state['gapTest']
+                if pair['first'] is None:
+                    if pair['after'] is None or (m and pair['after'] < m['startUs'] <= t):
+                        pair['first'] = state['first'] if pair['after'] is None else t
+                    else:
+                        runners = self.paths
+                elif gap:
+                    pair['gaps'] += 1
             quotes = {}
-            for path in self.paths:
+            for path in runners:
                 path.apply(r, self.spec, side, probe, state['labels'], gap, changed, quotes)
             if self.source == 'methods':
                 self.method_active = self._method_active()
             if r['labels'] or (self.source=='methods' and state['labels']):
-                held = {p.a['position']['market']['marketId'] for p in self.paths if p.a['position']}
+                held = {p.a['position']['market']['marketId'] for p in runners if p.a['position']}
                 state['labels'] = {k:v for k,v in state['labels'].items() if k in held}
 
     def result(self):
         a = self.paths[0].a
-        return dict(**{k:v for k,v in self.state.items() if k not in ('accounts','labels','market','fired')},
+        comparison = None
+        if self.pair:
+            pair = self.state['gapTest']
+            comparison = dict(first=pair['first'],gaps=pair['gaps'],after=pair['after'],paths=[])
+            for path, name in zip(self.pair, ('断档重置 1U','断档保留档位')):
+                item = path.summary()
+                item.pop('trace')
+                comparison['paths'].append(dict(item,name=name))
+        return dict(**{k:v for k,v in self.state.items() if k not in ('accounts','labels','market','fired','gapTest')},
+                    gapTest=comparison,
                     policies=[p.summary() for p in self.paths], groups=a['groups'], capacity=a['capacity'],
                     metered=a['metered'], differing=a['differing'])

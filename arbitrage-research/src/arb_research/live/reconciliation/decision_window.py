@@ -248,6 +248,17 @@ def _trace(t, anchor, side, fields):
     return dict(projected, relation=relation)
 
 
+def _candle_second(row, sec):
+    p = row.get('paper') or {}
+    result = dict(source='missing', issue='T121 未保存该秒的纸上盘口和阶段')
+    at = p.get('decisionUs')
+    if at and at//SECOND == sec:
+        result.update(source='candle_ledger',atUs=at,side=row['side'],decisionDerived=bool(p.get('decisionDerived')))
+    if p.get('executionUs') and p['executionUs']//SECOND == sec:
+        result.update(source='candle_ledger',executionUs=p['executionUs'],side=row['side'])
+    return result
+
+
 def window(row, raw, spec, samples, traces, fields, reasons):
     center = plan(row)
     if not center:
@@ -265,8 +276,11 @@ def window(row, raw, spec, samples, traces, fields, reasons):
         values = sorted(grouped[sec], key=lambda t: (t['relation'] != 'same_instant', t['atUs']))
         offset = sec - anchor//SECOND
         try:
-            paper = (_paper(raw, spec, sec, side, samples, reasons, fields) if spec else
-                     dict(source='missing', issue='非原81或规则身份无法核对'))
+            if row.get('source') == 't121-v1':
+                paper = _candle_second(row,sec)
+            else:
+                paper = (_paper(raw, spec, sec, side, samples, reasons, fields) if spec else
+                         dict(source='missing', issue='非原81或规则身份无法核对'))
         except (ValueError, KeyError, TypeError, ArithmeticError, IndexError, AttributeError):
             paper = dict(source='missing', issue='当秒阶段记录不完整，无法核对')
         item = dict(offset=offset, secondUs=sec*SECOND, paper=paper, live=values[:12])

@@ -1,5 +1,6 @@
 """Read-only accounting. Never infer historical venue terms from a current rate."""
 from decimal import Decimal as D, InvalidOperation
+from math import fsum, isclose
 
 
 def fee_review(trade):
@@ -38,3 +39,62 @@ def summary(rounds, account):
     return dict(resets=len(wins), profitable=sum(p > 1e-10 for p in wins),
                 flat=sum(abs(p) <= 1e-10 for p in wins), negative=len(losses),
                 shortfall=sum(losses), worst=min(losses, default=0), fees=account.get('fees'))
+
+
+def risk_review(trades, newest_rounds, event):
+    """Partition only settlements in (peak, trough], never charge a later reset twice."""
+    start, end = event['startTs'], event['endTs']
+    settled = [t for t in trades if t['pnl'] is not None]
+    if (sum(r['trades'] for r in newest_rounds) != len(settled)
+            or any(t.get('sequence') is None or t.get('releaseUs') is None for t in settled)
+            or (end is not None and start is None)):
+        return {'verified': False}
+    settled.sort(key=lambda t: t['sequence'])
+    report = dict(verified=True, maxRoundLoss=0, worstNet=0, gapRounds=0, gapPnl=0,
+                  openPnl=0, openTrades=0, breakdown={}, trades=0, wins=0, losses=0)
+    offset = 0
+    for r in reversed(newest_rounds):
+        batch = settled[offset:offset+r['trades']]
+        offset += r['trades']
+        if not batch or not isclose(fsum(float(t['pnl']) for t in batch), r['pnl'], abs_tol=1e-8):
+            return {'verified': False}
+        if r['kind']=='gap':
+            report['gapRounds'] += 1
+            report['gapPnl'] += r['pnl']
+        if r['open']:
+            report.update(openPnl=r['pnl'],openTrades=r['trades'])
+        report['worstNet'] = min(report['worstNet'],r['pnl'])
+        balance = 0.0
+        count = 0
+        change = 0.0
+        for i, t in enumerate(batch,1):
+            value = float(t['pnl'])
+            balance += value
+            if -balance > report['maxRoundLoss']:
+                report.update(maxRoundLoss=-balance, roundStart=r['startTs'], roundLow=t['releaseUs'],
+                              roundTrades=i, roundNet=r['pnl'], roundKind=r['kind'])
+            if end is None or not start < t['releaseUs'] <= end:
+                continue
+            count += 1
+            change += value
+            report['wins' if t['won'] else 'losses'] += 1
+        if not count:
+            continue
+        # A later winning bet or later gap was not part of this drawdown.
+        if r['open'] or r['endTs'] > end:
+            kind = 'openAtLow'
+        elif count != len(batch):
+            kind = 'partial'
+        elif r['kind']=='win' and r['pnl'] < -1e-10:
+            kind = 'shortfall'
+        else:
+            kind = r['kind']
+        group = report['breakdown'].setdefault(kind,dict(rounds=0,trades=0,pnl=0))
+        group['rounds'] += 1
+        group['trades'] += count
+        group['pnl'] += change
+        report['trades'] += count
+    net = fsum(g['pnl'] for g in report['breakdown'].values())
+    if not isclose(net, -event['lossU'], abs_tol=1e-8):
+        return {'verified': False}
+    return report

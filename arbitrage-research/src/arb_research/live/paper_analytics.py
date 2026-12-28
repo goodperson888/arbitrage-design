@@ -21,7 +21,7 @@ from uuid import uuid4
 
 from .analysis_checkpoint import HISTORY_GATE, HISTORY_SLICE_SECONDS, restore_fields
 from .analysis_index import AnalysisIndex, AnalysisViews, encode
-from .round_review import fee_review, summary as round_summary
+from .round_review import fee_review, risk_review, summary as round_summary
 
 
 DAY_US = 86_400_000_000
@@ -907,6 +907,10 @@ class PaperAnalyticsObserver:
                 return dict(meta=dict(meta, accountPending=True, complete=False), metrics=dict(accountId=account_id),
                     curve=[], trades=[], rounds=[], lossRuns=[])
             derived = index.derived(account_id)
+            # Only for a requested ladder account, not for the ranking or trade pages.
+            if derived['metrics']['sizing'] == 'martin11' and 'risk' not in derived:
+                derived['risk'] = risk_review(index.trades[account_id].values(), derived['rounds'],
+                                              derived['metrics']['maxDrawdownEvent'])
             loss, loss_paging = paginate(list(reversed(derived["lossRuns"])), loss_page, loss_page_size)
             trades, trade_paging = index.trade_page if hasattr(index, 'trade_page') else paginate(derived["trades"], trade_page, trade_page_size)
             audits = []
@@ -921,6 +925,7 @@ class PaperAnalyticsObserver:
             evidence, evidence_paging = paginate(list(reversed(index.gap_evidence)), loss_page, loss_page_size)
             sampled = index.history.sample(curve_limit) if hasattr(index, 'history') else sample_curve(derived["curve"], ("pnl",), curve_limit)
             return dict(meta=meta, metrics=public_metrics(derived), curve=sampled, feeAudits=audits,
+                risk=derived.get('risk'),
                 curveInfo=dict(totalPoints=len(derived["curve"]), returnedPoints=len(sampled),
                     sampled=len(sampled) < len(derived["curve"]), preserves="extrema_and_max_drawdown"),
                 lossRuns=[] if overview else loss, lossRunsPage=loss_paging, lossRunSummary=derived["lossRunSummary"],

@@ -44,6 +44,54 @@ def write_rows(path, rows):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
 
+def test_drawdown_breakdown_only_uses_settlements_between_peak_and_low(tmp_path):
+    rows = ledger([2, -1, -2, 2.5, -1, -2, -1, -2, -4, -8, -16, 35])
+    for row in rows[12:]:
+        row['account']['gapRounds'] = 1
+    journal = tmp_path / 'accounts.ndjson'
+    write_rows(journal, rows)
+    key = rows[0]['accountId']
+    observer = PaperAnalyticsObserver(journal, 'inventory')
+    observer.refresh()
+    overview = observer.query(key, compact=True, overview=True)
+    assert not overview['trades'] and not overview['rounds']
+    risk = overview['risk']
+    assert risk == observer.query(key)['risk']
+    assert risk['verified'] and risk['maxRoundLoss'] == 31 and risk['roundNet'] == 4
+    assert risk['roundTrades'] == 5 and risk['roundLow'] == rows[22]['atUs']
+    assert (risk['wins'], risk['losses'], risk['trades']) == (1, 9, 10)
+    assert overview['metrics']['maxDrawdown'] == 34.5
+    assert risk['breakdown'] == {
+        'shortfall': dict(rounds=1, trades=3, pnl=-.5),
+        'gap': dict(rounds=1, trades=2, pnl=-3),
+        'openAtLow': dict(rounds=1, trades=5, pnl=-31),
+    }
+    observer.stop()
+    restarted = PaperAnalyticsObserver(journal, 'inventory')
+    restarted.refresh()
+    restarted.isolated = True
+    assert restarted.query(key, compact=True, overview=True)['risk'] == risk
+
+
+def test_drawdown_excludes_earlier_gap_pending_order_and_zero_loss(tmp_path):
+    rows = ledger([-1, 3, -1, -2, 4])[:-1]
+    for row in rows[3:]:
+        row['account']['gapRounds'] = 1
+    journal = tmp_path / 'accounts.ndjson'
+    write_rows(journal, rows)
+    observer = PaperAnalyticsObserver(journal, 'inventory')
+    observer.refresh()
+    risk = observer.query(rows[0]['accountId'])['risk']
+    assert risk['gapPnl'] == -1 and risk['gapRounds'] == 1
+    assert risk['openTrades'] == 2 and risk['openPnl'] == -3
+    assert risk['breakdown'] == {'openAtLow': dict(rounds=1, trades=2, pnl=-3)}
+    from arb_research.live.round_review import risk_review
+    empty = dict(startTs=None, endTs=None, lossU=0)
+    assert risk_review([], [], empty)['breakdown'] == {}
+    assert not risk_review([], [dict(trades=1)], empty)['verified']
+    assert not risk_review([dict(pnl=-1, sequence=None)], [dict(trades=1)], empty)['verified']
+
+
 def test_restart_cache_and_tail_match_full_replay_for_pending_trades_gaps_and_loss_runs(tmp_path):
     rows = ledger([-1, -2, 5, -1, -2, -4, 10, -1], gaps=(1, 4))
     journal = tmp_path / "accounts.ndjson"
@@ -154,6 +202,7 @@ def test_fixed_failure_is_null_and_initial_capital_is_source_specific(tmp_path):
     data = observer.query(rows[0]["accountId"])
     assert data["metrics"]["failures"] is None
     assert data["metrics"]["failureConcept"] == "none"
+    assert data['risk'] is None
     assert data["metrics"]["initialCapital"] == 100
     assert data["metrics"]["roiPct"] == 1
     assert data["metrics"]["maxDrawdownPct"] == 1

@@ -120,6 +120,9 @@
   }
   const lineList = lines => lines.filter(Boolean).map(line => `<div>${esc(line)}</div>`).join('');
   function paperCell(p) {
+    if (p.source === 'candle_ledger') return lineList([
+      p.atUs && `${p.side} 决策 · ${wall(p.atUs)}（${p.decisionDerived ? '按成交时间减延迟还原' : '账户记录'}）`,
+      p.executionUs && `${p.side} 模拟成交 · ${wall(p.executionUs)}`, p.issue]);
     const label = {inventory_snapshot:'原始快照', research_grid:'研究决策帧', first_direction:'首次方向证据', paper_decision:'纸上决策证据'}[p.source];
     const inferred = p.inferred;
     const lines = [p.atUs && `直接记录 · ${wall(p.atUs)} · ${label || '纸上采样'}`, `阶段记录 · ${stageText(p.stage)}`];
@@ -152,9 +155,9 @@
     if (!window?.seconds?.length) return '<p class="lc-caution">没有可归属的决策秒，不能推断漏单。</p>';
     const center = window.seconds.find(s => s.offset === 0), diff = center?.paperMinusLiveUs;
     const p = center?.paper || {}, stage = p.stage;
-    const summary = [stageText(stage), p.conflict,
+    const summary = p.source === 'candle_ledger' ? '有订单记录，但没有完整的逐秒阶段和盘口。' : [stageText(stage), p.conflict,
       stage?.state !== 'observed' && !stage?.accountReason && '不能用首次或整场原因代替当秒结论'].filter(Boolean).join(' · ');
-    const offset = window.basis === 'live' && finite(diff) ? ` · 纸上采样${diff > 0 ? '晚' : diff < 0 ? '早' : '相差'} ${number(Math.abs(diff)/1000,3)} ms` : '';
+    const offset = window.basis === 'live' && finite(diff) ? ` · ${p.source === 'candle_ledger' ? '纸上决策' : '纸上采样'}${diff > 0 ? '晚' : diff < 0 ? '早' : '相差'} ${number(Math.abs(diff)/1000,3)} ms` : '';
     return `<section class="lc-seconds"><strong>${esc(window.basis === 'live' ? '实盘决策秒' : '仅纸上决策秒')} ${esc(instant(window.anchorUs))} · ${esc(window.side)}${esc(offset)}</strong>
       <p>纸上当秒：${esc(summary)}</p><p class="candidate-note">北京时间 · 差值为纸上减实盘，同秒不等于同时。后续行情不回填。回放只核对信号和理论报价，不证明账户能下单。缺测不是零。</p>
       <div class="table-scroll"><table class="candidate-table lc-fact-table"><thead><tr><th>相对秒</th><th>纸上 · 当秒记录与回放</th><th>实盘 · 已保存的轨迹</th></tr></thead><tbody>${window.seconds.map(s => `<tr class="${s.offset===0 ? 'is-anchor' : ''}"><th scope="row">${s.offset === 0 ? '决策秒' : esc(signed(s.offset,' 秒',0))}<span class="lc-sub">${esc(wall(s.secondUs).slice(0,8))}</span></th><td>${paperCell(s.paper)}</td><td>${liveCell(s)}</td></tr>`).join('')}</tbody></table></div></section>`;
@@ -169,33 +172,36 @@
   }
   function detailMarkup(row = {}) {
     const p = row.paper || {}, l = row.live || {}, match = row.match || {};
+    const level = step => finite(step) ? `第 ${number(Number(step) + 1, 0)} 档（step ${number(step,0)}）` : '—';
     const facts = [
       ["记录状态", orderStatus(p.status), orderStatus(l.status)],
-      ["决策时间（北京时间）", stamp(p.decisionUs), stamp(l.decisionUs)],
-      ["实际成交时间（有来源才显示）", stamp(p.executionUs), stamp(l.executionUs)],
+      ["决策时间（北京时间）", instant(p.decisionUs) + (p.decisionDerived ? '（按成交时间减延迟还原）' : ''), instant(l.decisionUs)],
+      ["实际成交时间（有来源才显示）", instant(p.executionUs), instant(l.executionUs)],
       ["本机发送边界", stamp(p.submittedUs), stamp(l.submittedUs)],
       ["本机收到回执", stamp(p.acknowledgedUs), stamp(l.acknowledgedUs)],
       ["本机确认观察", stamp(p.confirmedUs), stamp(l.confirmedUs)],
       ["本笔预算", amount(p.budget), amount(l.budget)],
-      ["预算口径", row.source === 'inventory' ? '含费' : '—', ({principal:'本金',total:'含费',fee_inclusive:'含费'})[l.amountMode] || '未记录'],
-      ["下注档位（原记录值）", number(p.step, 0), number(l.step, 0)],
+      ["预算口径", row.paper && ['inventory','t121-v1'].includes(row.source) ? '含费' : '—', ({principal:'本金',total:'含费',fee_inclusive:'含费'})[l.amountMode] || '未记录'],
+      row.sizing === 'martin11' ? ['下注档位', level(p.step), level(l.step)] : ['下注档位（原记录值）', number(p.step,0), number(l.step,0)],
       ["账户初始本金", amount(p.initialCapital), amount(l.initialCapital)],
       ["订单类型", "纸上模拟", l.typeConflict ? "类型证据冲突" : l.orderType || "未记录"],
       ["阻断阶段 / 原因", "—", rejection(row,l)],
       ...orderFacts(p,l),
-      ["成交份额", amount(p.quantity, "份", 4), amount(l.quantity, "份", 4)],
+      ["成交份额", amount(p.quantity, "份", 4) + (p.quantityDerived ? '（按成本扣费后除以均价还原）' : ''), amount(l.quantity, "份", 4)],
       ["成交VWAP", number(p.vwap, 4), number(l.vwap, 4)],
       ["费用", amount(p.fee, "U", 5), amount(l.fee, "U", 5)],
       ["成本", amount(p.cost), amount(l.cost)],
       ["已结算净收益", amount(p.pnl,"U",6), amount(l.pnl,"U",6)],
     ];
     const reasons = [...(match.reasons || []), ...(row.notes || [])];
+    const issues = {NO_FILL:'未成交',BANKROLL_STOP:'余额不足停用',FAILURE_STOP:'失败停用',DATA_GAP:'数据中断'};
+    for (const i of row.paperIssues || []) reasons.push(`纸上本场 ${instant(i.atUs)} · ${issues[i.kind] || '异常'}${i.reason ? '：'+i.reason : ''}（未保存方向，不判为同笔拦截）`);
     const missing = (match.missing || []).map(evidenceText).filter(Boolean);
     return `<section class="row-detail lc-detail" aria-label="订单对照详情"><h3>${esc(row.strategyName || row.strategyId || "策略实例")} · ${esc(sideLabel(row.side))}</h3><p>${badge(row)} · ${esc(confidenceLabels[match.confidence] || "关联依据尚未确认")} <button type="button" class="quality-button" data-lc-export-row="${esc(row.id || '')}">导出本场脱敏诊断</button><span class="candidate-note" data-lc-export-row-status></span></p>${windowMount(row)}${match.confidence === "candidate" ? '<p class="lc-caution">这是旧独立账本的候选关联，不能当作同一决策生成的纸实影子对照。</p>' : ""}<dl class="lc-facts"><div><dt>策略实例 / 金额模式</dt><dd>${esc(row.instanceId || "—")} / ${esc(row.sizing === "martin11" ? "11档倍投" : row.sizing === "fixed" ? "固定金额" : row.sizing || "—")}</dd></div><div><dt>纸上来源 / 账户</dt><dd>${esc(row.source ? UI.batchDisplayLabel?.(row.source) || row.source : "—")} / ${esc(row.paperAccountId || "—")}</dd></div><div><dt>市场 / Condition ID</dt><dd>${esc(row.slug || row.marketId || "—")} / ${esc(row.conditionId || "—")}</dd></div><div><dt>本场起止（北京时间）</dt><dd>${stamp(row.startUs)} 至 ${stamp(row.endUs)}</dd></div><div><dt>实盘本地订单 / 平台订单</dt><dd>${esc(l.orderId || "—")} / ${esc(l.remoteId || "—")}</dd></div><div><dt>可比范围</dt><dd>账户${match.accountComparable === true ? "一致" : match.accountComparable === false ? "不同或不可比" : "尚未确认"} · 执行${match.executionComparable === true ? "可比" : "不可比 / 未确认"} · 结算${match.settledComparable === true ? "可比" : "不可比 / 未完成"}</dd></div></dl>${missing.length ? `<p class="lc-caution">缺少证据：${missing.map(esc).join("；")}</p>` : ""}${reasons.length ? `<ul class="lc-reasons">${reasons.map((reason) => `<li>${esc(evidenceText(reason))}</li>`).join("")}</ul>` : '<p class="candidate-note">当前没有附加说明；仍需结合关联依据及可比范围理解。</p>'}<div class="table-scroll"><table class="candidate-table lc-fact-table"><caption>全部时间为北京时间。本机发送、回执和确认属于本机观察时间，不能替代交易所撮合时间。</caption><thead><tr><th>核对项目</th><th>纸上原记录</th><th>实盘原记录</th></tr></thead><tbody>${facts.map(([label, paper, live]) => `<tr><th>${esc(label)}</th><td>${esc(paper)}</td><td>${esc(live)}</td></tr>`).join("")}</tbody></table></div><p class="candidate-note">决策时间差 ${delta(row, "decisionMs", " ms", 3)} · 执行时间差 ${delta(row, "executionMs", " ms", 3)} · 成本差 ${delta(row, "cost", "U", 3)}。未决、缺失或不可比字段保留“—”，不会计作0或判输。</p></section>`;
   }
   function fillMarkup(value) {
     if (!value) return "—";
-    return `${esc(orderStatus(value.status))}<span class="lc-sub">${amount(value.quantity, "份", 4)} · VWAP ${number(value.vwap, 4)}<br>费用 ${amount(value.fee, "U", 5)}</span>`;
+    return `${esc(orderStatus(value.status))}<span class="lc-sub">${amount(value.quantity, "份", 4)}${value.quantityDerived ? '（还原）' : ''} · VWAP ${number(value.vwap, 4)}<br>费用 ${amount(value.fee, "U", 5)}</span>`;
   }
   async function exportRequest(parameters = {}, ids = [], dependencies = {}) {
     const request = dependencies.fetch || ((...args) => root.fetch(...args));
@@ -217,7 +223,7 @@
   function rowsMarkup(rows = [], expanded = new Set()) {
     return rows.map((row) => {
       const id = String(row.id || ""), open = expanded.has(id), detailId = `lc-row-${id}`;
-      return `<tr class="${open ? "is-expanded" : ""}"><th scope="row"><button type="button" class="lc-row-toggle" data-lc-row="${esc(id)}" aria-expanded="${open}" aria-controls="${esc(detailId)}"><span class="row-chevron" aria-hidden="true">›</span>${esc(row.slug || row.marketId || "市场未记录")}</button><span class="lc-sub">${esc(sideLabel(row.side))}<br>${stamp(row.paper?.decisionUs || row.live?.decisionUs || row.startUs)}</span></th><td>${esc(row.strategyName || row.strategyId || "—")}<span class="lc-sub">${esc(row.instanceId || "—")}</span></td><td>${badge(row)}${row.match?.confidence === "candidate" ? '<span class="lc-sub">候选关联</span>' : ""}</td><td>${fillMarkup(row.paper)}</td><td>${fillMarkup(row.live)}</td><td>${delta(row, "vwap")}</td><td>${delta(row, "quantity", "份")}</td><td>${delta(row, "fee", "U", 5)}</td><td>${delta(row, "executionMs", " ms", 3)}</td><td>${delta(row, "pnl", "U", 3)}</td></tr><tr id="${esc(detailId)}" class="detail-row" ${open ? "" : "hidden"}><td colspan="10">${open ? detailMarkup(row) : ""}</td></tr>`;
+      return `<tr class="${open ? "is-expanded" : ""}"><th scope="row"><button type="button" class="lc-row-toggle" data-lc-row="${esc(id)}" aria-expanded="${open}" aria-controls="${esc(detailId)}"><span class="row-chevron" aria-hidden="true">›</span>${esc(row.slug || row.marketId || "市场未记录")}</button><span class="lc-sub">${esc(sideLabel(row.side))}<br>${stamp(row.paper?.decisionUs || row.live?.decisionUs || row.startUs)}</span></th><td>${esc(row.strategyName || row.strategyId || "—")}<span class="lc-sub">${esc(row.instanceId || "—")}</span></td><td>${badge(row)}${row.oppositeOrder ? '<span class="lc-sub">同场方向相反</span>' : ''}${row.paperIssues?.length ? '<span class="lc-sub">有纸上异常记录</span>' : ''}${row.match?.confidence === "candidate" ? '<span class="lc-sub">候选关联</span>' : ""}</td><td>${fillMarkup(row.paper)}</td><td>${fillMarkup(row.live)}</td><td>${delta(row, "vwap")}</td><td>${delta(row, "quantity", "份")}</td><td>${delta(row, "fee", "U", 5)}</td><td>${delta(row, "executionMs", " ms", 3)}</td><td>${delta(row, "pnl", "U", 3)}</td></tr><tr id="${esc(detailId)}" class="detail-row" ${open ? "" : "hidden"}><td colspan="10">${open ? detailMarkup(row) : ""}</td></tr>`;
     }).join("") || '<tr><td colspan="10">当前筛选没有对照记录。请核对策略实例、日期范围和数据关联状态。</td></tr>';
   }
   function validateFilters(filters) {
@@ -308,19 +314,20 @@
       const first = p.firstEvidence?.[t.side] || Object.values(p.firstEvidence || {})[0];
       const sample = p.sample || first;
       const paperBook = sample?.book || a.decisionBook;
+      const candle = r.source === 't121-v1';
       const facts = [
         ['已保存样本', finite(p.samples) ? `窗口 ${p.samples}/${p.expected} · 缺 ${p.missing} 秒` : '无阶段计数', r.observationSeconds ? `有逐秒证据 ${r.observationSeconds} 秒（非全量）` : '仅事件，无逐秒证据'],
         ['首见方向', listFacts(p.firstDirection, stamp), listFacts(r.firstDirection, stamp)],
-        ['首个 1U 探测', listFacts(p.firstProbe, probe), listFacts(r.firstProbe, probe)],
-        ['本次 1U 报价', '见方向后的拦截记录', t.probeQuotePassed === false ? '理论报价深度不足' : t.probeQuotePassed === true ? '理论报价通过，非发单' : '无回调证据'],
+        ...(candle ? [] : [['首个 1U 探测', listFacts(p.firstProbe, probe), listFacts(r.firstProbe, probe)],
+        ['本次 1U 报价', '见方向后的拦截记录', t.probeQuotePassed === false ? '理论报价深度不足' : t.probeQuotePassed === true ? '理论报价通过，非发单' : '无回调证据']]),
         ['费率系数 / 指数', '以所选纸上规则为准', `${t.feeRate ?? '—'} / ${t.feeExponent ?? '—'}`],
         ['核对时刻', r.sameSecond || '同秒证据不足', `${t.secondsOnly ? stamp(t.atUs) : instant(t.atUs)} ${t.side || '—'} · ${phaseNames[t.stage] || '阶段未知'}`],
         ['盘口样本', paperBook ? `${p.sample ? '同秒' : first ? '首次方向' : '决策'} ${stamp(sample?.atUs || a.decisionUs)} · ${bookFacts(paperBook,sample?.atUs || a.decisionUs)}` : '缺少原始盘口证据',bookFacts(t.book,t.atUs)],
         ['分数 / ATR（各自样本）',`${number(sample?.score,6)} / ${number(sample?.atr,6)}`,`${number(t.score,6)} / ${number(t.atr,6)}`],
         ['拦截 / 状态（秒）',listFacts(p.probeBlocks && Object.keys(p.probeBlocks).length ? p.probeBlocks : p.directionBlocks),listFacts(r.bookStates)],
-        ['档位 / 预算',`${finite(p.step) ? Number(p.step)+1 : '—'} / ${amount(p.budget)}`,`${t.level ?? '—'} / ${amount(t.budget)} · ${t.amountMode === 'principal' ? '本金' : t.amountMode === 'total' ? '含费' : '口径不明'}`],
+        ['档位 / 预算',`${finite(p.step ?? p.ledger?.step) ? Number(p.step ?? p.ledger.step)+1 : '—'} / ${amount(p.budget ?? p.ledger?.budget)}`,`${t.level ?? '—'} / ${amount(t.budget)} · ${t.amountMode === 'principal' ? '本金' : t.amountMode === 'total' ? '含费' : '口径不明'}`],
         ['检查与风控',p.reason || '缺少账户记录', listFacts(r.phases)],
-        ['纸上决策 / V2 提交',`${stamp(p.ledger?.decisionUs || a.decisionUs)} · ${orderStatus(p.ledger?.status || a.status || p.status)}`,r.order ? `${stamp(o.submittedUs)} · ${orderStatus(o.status)}` : '无唯一归属订单'],
+        ['纸上决策 / V2 提交',`${stamp(p.ledger?.decisionUs || a.decisionUs)}${p.ledger?.decisionDerived ? '（延迟还原）' : ''} · ${orderStatus(p.ledger?.status || a.status || p.status)}`,r.order ? `${stamp(o.submittedUs)} · ${orderStatus(o.status)}` : '无唯一归属订单'],
         ['成交 / 回执', `模拟成交 ${instant(p.ledger?.executionUs || (a.status === 'filled' ? a.atUs : null))}`, `回执 ${instant(o.acknowledgedUs)} · 确认 ${instant(o.confirmedUs)}`],
         ['执行证据', a.executionBook ? bookFacts(a.executionBook,a.atUs) : '未记录',listFacts(r.events,stamp)]
       ];
@@ -348,6 +355,9 @@
     for (const id of ['lc-rounds','lc-scope','lc-execution-diagnostics','lc-rows','lc-summary','lc-warnings','lc-offline-summary']) UI.patch(get(id), '');
     get('lc-count').textContent = '正在切换来源…'; get('lc-status').textContent = '正在读取所选来源…';
     get('lc-export-status').textContent = ''; get('lc-export').disabled = true;
+    if (get('lc-client-results')) {
+      get('lc-client-results').hidden = true; get('lc-client-export-status').textContent = '';
+    }
     updatePager({page:1,pageSize,total:0,totalPages:1});
     void controller.refresh(parameters());
   }
@@ -372,8 +382,9 @@
     finally { state.busy = false; if (secondsCache.get(key) === state) paint(); }
   }
   async function downloadExport(ids = [], statusNode = get('lc-export-status'), button = get('lc-export')) {
-    const parameters = {instanceId: get('lc-instance').value, ...exportScope(), from: get('lc-from').value,
-      to: get('lc-to').value, status: get('lc-filter-status').value};
+    // Export the results on screen, not an unsubmitted date/status draft.
+    const parameters = selection() ? {...lastData.filters,...exportScope()} :
+      {instanceId: get('lc-instance').value, from: get('lc-from').value, to: get('lc-to').value, status: get('lc-filter-status').value};
     if (button) button.disabled = true;
     if (statusNode) statusNode.textContent = ids.length ? '正在导出本场诊断…' : '正在按当前日期和实例导出…';
     try {
@@ -383,12 +394,19 @@
       const url = URL.createObjectURL(result.blob), anchor = document.createElement('a');
       anchor.href = url; anchor.download = result.filename; anchor.hidden = true;
       document.body.append(anchor); anchor.click(); anchor.remove(); URL.revokeObjectURL(url);
-      if (statusNode) statusNode.textContent = '已生成脱敏诊断文件（不含路径、凭据、钱包或原始订单标识）。';
+      if (statusNode) statusNode.textContent = `已生成 ${result.filename}，可直接发送此文件分析（仍含策略、时间和金额）。`;
     } catch (problem) {
       if (statusNode) statusNode.textContent = `导出失败：${problem.message}。未修改原始数据。`;
     } finally { if (button) button.disabled = false; }
   }
   get('lc-export')?.addEventListener('click', () => void downloadExport());
+  get('lc-client-export')?.addEventListener('click', () => void downloadExport([],get('lc-client-export-status'),get('lc-client-export')));
+  get('lc-client-rows')?.addEventListener('click', () => {
+    get('lc-row-panel').focus({preventScroll:true}); get('lc-row-panel').scrollIntoView();
+  });
+  get('lc-client-filter')?.addEventListener('click', () => {
+    get('lc-from').focus({preventScroll:true}); get('lc-filter-form').scrollIntoView();
+  });
   get('lc-replay')?.addEventListener('submit', async e => {
     e.preventDefault();
     const form = e.currentTarget, button = form.querySelector('button'), status = get('lc-replay-progress');
@@ -419,7 +437,13 @@
     if (Boolean(selection()) !== Boolean(data.offline)) return;
     if (data.offline && data.filters?.instanceId !== selection()?.instanceId) return;
     if (data.offline && lastData?.offline?.revision !== data.offline.revision) secondsCache.clear();
-    const offline = get('lc-offline-summary');
+    const offline = get('lc-offline-summary'), results = get('lc-client-results');
+    const showResults = data.offline && !lastData && results;
+    if (results) {
+      results.hidden = !data.offline;
+      get('lc-client-export').disabled = !data.total || data.total > 288;
+      get('lc-client-export-status').textContent = data.total > 288 ? '超过 288 条，请先缩小日期或状态范围。' : '';
+    }
     if (offline) {
       offline.hidden = !data.offline;
       UI.patch(offline, data.offline ? root.ComparisonClients.details(data) : '');
@@ -454,6 +478,7 @@
     get("lc-count").textContent = linked ? `${number(data.total, 0)}条记录 · 只读对照` : "尚未关联 · 等待数据";
     if (get('lc-export')) get('lc-export').disabled = !linked || !data.total;
     updatePager({ page, pageSize, total: data.total || 0, totalPages: data.totalPages || 1 });
+    if (showResults && visible()) results.scrollIntoView?.({block:'nearest'});
   }
   const controller = createController({ getParameters: parameters, onData: render, onError: error,
     onState: (state) => {

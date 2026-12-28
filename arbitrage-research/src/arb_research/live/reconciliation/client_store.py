@@ -49,10 +49,13 @@ def _local_hashes(strategy_id, sizing):
 def supported(info):
     bundle = info['bundle']
     origin = bundle['provenance']
+    if origin['source'] == 't121-v1':
+        from .client_candle import check_bundle
+        return check_bundle(bundle)
     inst = dict(strategyId=bundle['strategy']['id'], sizing=bundle['sizing']['mode'],
                 source=origin['source'], fingerprint=origin.get('registryFingerprint'), paperAccountId=origin['accountId'])
     if not inventory_spec(inst):
-        return '非原81或账户、策略来源、批次指纹无法核对，仅展示客户记录'
+        return '账户、策略来源或批次指纹无法核对，仅展示客户记录（支持原81及 T121）'
     if (bundle.get('definitionHash'), bundle['runtime'].get('sourceHash')) != _local_hashes(
             inst['strategyId'], inst['sizing']):
         return '策略定义或核心指纹不符或缺失，不与纸上账户配对'

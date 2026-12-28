@@ -33,3 +33,32 @@ test('auto-detected client identity, coverage, one-sided amounts and gaps stay e
   assert.doesNotMatch(html,/<client>|undefined|NaN/);
   assert.equal(clients.details({}),'');
 });
+
+test('T121 highlights actual orders and omissions instead of inventory signal probes',()=>{
+  const instance={strategyId:'T121_S351_H2',sizing:'martin11',source:'t121-v1',instanceId:'f'.repeat(32)};
+  const data={offline:{version:'0.2.42',spans:[],candle:{available:true,startedUs:1798218600000000,lastTickUs:1798218900000000}},
+    instances:[instance],summary:{settledComparable:1,pnlDelta:'-0.234',liveSettledTotal:1,paperSettledTotal:2},total:18,
+    differences:{liveOrders:18,liveFilled:10,liveUnfilled:6,liveUnclear:2,paired:1,oppositeMarkets:1,principalOrders:4,
+      liveAlone:17,paperAlone:1,bothFilled:1,differentPrice:1,funds:0,execution:0}};
+  const html=clients.details(data);
+  for(const s of ['差异概览','T121_S351_H2','客户订单','可比成交均价不同','同场订单方向相反 1 场','-0.234 U','4 笔按本金','成交或部分成交 10 笔','历史逐秒盘口不完整']) assert.ok(html.includes(s),s);
+  assert.doesNotMatch(html,/同秒方向一致|首个 1U|undefined|NaN/);
+  data.offline.candle.available=false;
+  assert.match(clients.details(data),/仅为客户记录，可先导出/);
+  const rounds=live.roundsMarkup([{...instance,paper:{ledger:{step:2,decisionDerived:true}},mode:'live'}]);
+  assert.doesNotMatch(rounds,/首个 1U|本次 1U/);
+  assert.match(rounds,/延迟还原/);
+});
+
+test('T121 recovered decision is never called a direct market snapshot or a proven block',()=>{
+  const us=1798218725023000;
+  const html=live.windowMarkup({basis:'live',side:'UP',anchorUs:us,seconds:[{secondUs:us-23000,offset:0,
+    paper:{atUs:us,source:'candle_ledger',decisionDerived:true,side:'UP',issue:'未保存盘口'},live:[]}]});
+  assert.match(html,/按成交时间减延迟还原/);
+  assert.doesNotMatch(html,/直接记录|首次方向证据|报价通过/);
+  const detail=live.detailMarkup({source:'t121-v1',paper:{decisionUs:us,decisionDerived:true,quantityDerived:true,quantity:'4.12'},
+    paperIssues:[{kind:'NO_FILL',atUs:us,reason:'<bad>'}]});
+  assert.match(detail,/按成本扣费后除以均价还原/);
+  assert.match(detail,/未保存方向，不判为同笔拦截/);
+  assert.doesNotMatch(detail,/<bad>/);
+});

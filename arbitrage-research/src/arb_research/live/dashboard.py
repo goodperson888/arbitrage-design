@@ -138,7 +138,7 @@ class DashboardServer:
                                         else PaperAnalyticsObserver(path, source)) for source, path in sources.items()}
         self.paper_quality = PaperQualityObserver(data_dir, audit_reports_dir)
         self.live_comparison = LiveComparisonObserver(data_dir, sources)
-        self.client_comparison = ClientComparison(data_dir, sources)
+        self.client_comparison = ClientComparison(data_dir, sources, candle_manager=candle_manager)
         self.execution_diagnostics_path = Path(data_dir) / 'execution_diagnostics/diagnostics.sqlite3' if data_dir else None
         from .candidates import inventory as inventory_definitions, engine as legacy_definitions
         from .partner_service import PartnerService

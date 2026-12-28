@@ -45,7 +45,8 @@ def _ranking(batch, method, sizing, expanded):
             row = {k: a[k] for k in ('id', 'rule', 'name', 'group', 'sizing', 'startedUs', 'initialCapital',
                 'capLossCycles', 'cash', 'stopped', 'failureStopped', 'fills', 'wins', 'losses', 'winRate',
                 'pnl', 'completedPnl', 'completedRounds', 'gapPnl', 'unfinishedPnl', 'maxDrawdown',
-                'maxSegmentLossStreak', 'maxLossStreak', 'nextBudget', 'maxBudget', 'noFills', 'reason',
+                'maxSegmentLossStreak', 'maxLossStreak', 'lossStreak', 'gapRounds', 'negativeWinCycles',
+                'cycleTrades', 'nextBudget', 'maxBudget', 'noFills', 'reason',
                 'rejectionCounts', 'conditionalFills', 'lastExecutionRejection', 'retryStats') if k in a}
             row['pending'] = bool(a.get('pending'))
             if a.get('position'):

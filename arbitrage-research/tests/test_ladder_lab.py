@@ -121,6 +121,69 @@ def test_candle_next_eligible_depth_not_inventory_resize():
     assert a['fills']==2 and a['position']['decisionUs']==rows[4]['t']
     assert a['position']['budget']=='2'
     assert r.paths[1].a['position']['decisionUs']==rows[3]['t']  # 700ms late is allowed
+    assert r.result()['gapTest']['paths'][0]['pnl'] == r.result()['gapTest']['paths'][1]['pnl']
+
+
+def test_window_gap_keeps_only_sizing_and_settles_held_trade_on_both_paths():
+    from tests.test_candidate_inventory import bars_before
+    spec = next(s for s in REGISTRY['strategies'] if s['id']=='T086_N6H5_60')
+    def signal(i):
+        bars = bars_before(['UP']*6+['DOWN'], start=NOW+i*ROUND)
+        return dict(frame(i,80), five=bars['five'])
+    r = Replay(spec,'inventory',FINGERPRINT)
+    r.block([signal(0),frame(0,80.3),dict(frame(1,60),gap=True)])
+    assert all(p.a['position'] and not p.a['window'] for p in r.pair)
+    r.block([frame(1,65,won=False),frame(1,70),frame(1,70.3)])
+    assert all(p.a['fills']==1 and not p.a['position'] for p in r.pair)
+    assert [p.a['step'] for p in r.pair]==[0,1]
+    resumed = Replay(spec,'inventory',FINGERPRINT,decode(encode(r.state)))
+    for run in (r,resumed):
+        run.block([signal(2),frame(2,80.3)])
+        assert [p.a['position']['budget'] for p in run.pair]==['1','2']
+        run.block([frame(3,60,won=True)])
+    assert resumed.result()==r.result()
+    pair = r.result()['gapTest']
+    assert pair['gaps']==1 and pair['first']==signal(0)['t']
+    reset,keep = pair['paths']
+    assert reset['gapRounds']==1 and keep['gapRounds']==0
+    assert reset['pnl']==r.result()['policies'][0]['pnl']!=keep['pnl']
+    assert 'trace' not in keep and spec['gapReset']
+
+
+def test_gap_comparison_upgrades_old_checkpoint_without_inheriting_positions():
+    _, specs, digest = catalogue()
+    spec = next(s for s in specs.values() if s['action']=='顺' and s['horizon']==3)
+    def signal(i):
+        return dict(frame(i,80),candle=digest,hits={spec['group']:1})
+    r = Replay(spec,'candle',digest)
+    r.block([signal(0),dict(frame(0,80.3),candle=digest)])
+    old = decode(encode(r.state))
+    old.pop('gapTest')
+    upgraded = Replay(spec,'candle',digest,old)
+    upgraded.block([dict(frame(0,81),candle=digest)])
+    assert upgraded.result()['gapTest']['first'] is None
+    upgraded.block([dict(frame(1,60,won=False),candle=digest),signal(1),
+                    dict(frame(1,80.3),candle=digest,gap=True)])
+    pair = upgraded.result()['gapTest']
+    assert pair['first']==frame(1,60)['t'] and pair['gaps']==1
+    assert all(p['noFills']==1 and not p['fills'] and not p['losses'] for p in pair['paths'])
+    assert upgraded.paths[0].a['losses']==1
+    assert Replay(RULE,'inventory',FINGERPRINT).result()['gapTest'] is None
+
+
+def test_gap_keep_path_can_fail_independently_of_reset_path():
+    _, specs, digest = catalogue()
+    spec = next(s for s in specs.values() if s['action']=='顺' and s['horizon']==3)
+    r = Replay(spec,'candle',digest)
+    for i in range(12):
+        r.block([dict(frame(i,80),candle=digest,hits={spec['group']:1}),
+                 dict(frame(i,80.3),candle=digest),
+                 dict(frame(i+1,60,won=False),books={},candle=digest,gap=True)])
+    reset,keep = r.result()['gapTest']['paths']
+    assert reset['losses']==12 and reset['capLossCycles']==0 and reset['gapRounds']==12
+    assert keep['losses']==11 and keep['capLossCycles']==1 and keep['stopReason']
+    assert keep['failurePnl']==keep['pnl'] and D(keep['maxBudget'])==1024
+    assert r.paths[0].a['losses']==12 and not r.paths[0].a['stopped']
 
 
 def test_late_execution_and_gap_cannot_invent_fills():

@@ -13,7 +13,7 @@ from .client_store import Library, read_traces, supported
 from .decision_window import _stage
 from .diagnostic_export import build, _BLOCKS
 from .history import diagnostics_path
-from .matcher import _id, compare
+from .matcher import _id, compare, number
 from .replay import ROUND, SECOND, explain, paper_slot
 from .service import _limits, _summary, _page_evidence, select_rows, select_export, report_file
 from .sources import PaperJournalReader
@@ -76,13 +76,36 @@ def _load(db, device, iid, revision, lower, upper):
 
 def _stats(selected, lookup):
     # Count actual decision seconds; never extrapolate from sparse trace counts.
-    result = dict(same=0, opposite=0, blocked=0, missing=0, checked=0, execution=0, funds=0, liveDecisions=0)
+    result = dict(same=0, opposite=0, blocked=0, missing=0, checked=0, execution=0, funds=0, liveDecisions=0,
+                  paired=0, liveAlone=0, paperAlone=0, bothFilled=0, liveOrders=0, differentPrice=0,
+                  liveFilled=0, liveUnfilled=0, liveUnclear=0, principalOrders=0,
+                  oppositeMarkets=len({r['startUs'] for r in selected if r.get('oppositeOrder')}))
     filled = {'filled', 'settled', 'partial_filled'}
     unfilled = {'no_fill', 'rejected', 'canceled'}
     for row in selected:
         codes = row['match']['classifications']
         result['funds'] += int(any(c in ('step_mismatch','budget_mismatch','initial_capital_mismatch') for c in codes))
         paper, live = row.get('paper') or {}, row.get('live') or {}
+        if live:
+            result['liveOrders'] += 1
+            result['principalOrders'] += int(live.get('amountMode') == 'principal')
+            if row['status'] == 'ambiguous' or live.get('rejectOrigin') == 'conflict':
+                result['liveUnclear'] += 1
+            elif live.get('status') in filled:
+                result['liveFilled'] += 1
+            elif live.get('status') in unfilled:
+                result['liveUnfilled'] += 1
+            else:
+                result['liveUnclear'] += 1
+        if row['status'] != 'ambiguous':
+            result['liveAlone'] += int(bool(live) and not paper)
+            result['paperAlone'] += int(bool(paper) and not live)
+            if paper and live:
+                result['paired'] += 1
+                if paper.get('status') in filled and live.get('status') in filled:
+                    result['bothFilled'] += 1
+                    if number(row['delta'].get('vwap')):
+                        result['differentPrice'] += 1
         # A budget mismatch can mask UNKNOWN in the overall row status. Only
         # count a one-sided fill when the other side has a terminal outcome.
         if row['status'] != 'ambiguous' and live.get('rejectOrigin') != 'conflict':
@@ -96,7 +119,7 @@ def _stats(selected, lookup):
         if result['checked'] >= 288:
             continue
         result['checked'] += 1
-        if row['status'] == 'ambiguous' or 'strategy_hash_mismatch' in codes:
+        if row['source'] != 'inventory' or row['status'] == 'ambiguous' or 'strategy_hash_mismatch' in codes:
             result['missing'] += 1
             continue
         stage = _stage(lookup(row['startUs']), at//SECOND, _BLOCKS)
@@ -112,10 +135,11 @@ def _stats(selected, lookup):
 
 
 class ClientComparison:
-    def __init__(self, directory, journals=None):
+    def __init__(self, directory, journals=None, *, candle_manager=None):
         self.directory = Path(directory).resolve() if directory else None
         self.library = Library(self.directory)
         self.journals = dict(journals or {})
+        self.candle_manager = candle_manager
         self.reader = None
         self.lock = threading.Lock()
 
@@ -164,8 +188,24 @@ class ClientComparison:
             warnings.append('没有可核实的实盘启用区间，不推断仅纸上订单')
         if len(context['spans']) > 1:
             warnings.append('导入时段之间有空档；仅按各包有效范围核对，不跨空档补齐')
-        sources, paper_coverage = self._paper(snapshot,context,warnings)
+        bundle = next(iter(snapshot['bundles'].values()))
+        candle = None
+        if bundle['provenance']['source'] == 't121-v1':
+            from .client_candle import CandleRead
+            candle = CandleRead(context['spans'],lower,upper)
+            if context['warning']:
+                warnings.append(context['warning'])
+            else:
+                candle.read(self.candle_manager,bundle['strategy']['id'],warnings)
+            sources, paper_coverage = {'t121-v1':candle.events}, {'t121-v1':candle.coverage}
+            context['candle'] = candle.coverage
+            warnings.append('T121 结算记录按模拟成交时间减实际延迟还原决策时间，份额按扣费后本金与均价校验还原。'
+                            '未保存完整逐秒盘口；场内异常不代表同方向、同秒拦截。')
+        else:
+            sources, paper_coverage = self._paper(snapshot,context,warnings)
         rows, instances = compare(snapshot,sources,intervals={iid:active},coverage=context['spans'])
+        if candle:
+            candle.annotate(rows)
         inst, = instances
         for row in rows:
             row['id'] = _id(device,iid,row['id'])  # A selection from another customer is never reusable.
@@ -185,19 +225,12 @@ class ClientComparison:
             warnings.append('同一实例存在不同配置版本；按各笔历史证据核对，不用当前配置反推旧金额')
         if any((row.get('live') or {}).get('amountMode') == 'principal' for row in selected):
             warnings.append('部分实盘订单按本金、纸上按含费预算；数值相同不代表实际占用相同')
-        if export:
-            records = build(None,self.directory,selected,[] if context['warning'] else instances,evidence=(groups,traces))
-            payload, name = report_file(selected,records,time.time_ns()//1000,**filters)
-            payload['offline'] = dict(version=context['version'], spans=context['spans'], warnings=warnings,
-                                      exportedAtUs=context['exportedAtUs'],activeIntervals=active,
-                                      configChanged=context['configChanged'], source='clientComparison')
-            return payload, name.replace('paper-live-','paper-client-')
         cache = {}
         deadline = time.monotonic() + 4
         timeout_note = '纸上阶段读取已达本次时间上限，未核实部分计为证据不足。请缩小日期范围。'
         conflict = {r['startUs'] for r in rows if 'strategy_hash_mismatch' in r['match']['classifications']}
         def lookup(start):
-            if context['warning'] or not start or start in conflict:
+            if candle or context['warning'] or not start or start in conflict:
                 return {}
             if start not in cache:
                 if time.monotonic() > deadline:
@@ -209,13 +242,27 @@ class ClientComparison:
                 except (sqlite3.Error, OSError, KeyError, TypeError, ValueError, zlib.error, AttributeError, IndexError):
                     cache[start] = {}
             return cache[start]
+        stats = _stats(selected,lookup)
+        if export:
+            records = build(None,self.directory,selected,[] if context['warning'] else instances,
+                            evidence=(groups,traces),paper_lookup=lookup)
+            payload, name = report_file(selected,records,time.time_ns()//1000,**filters)
+            payload.update(summary=_summary(selected),differences=stats)
+            payload['offline'] = dict(version=context['version'], spans=context['spans'], warnings=warnings,
+                                      exportedAtUs=context['exportedAtUs'],activeIntervals=active,
+                                      configChanged=context['configChanged'], source='clientComparison')
+            if candle:
+                payload['offline']['candle'] = candle.coverage
+            return payload, name.replace('paper-live-','paper-client-')
         indexed = defaultdict(list)
         for r in rows:
             if r.get('live'):
                 indexed[r['startUs']].append(r)
         rounds = [explain(slot,lookup(start),strategy=inst['strategyId'],sizing=inst['sizing'],instance=iid,
                           orders=indexed[start]) for (_,start,_),slot in sorted(groups.items(),reverse=True)[:24]]
-        stats = _stats(selected,lookup)
+        if candle:
+            for item in rounds:
+                item['source'] = 't121-v1'
         total = len(selected)
         pages = max(1,math.ceil(total/page_size))
         page = min(page,pages)

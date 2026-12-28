@@ -33,7 +33,8 @@ _ENUMS = dict(status=_STATUS, statusDetail=tuple(DETAIL_LABELS), side=SIDES, siz
               amountMode=('principal', 'budget', 'total', 'fee_inclusive'),
               confidence=('candidate', 'decision_id', 'unmatched', 'ambiguous'), reason=(*_BLOCKS, *REASONS))
 _BOOLS = ('executionComparable', 'accountComparable', 'settledComparable', 'probeAllowed',
-          'probeQuotePassed', 'synced', 'clockSynced', 'fok', 'secondsOnly')
+          'probeQuotePassed', 'synced', 'clockSynced', 'fok', 'secondsOnly',
+          'decisionDerived', 'quantityDerived', 'oppositeOrder')
 _NUMBERS = '''atUs rejectedUs decisionUs executionUs startUs endUs marketStartUs marketEndUs submittedUs acknowledgedUs
 confirmedUs budget step level initialCapital quantity vwap fee cost pnl probeAtUs spot spotSourceUs anchor
 barEndUs barReceivedUs atr score askMin strategyCap feeRate feeExponent bestAsk bestAskShares tickSize cap
@@ -76,6 +77,12 @@ def _comparison(row):
         result['slug'] = row['slug']
     for key in ('paper', 'live', 'blocking', 'match'):
         result[key] = _fields(row[key]) if row.get(key) else None
+    result['delta'] = {k:v for k,v in row.get('delta',{}).items()
+                       if k in ('decisionMs','executionMs','vwap','quantity','fee','cost','pnl') and _numeric(v)}
+    if row.get('paperIssues'):
+        from .client_candle import _ISSUES, _REASONS
+        result['paperIssues'] = [dict(atUs=i['atUs'],kind=i['kind'],reason=i.get('reason') if i.get('reason') in _REASONS else None)
+                                 for i in row['paperIssues'][:8] if i.get('kind') in _ISSUES and _numeric(i.get('atUs'))]
     if result['live'] is not None:
         live = result['live']
         live.update(safe_details(row['live'], result.get('side'), live.get('decisionUs')))
@@ -91,11 +98,14 @@ def _first(directions, probes):
                             if k in SIDES and isinstance(v, list) and len(v) == 2 and _numeric(v[0])})
 
 
-def _paper(directory, inst, row):
+def _paper(directory, inst, row, lookup=None):
     source, account = inst['source'], inst['paperAccountId']
+    if source == 't121-v1':
+        # Never use inventory snapshots or the first 1U probe for a candle strategy.
+        return (dict(ledger=_fields(row['paper'])) if row.get('paper') else {}), {}
     if source == 'inventory' and not inventory_spec(inst):
         return {}, {}
-    data = paper_slot(diagnostics_path(directory), source, account, row['startUs'])
+    data = lookup(row['startUs']) if lookup else paper_slot(diagnostics_path(directory), source, account, row['startUs'])
     if not data or data['marketId'] != row['slug']:
         return {}, {}
     stages = data.get('stages', {})
@@ -186,7 +196,7 @@ def _timeline(traces, anchor):
     return before[-3:] + same + after[:3], bool(same)
 
 
-def build(path, directory, selected, instances, *, evidence=None):
+def build(path, directory, selected, instances, *, evidence=None, paper_lookup=None):
     by_id = {i['instanceId']: i for i in instances}
     keys = [_target(row, by_id) for row in selected]
     try:
@@ -213,7 +223,7 @@ def build(path, directory, selected, instances, *, evidence=None):
             if not slot.get('conflict'):
                 anchor = (row.get('paper') or {}).get('decisionUs')
                 try:
-                    paper, raw = _paper(directory, by_id[key[0]], row)
+                    paper, raw = _paper(directory, by_id[key[0]], row, paper_lookup)
                 except (sqlite3.Error, ValueError, OSError, KeyError, TypeError, IndexError, AttributeError, RecursionError, zlib.error):
                     paper, raw = {}, {}
                 anchor = anchor or (row.get('live') or {}).get('decisionUs')
@@ -226,7 +236,11 @@ def build(path, directory, selected, instances, *, evidence=None):
                     phases={k: v.bit_count() for k, v in slot.get('phases', {}).items() if k in PHASES},
                     bookStates={k: v.bit_count() for k, v in slot.get('books', {}).items() if k in _STATES},
                     **_first(slot.get('first', {}), slot.get('probes', {}))))
-                boundary = ('纸上阶段记录可用' if paper else '纸上阶段证据缺失或无法核对') + '；' + (
+                if row.get('source') == 't121-v1':
+                    boundary = ('T121 纸上订单可核对' if paper else '未取得可归属的 T121 纸上订单') + '，无完整逐秒阶段'
+                else:
+                    boundary = '纸上阶段记录可用' if paper else '纸上阶段证据缺失或无法核对'
+                boundary += '；' + (
                     '原时间线锚点同秒有实盘记录' if same else '原时间线锚点未取得实盘同秒证据，不代表未触发')
         record = dict(number=n, comparison=_comparison(row), diagnostics=diagnostics, evidenceBoundary=boundary)
         size += len(json.dumps(record, ensure_ascii=False).encode())

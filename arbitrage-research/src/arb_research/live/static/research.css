@@ -190,6 +190,11 @@
 .lc-clients .lc-client-picker label:first-child { flex: 2 1 330px; }
 .lc-clients .lc-client-picker button { min-height: 44px; }
 .lc-clients #lc-import-save { color: var(--color-primary); border-color: var(--color-primary); }
+.lc-client-actions { align-items: center; }
+.lc-client-actions #lc-client-export:not(:disabled) { background: var(--color-primary); color: var(--color-surface); }
+.lc-client-actions button:disabled { opacity: .55; cursor: not-allowed; }
+#lc-offline-summary .lc-caution { color: var(--color-foreground); font-weight: 600; }
+#lc-row-panel, #lc-filter-form { scroll-margin-block-start: 90px; }
 #panel-live-comparison :is(.lc-client-picker, #lc-local-filter, #lc-machine, #lc-offline-summary)[hidden] { display: none; }
 .lc-link-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
 .lc-link-form > label { flex: 1 1 440px; }

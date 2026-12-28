@@ -22,6 +22,21 @@
         `${num(a.maxDrawdown)}U`,`${a.maxLossStreak} / ${a.maxSegmentLossStreak}`,money(a.cyclePnl),money(a.gapPnl),money(a.failurePnl),money(a.stopPnl),
         a.stopReason || (a.open?'待成交或结算':'观察中')]));
   }
+  function gapComparison(pair) {
+    if (!pair) return '';
+    if (pair.first==null) return '<p>断档对照：等待旧检查点之后的新场次，两组将同时从 1U 起算。</p>';
+    const [reset,keep]=pair.paths;
+    const affected=reset.gapRounds>0;
+    const headline=affected?`保留档位相对重置：净收益差 ${money(keep.pnl-reset.pnl)} · 最大回撤差 ${money(keep.maxDrawdown-reset.maxDrawdown)}（负值代表回撤较小）`:
+      '尚无断档中断已亏轮次，不能判断保留档位是否有用。';
+    const rows=pair.paths.map(p=>[p.name,`${p.wins} / ${p.wins+p.losses}`,money(p.pnl),`${num(p.maxDrawdown,3)}U`,
+      `${p.maxSegmentLossStreak} / ${p.maxLossStreak}`,`${p.gapRounds} / ${money(p.gapPnl)}`,money(p.cyclePnl),
+      `${num(p.maxBudget)}U`,p.noFills,p.capLossCycles,p.stopReason||(p.open?'待成交或结算':'观察中')]);
+    return `<details><summary>断档后重置还是保留档位 · ${pair.gaps} 次断档 / ${reset.gapRounds} 轮中断</summary>
+      <p>${headline}</p>
+      ${table(['方案','胜 / 已结','截至净收益','最大回撤','连亏 · 连续段 / 跨断档','断档轮 / 净额','未完轮已结','最高下注','未成交','打穿次数','状态'],rows)}
+      <p class="candidate-note">${stamp(pair.first)} 起（北京时间）${pair.after!=null?'，旧缓存从下一场另起两组':''}。两组都取消待执行单、清空旧信号、持仓等结算，再等新信号。只改变断档时是否把已亏轮次重置到 1U。保留档位不补做漏掉的场次，可能更早打穿。此表不改变纸上账户或前向方案。</p></details>`;
+  }
   function losses(path,s) {
     const trace=path.trace, entries=trace?.longest||[];
     if (!path.maxLossStreak) return `<p>${esc(path.name)} · 暂无已结亏损</p>`;
@@ -77,6 +92,7 @@
     const opts = fields.map(f=>`<option>${esc(f)}</option>`).join('');
     node.labResult = r;
     node.querySelector('[data-lab-result]').innerHTML=`<p>${stamp(r.first)} 至 ${stamp(r.last)} · ${num(r.grids,0)} 个决策采样点 · 中断 ${r.gaps} 次 · 采集单次运行最多丢弃 ${r.missed} 帧${node.dataset.labSource==='t121-v1'?` · ${r.activations} 场完成形态判定`:''}</p>
+      ${gapComparison(r.gapTest)}
       <h4>标准翻倍：决策前走势</h4>
       <label>回看 <select data-lab-seconds><option value="1">1 秒</option><option value="3">3 秒</option><option value="5" selected>5 秒</option></select></label>
       <label>分组 <select data-lab-field>${opts}</select></label><div data-lab-motion></div>

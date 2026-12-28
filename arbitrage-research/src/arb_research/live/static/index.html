@@ -533,6 +533,15 @@
           </form>
           <p class="candidate-note">另一台电脑在 V2 导出 .comparison.json 后带到这里。单包最多 24 小时、16 MiB。按匿名设备和实例分别保存，重复导入不累加成交；不需要填写策略或金额模式，不改变本机关联。</p>
           <p id="lc-client-message" class="candidate-note" role="status" aria-live="polite"></p>
+          <div id="lc-client-results" hidden>
+            <div class="lc-filters lc-client-picker lc-client-actions">
+              <button type="button" id="lc-client-rows">查看逐单差异</button>
+              <button type="button" id="lc-client-export" disabled>导出脱敏分析文件</button>
+              <button type="button" id="lc-client-filter">调整筛选</button>
+              <span id="lc-client-export-status" class="candidate-note" role="status"></span>
+            </div>
+            <div id="lc-offline-summary" class="lc-scope"></div>
+          </div>
         </article>
         <article class="panel lc-intro">
           <div id="lc-machine">
@@ -575,11 +584,10 @@
             <button type="submit">应用筛选</button><button id="lc-filter-reset" type="button">重置筛选</button><button id="lc-export" type="button" disabled>导出当前范围差异</button><span id="lc-export-status" class="candidate-note" role="status"></span>
           </form>
           <p class="candidate-note">所有条件同时生效，日期范围最多366天。账户预算、档位或本金不同的记录单独标注；不能把全部利润差直接当作执行误差。导出会按当前日期、实例和状态读取全部匹配场次（最多288场），不受当前分页和最近24组展示限制。</p>
-          <div id="lc-offline-summary" class="lc-scope" hidden></div>
           <div id="lc-scope" class="lc-scope"><p class="candidate-note">关联后显示对照范围和数据截止时间。</p></div>
           <div id="lc-summary"><p class="candidate-note">关联后显示统计；缺少证据或未结算金额显示“—”。</p></div>
         </article>
-        <article class="panel">
+        <article class="panel" id="lc-row-panel" tabindex="-1">
           <div class="panel-heading"><h2>纸上与实盘逐单对照</h2><span id="lc-count" class="candidate-note">尚未加载</span></div>
           <p class="candidate-note">差值统一为“实盘 − 纸上”。只有相应证据可比时才显示；展开当前行查看关联依据、账户状态与详细证据；可直接导出本场脱敏诊断。</p>
           <div class="table-scroll" tabindex="0" aria-label="纸上与实盘订单对照表，可横向滚动"><table class="candidate-table lc-table"><thead><tr><th>市场 / 方向</th><th>策略实例</th><th>配对状态</th><th>纸上成交</th><th>实盘成交</th><th>VWAP差</th><th>份额差</th><th>费用差</th><th>执行时间差</th><th>可比已结算收益差</th></tr></thead><tbody id="lc-rows"><tr><td colspan="10">请先连接本机V2数据。</td></tr></tbody></table></div>
