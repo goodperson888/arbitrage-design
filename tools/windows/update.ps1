@@ -1,6 +1,18 @@
 ﻿# Windows PowerShell 5.1, UTF-8 BOM. Build substitutes checksums for this release.
 param([string]$Target)
 $ErrorActionPreference = 'Stop'
+
+# Use the same built-in .NET API as launch.ps1. The Windows PowerShell
+# utility module may not be discoverable under an inherited PSModulePath.
+function Read-Sha256([string]$FileName) {
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($FileName)
+        try { return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
+        finally { $stream.Dispose() }
+    } finally { $algorithm.Dispose() }
+}
+
 try {
     if (-not $Target) {
         $sibling = Join-Path (Split-Path -Parent $PSScriptRoot) 'ArbitrageDesign'
@@ -23,10 +35,10 @@ try {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '不支持链接或挂载点。' }
         if ($item -is [IO.DirectoryInfo]) { $item = $item.Parent } else { $item = $item.Directory }
     }
-    if ((Get-FileHash -LiteralPath $python -Algorithm SHA256).Hash -ne '@PYTHON@') {
+    if ((Read-Sha256 $python) -ne '@PYTHON@') {
         throw '原环境不兼容或损坏，请下载 Windows 完整包。'
     }
-    if ((Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash -ne '@UPDATER@') {
+    if ((Read-Sha256 $script) -ne '@UPDATER@') {
         throw '更新工具校验失败，请重新下载并解压。'
     }
     & $python -I -B -X utf8 -u $script $Target '@PROGRAM@'

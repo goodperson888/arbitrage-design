@@ -71,6 +71,8 @@ def test_two_releases_same_payload_and_bound_checksums(bundle):
     folder = b.archive.parent
     script = (folder/'update.ps1').read_text(encoding='utf-8-sig')
     assert all(update.digest(f) in script for f in (b.archive,folder/'update.py',b.root/'runtime/python.exe'))
+    assert 'Get-FileHash' not in script and 'ComputeHash($stream)' in script
+    assert all(f'(Read-Sha256 ${name}) -ne' in script for name in ('python', 'script'))
     assert (folder/'update.ps1').read_bytes().startswith(b'\xef\xbb\xbf')
     assert b'\r\n' in (folder/'一键更新.cmd').read_bytes()
 
