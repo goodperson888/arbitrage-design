@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import zipfile
@@ -57,8 +58,9 @@ def smoke(directory):
         ledger.write_bytes(b'preserve')
         env = dict(os.environ, ARB_NO_PAUSE='1', ARB_SETTINGS_FILE=str(settings))
 
-        def button():
-            subprocess.run(f'"{patch / "一键更新.cmd"}" "{root}"', shell=True, cwd=patch,
+        def button(folder, *, give_path=False):
+            args = f' "{root}"' if give_path else ''
+            subprocess.run(f'"{folder / "一键更新.cmd"}"{args}', shell=True, cwd=folder,
                            env=env, input=b'Y\r\n', check=True, timeout=160)
 
         # A previous image lacking new files and still carrying a retired module.
@@ -83,19 +85,35 @@ def smoke(directory):
         manifest['files'].remove(html)
         manifest['files'].append(retired)
         (root/'application-manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        # Older full packages were sometimes extracted on top of each other.
+        # Simulate both retired unlisted code and a non-program report tree.
+        leftovers = [update.RETIRED, 'tools/windows/build.py', 'arbitrage-research/scripts/monitor/arb-monitor']
+        for name in leftovers:
+            (root/name).write_bytes(b'old overlay')
+        report = root/'arbitrage-research/outputs/report.md'
+        report.parent.mkdir()
+        report.write_bytes(b'personal')
+        shutil.copytree(patch, root, dirs_exist_ok=True)
         with subprocess.Popen([str(python), '-B', '-c', WORKER], env=env, cwd=root,
                               stdout=subprocess.PIPE) as worker:
             try:
                 assert worker.stdout.readline().strip() == b'ready'
-                button()
+                button(root)  # No target argument: double click in the install root.
                 assert worker.wait(timeout=10) == 0
             finally:
                 if worker.poll() is None:
                     worker.terminate()  # Only our synthetic fixture, never an app service.
-        assert update.image(root) == expected and not (root/retired).exists()
-        assert len(list(root.glob('.arb-backup-*/previous/'+retired))) == 1
-        button()  # Same image is a no-op, not another stop or backup.
+        assert update.image(root, installed=True) == expected and not (root/retired).exists()
+        backup, = root.glob('.arb-backup-*/previous')
+        assert (backup/retired).is_file()
+        for name in leftovers:
+            assert (backup/name).read_bytes() == b'old overlay' and not (root/name).exists()
+        nested = root/'下载'/patch.name
+        shutil.copytree(patch, nested)
+        button(nested)  # Same image is a no-op, not another stop or backup.
+        button(patch, give_path=True)
         assert len(list(root.glob('.arb-backup-*'))) == 1
+        assert report.read_bytes() == b'personal' and not (backup/'arbitrage-research/outputs').exists()
         assert python.stat().st_mtime_ns == original
         assert settings.read_bytes() == config and ledger.read_bytes() == b'preserve'
         print('WINDOWS OFFLINE UPDATE PASSED: worker drained, full image restored, data/runtime retained')

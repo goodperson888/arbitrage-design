@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 import json
 from pathlib import Path
+import shutil
 import sys
 from types import SimpleNamespace
 import zipfile
@@ -23,6 +24,7 @@ def make_app(root, commit, *, old=False):
     (root/'runtime').mkdir(parents=True)
     (root/'runtime/python.exe').write_bytes(b'python')
     files = [*update.BUTTONS, '使用说明.md', 'tools/windows/manager.py',
+             'arbitrage-research/scripts/monitor/run.py', 'arbitrage-research/configs/research/current.json',
              'arbitrage-research/src/pkg/'+('obsolete.py' if old else 'current.py')]
     for name in files:
         target = root/name
@@ -75,6 +77,128 @@ def test_two_releases_same_payload_and_bound_checksums(bundle):
     assert all(f'(Read-Sha256 ${name}) -ne' in script for name in ('python', 'script'))
     assert (folder/'update.ps1').read_bytes().startswith(b'\xef\xbb\xbf')
     assert b'\r\n' in (folder/'一键更新.cmd').read_bytes()
+
+
+def add_overlay(root):
+    files = [update.RETIRED, 'arbitrage-research/scripts/monitor/arb-monitor',
+             'arbitrage-research/scripts/analysis/old.py',
+             'arbitrage-research/src/arb_research/live/static/combinations.js',
+             'arbitrage-research/configs/strategies/last_2m_threshold.json',
+             'tools/windows/requirements-test.txt', 'tools/windows/build.py']
+    for name in files:
+        path = root/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'old overlay')
+    return set(files)
+
+
+@pytest.mark.parametrize('folder', ['.', 'ArbitrageDesign-Update', '下载/ArbitrageDesign-Update', None])
+def test_update_from_root_subfolder_or_sibling_keeps_non_program_trees(bundle, folder, monkeypatch, capsys):
+    b = bundle
+    extras = add_overlay(b.root)
+    personal = ['arbitrage-research/outputs/报告.md', 'arbitrage-research/data/paper.ndjson',
+                'arbitrage-research/examples/prediction_events.ndjson', 'arbitrage-research/logs/run.log',
+                'arbitrage-research/笔记.txt', 'outputs/report.json', '快捷方式.lnk', 'docs/README.md']
+    for name in personal:
+        file = b.root/name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b'preserve')
+    def safe_walk(path, walk=update.walk):
+        if path.is_relative_to(b.root):
+            assert path.relative_to(b.root).as_posix() not in personal
+        yield from walk(path)
+    monkeypatch.setattr(update, 'walk', safe_walk)
+    patch = b.archive.parent if folder is None else b.root/folder
+    if folder is not None:
+        shutil.copytree(b.archive.parent, patch, dirs_exist_ok=True)
+    files = {f.name: f.read_bytes() for f in b.archive.parent.iterdir()}
+    original = update.original_image(b.root)
+    for _ in range(2):
+        update.update(b.root, patch/'program.zip', update.digest(b.archive))
+    out = capsys.readouterr().out
+    assert '7 个旧程序残留' in out and 'arb-monitor' in out and '无需更新' in out
+    assert b.calls == ['stage', 'installed']
+    backup, = b.root.glob('.arb-backup-*/previous')
+    saved = set()
+    assert update.original_image(backup, leftovers=saved) == original and saved == extras
+    assert update.image(b.root, installed=True) == update.image(b.app)
+    assert all(not (b.root/name).exists() for name in extras)
+    assert all((patch/name).read_bytes() == value for name, value in files.items())
+    assert all((b.root/name).read_bytes() == b'preserve' and not (backup/name).exists() for name in personal)
+
+
+@pytest.mark.parametrize('folder', ['arbitrage-research', 'tools/windows', 'runtime', '.arb-updating',
+                                    '.arb-backup-45-example/previous', 'Tools', 'RUNTIME'])
+def test_patch_must_not_be_in_runtime_replaced_or_recovery_tree(bundle, folder):
+    b = bundle
+    path = b.root/folder/'更新'
+    shutil.copytree(b.archive.parent, path)
+    with pytest.raises(ValueError, match='程序根目录'):
+        update.update(b.root, path/'program.zip', update.digest(b.archive))
+    assert not b.calls
+
+
+@pytest.mark.parametrize('which', ['zip', 'folder', 'retired'])
+def test_linked_patch_or_retired_script_never_followed(bundle, which):
+    b = bundle
+    archive = b.archive
+    try:
+        if which == 'zip':
+            archive = b.root/'program.zip'
+            archive.symlink_to(b.archive)
+        elif which == 'folder':
+            folder = b.root/'更新'
+            folder.symlink_to(b.archive.parent, target_is_directory=True)
+            archive = folder/'program.zip'
+        else:
+            (b.root/update.RETIRED).symlink_to(b.archive)
+    except OSError:
+        pytest.skip('no symlink privileges')
+    with pytest.raises(ValueError, match='链接'):
+        update.update(b.root, archive, update.digest(b.archive))
+    assert not b.calls
+
+
+def test_same_version_cleans_retired_files_only_with_consent(bundle, monkeypatch):
+    b = bundle
+    b.run()
+    extras = add_overlay(b.root)
+    monkeypatch.setattr('builtins.input', lambda _: 'N')
+    b.run()
+    assert all((b.root/f).is_file() for f in extras)
+    monkeypatch.setattr('builtins.input', lambda _: 'Y')
+    b.run()
+    assert update.image(b.root) == update.image(b.app)
+    assert len(list(b.root.glob('.arb-backup-58-*'))) == 1
+    (b.root/'tools/windows/manager.py').write_bytes(b'changed')
+    with pytest.raises(ValueError, match='同版本程序文件不同'):
+        b.run()
+
+
+def test_unidentified_files_inside_program_are_reported_together_without_reading(bundle, monkeypatch):
+    b = bundle
+    extras = add_overlay(b.root)
+    unknown = ('tools/windows/notes.txt', 'arbitrage-research/configs/客户.json',
+               'arbitrage-research/src/trades.sqlite', 'arbitrage-research/scripts/.env')
+    for name in unknown:
+        (b.root/name).write_bytes(b'preserve')
+    def guard(file, digest=update.digest):
+        assert file not in (b.root/f for f in unknown)
+        return digest(file)
+    monkeypatch.setattr(update, 'digest', guard)
+    with pytest.raises(ValueError, match='4 个无法识别') as caught:
+        b.run()
+    assert all(name in str(caught.value) for name in unknown)
+    assert all((b.root/name).exists() for name in extras) and not b.calls
+
+
+def test_legacy_exception_is_never_applied_to_incoming_zip(bundle):
+    b = bundle
+    with zipfile.ZipFile(b.archive, 'a') as z:
+        z.writestr('tools/windows/build.py', b'extra')
+    with pytest.raises(ValueError, match='清单外'):
+        update.update(b.root, b.archive, update.digest(b.archive))
+    assert not b.calls
 
 
 @pytest.mark.parametrize('commit', update.LEGACY)
@@ -168,6 +292,8 @@ def test_abrupt_exit_retry_only_recovers_then_can_upgrade(bundle):
 
 
 @pytest.mark.parametrize('name',['../bad','runtime/python.exe','tools/windows/../bad','tools/windows/test:stream',
+                                 'arbitrage-research/outputs/report.md', 'arbitrage-research/data/paper.ndjson',
+                                 'tools/windows/__pycache__/old.pyc', update.RETIRED,
                                  'tools/windows/CON.txt','tools/windows/x.','tools/windows/X/../../bad','/bin/x'])
 def test_bad_payload_path(name):
     with pytest.raises(ValueError): update.check_name(name)
@@ -217,6 +343,74 @@ def test_interrupted_recovery_refuses_damaged_backup(bundle):
     with pytest.raises(ValueError, match='备份不完整'):
         b.run()
     assert (b.root/update.ACTIVE).is_dir() and not (b.root/update.BUTTONS[0]).exists()
+
+
+def test_v54_interrupted_whole_tree_transaction_is_still_recoverable(bundle):
+    b = bundle
+    original = update.image(b.root)
+    active = b.root/update.ACTIVE
+    active.mkdir()
+    write(active/'original.json', original)  # v54 had no layout field
+    for unit in (*update.ROOT_FILES, 'arbitrage-research'):
+        update.move(b.root, active/'previous', unit)
+    b.run()
+    assert update.image(b.root) == original and not b.calls
+
+
+@pytest.mark.parametrize('bad', [False, True])
+def test_interrupted_recovery_checks_all_retired_files(bundle, bad):
+    b = bundle
+    add_overlay(b.root)
+    saved = update.original_image(b.root)
+    update.begin(b.root, b.base, saved)
+    previous = b.root/update.ACTIVE/'previous'
+    for unit in update.previous_units(saved):
+        update.move(b.root, previous, unit)
+    for unit in update.TREES:
+        update.move(b.app, b.root, unit)
+    if bad:
+        (previous/update.RETIRED).write_bytes(b'changed')
+        with pytest.raises(ValueError, match='备份不完整'):
+            b.run()
+        assert previous.exists() and not (b.root/update.RETIRED).exists()
+    else:
+        b.run()
+        assert update.original_image(b.root) == saved
+        assert not previous.exists() and not b.calls
+
+
+def test_post_install_error_restores_retired_code_and_preserves_reports(bundle, monkeypatch):
+    b = bundle
+    add_overlay(b.root)
+    report = b.root/'arbitrage-research/报告.md'
+    report.write_bytes(b'untouched')
+    saved = update.original_image(b.root)
+    def fail(root, stage):
+        if root == stage:
+            assert report.read_bytes() == b'untouched'
+            raise RuntimeError('smoke')
+    monkeypatch.setattr(update, 'probe', fail)
+    with pytest.raises(RuntimeError, match='smoke'):
+        b.run()
+    assert update.original_image(b.root) == saved
+    assert report.read_bytes() == b'untouched' and not (b.root/update.ACTIVE).exists()
+
+
+@pytest.mark.parametrize('when', ['confirm', 'stop'])
+def test_retired_file_changed_before_replace_is_not_moved(bundle, monkeypatch, when):
+    b = bundle
+    add_overlay(b.root)
+    def change(*args):
+        (b.root/update.RETIRED).write_bytes(b'edited')
+        return 'Y' if when == 'confirm' else nullcontext()
+    if when == 'confirm':
+        monkeypatch.setattr('builtins.input', change)
+        monkeypatch.setattr(update, 'idle', lambda *args: pytest.fail('must not stop services'))
+    else:
+        monkeypatch.setattr(update, 'idle', change)
+    with pytest.raises(ValueError, match='程序文件发生变化'):
+        b.run()
+    assert (b.root/update.RETIRED).read_bytes() == b'edited' and not list(b.root.glob('.arb-*'))
 
 
 def test_profile_ignores_startup_cache_not_required_runtime_code(bundle):

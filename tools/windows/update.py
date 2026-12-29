@@ -1,4 +1,4 @@
-"""Offline Windows program replacement. Run OUTSIDE the installation with its Python.
+"""Offline Windows program replacement using the installation's Python.
 
 The payload is a complete image, not a delta. Only the fixed application units
 below can be renamed; runtime, settings, logs, reports and ledgers are not units.
@@ -36,9 +36,25 @@ LEGACY = {
 # manifest as move/delete instructions, even for an interrupted update.
 BUTTONS = ('开启.cmd', '仅开启纸上策略.cmd', '校对纸上数据.cmd', '停止.cmd')
 META = ('application-manifest.json', 'build-info.json', 'dependency-lock.json')
-TREES = ('arbitrage-research', 'tools/windows')
+# Older full ZIPs also installed reports, examples and documentation under
+# arbitrage-research. Never walk or move these as part of a program upgrade.
+WHOLE_TREES = ('arbitrage-research', 'tools/windows')  # packaging and release 54 recovery
+TREES = ('arbitrage-research/src', 'arbitrage-research/scripts',
+         'arbitrage-research/configs', 'tools/windows')
 ROOT_FILES = (*BUTTONS, '使用说明.md', *META)
 UNITS = (*ROOT_FILES, *TREES)
+RETIRED = 'arbitrage-research/arb-monitor'
+# Non-code files shipped by the early, pre-manifest full ZIPs. Never accept
+# arbitrary JSON, text, logs, databases or credentials as retired code.
+RETIRED_FILES = {
+    'arbitrage-research/scripts/monitor/arb-monitor',
+    'arbitrage-research/configs/research/btc_5m_last_window_cross_filter_v1.json',
+    'arbitrage-research/configs/research/live_strategy_cases_v1.json',
+    'arbitrage-research/configs/research/vwap_floor_comparison_20260824.json',
+    'arbitrage-research/configs/research/vwap_momentum_comparison_20260824.json',
+    'arbitrage-research/configs/strategies/last_2m_threshold.json',
+    'tools/windows/requirements-test.txt', 'tools/windows/release-notes.md',
+}
 ACTIVE = '.arb-updating'
 FULL = '请下载 Windows 完整包并解压到新目录，沿用原数据目录。'
 
@@ -93,13 +109,30 @@ def check_name(name):
     path = PurePosixPath(name)
     require(path.as_posix() == name and not path.is_absolute()
             and not re.search(r'[\\:*?"<>|\x00-\x1f]', name)
-            and all(part.rstrip(' .') == part and not re.fullmatch(
+            and all(part.rstrip(' .') == part and part.casefold() != '__pycache__' and not re.fullmatch(
                 r'(?i)(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?', part) for part in path.parts)
             and (name in ROOT_FILES or name.startswith(tuple(t+'/' for t in TREES))),
             '更新包路径不符合程序清单。')
 
 
-def image(root: Path, previous: Path | None = None):
+def retired_code(name: str):
+    if name in RETIRED_FILES:
+        return True
+    path = PurePosixPath(name)
+    if any(part.startswith('.') for part in path.parts):
+        return False
+    if path.parent.as_posix() == 'tools/windows':
+        return path.suffix == '.py'
+    return (name.startswith(('arbitrage-research/src/arb_research/', 'arbitrage-research/scripts/'))
+            and path.suffix in {'.py', '.js', '.mjs', '.css', '.html'})
+
+
+def image(root: Path, previous: Path | None = None, *, installed=False, leftovers=None):
+    """Strict full image by default. Only an old installation may have retired code.
+
+    A fresh build, incoming ZIP and v1 recovery still scan the entire original
+    trees. New transactions cover just the four fixed runtime subtrees.
+    """
     # During recovery the original units may be split across both directories.
     def origin(unit):
         return previous if previous is not None and (previous/unit).exists() else root
@@ -114,21 +147,51 @@ def image(root: Path, previous: Path | None = None):
     require(len({n.casefold() for n in names}) == len(names), '程序清单包含重复名称。')
     expected = set(names)
     plain(root / 'tools')
+    trees = TREES if installed else WHOLE_TREES
+    if installed:
+        plain(root / 'arbitrage-research')
     hashes = {}
-    for unit in UNITS:
+    unknown = []
+    for unit in (*ROOT_FILES, *trees):
         base = origin(unit)
         path = base / unit
         plain(path)
-        require(path.is_dir() == (unit in TREES), f'程序文件类型错误：{unit}')
+        require(path.is_dir() == (unit in trees), f'程序文件类型错误：{unit}')
         for file in walk(path):
             name = file.relative_to(base).as_posix()
             if file.parent.name == '__pycache__' and file.suffix == '.pyc':
                 continue
-            require(name in expected, f'程序目录中有额外文件：{name}。请移出后重试或使用完整包。')
-            expected.remove(name)
+            if name in expected:
+                expected.remove(name)
+            elif installed and leftovers is not None:
+                if not retired_code(name):
+                    unknown.append(name)
+                    continue  # Do not open unidentified user files.
+                check_name(name)
+                leftovers.add(name)
+            else:
+                raise ValueError(f'程序清单外文件：{name}。')
             hashes[name] = digest(file)
+    if installed:
+        script = origin(RETIRED)/RETIRED
+        if script.exists() or script.is_symlink():
+            plain(script)
+            require(leftovers is not None and script.is_file(), f'原启动脚本位置异常：{RETIRED}。')
+            leftovers.add(RETIRED)
+            hashes[RETIRED] = digest(script)
+    if unknown:
+        examples = '、'.join(sorted(unknown)[:8]) + (' 等' if len(unknown) > 8 else '')
+        raise ValueError(f'程序子目录有 {len(unknown)} 个无法识别的文件：{examples}。'
+                         '为保护个人文件，未自动移走。请先核对并移出，或用完整包解压到新目录。')
     require(not expected, '缺少程序文件。'+FULL)
     return hashes
+
+
+def original_image(root, previous=None, *, legacy=False, leftovers=None):
+    """Only pre-update files may include unlisted legacy code, never the payload."""
+    if legacy:
+        return image(root, previous)
+    return image(root, previous, installed=True, leftovers=leftovers if leftovers is not None else set())
 
 
 def stage_archive(archive: Path, expected: str, stage: Path):
@@ -173,7 +236,8 @@ def compatible(root: Path, stage: Path):
     require(runtime == required == RUNTIME and all(old[key] == new[key] for key in
             ('python', 'node', 'pythonSha256', 'nodeSha256'))
             and read(root, META[2]) == read(stage, META[2]), '运行环境版本或依赖不匹配。'+FULL)
-    require(runtime_digest(root/'runtime') == new['runtimeDigest'], '环境文件不匹配或已损坏。'+FULL)
+    require(runtime_digest(root/'runtime') == new['runtimeDigest'],
+            'runtime 运行环境文件与发布版不同（可能有旧依赖残留或文件损坏），小包不会替换环境。'+FULL)
     return before, after
 
 
@@ -276,47 +340,59 @@ def begin(root, stage, original):
     transaction = stage/'transaction'
     transaction.mkdir()
     with (transaction/'original.json').open('x', encoding='utf-8') as receipt:
-        json.dump(original, receipt)
+        # Older updaters moved arbitrage-research as one unit. Distinguish the
+        # layouts explicitly even when interrupted before the first move.
+        json.dump({'layout': 2, 'files': original}, receipt)
         receipt.flush()
         os.fsync(receipt.fileno())
     transaction.rename(root/ACTIVE)
 
 
+def previous_units(original):
+    return (*UNITS, RETIRED) if RETIRED in original else UNITS
+
+
 def recovery_image(root):
     active = root/ACTIVE
     list(walk(active))  # Reject junctions before inspecting any backup paths.
-    original = read(active, 'original.json')
-    require(image(root, active/'previous') == original,
+    receipt = read(active, 'original.json')
+    legacy = 'layout' not in receipt
+    require(legacy or receipt['layout'] == 2, '未知的恢复记录格式，请保留 .arb-updating。')
+    original = receipt if legacy else receipt['files']
+    require(original_image(root, active/'previous', legacy=legacy) == original,
             '原程序备份不完整，已保留现场；请使用完整包，不要覆盖原目录。')
-    return original
+    return original, legacy
 
 
 def recover(root: Path):
     """Idempotent: a unit in previous/ is the only proof the old one moved."""
     active = root/ACTIVE
     previous, rejected = active/'previous', active/'rejected'
-    original = recovery_image(root)
-    for unit in reversed(UNITS):
+    original, legacy = recovery_image(root)
+    units = (*ROOT_FILES, *WHOLE_TREES) if legacy else previous_units(original)
+    for unit in reversed(units):
         if (previous/unit).exists():
             if (root/unit).exists():
                 move(root, rejected, unit)
             move(previous, root, unit)
-    require(image(root) == original, '恢复后原程序校验失败。')
+    require(original_image(root, legacy=legacy) == original, '恢复后原程序校验失败。')
     active.rename(root/('.arb-cancelled-'+uuid4().hex[:12]))
     print('已恢复原程序。请确认后重新启动。')
 
 
-def replace(root: Path, stage: Path, expected, before):
+def replace(root: Path, stage: Path, expected, before, original):
     active = root/ACTIVE
     previous = active/'previous'
     backup = root/f'.arb-backup-{before}-{uuid4().hex[:12]}'
-    begin(root, stage, image(root))
+    require(original_image(root) == original, '停服期间程序文件发生变化，未替换，请重试。')
+    begin(root, stage, original)
     try:
-        for unit in UNITS:
+        for unit in previous_units(original):
             move(root, previous, unit)
+        require(original_image(previous) == original, '原程序备份核验失败。')
         for unit in reversed(UNITS):
             move(stage, root, unit)
-        require(image(root) == expected, '安装后文件核验失败。')
+        require(image(root, installed=True) == expected, '安装后文件核验失败。')
         probe(root, root)
         active.rename(backup)  # Commit only after the installed image passes.
     except BaseException:
@@ -329,11 +405,26 @@ def replace(root: Path, stage: Path, expected, before):
     print('原程序备份：', backup/'previous')
 
 
+def check_location(root: Path, archive: Path):
+    # program.zip is read and closed before any move. The four updater files
+    # may stay together at the root or in a separate, non-managed directory.
+    for path in (archive, *archive.parents):
+        plain(path)
+    folder = archive.resolve().parent
+    install = root.resolve()
+    if folder.is_relative_to(install):
+        parts = folder.relative_to(install).parts
+        if parts:
+            name = parts[0].casefold()
+            require(name not in ('runtime', 'arbitrage-research', 'tools') and not name.startswith('.arb-'),
+                    '请把更新包完整解压到含“开启.cmd”的程序根目录或单独的更新文件夹，勿放入程序子树、运行环境或备份。')
+
+
 def update(root: Path, archive: Path, expected: str):
     require(root.is_absolute() and root.parent != root and not (root/'.git').exists(), '请选择完整包安装目录。')
     for path in (root, *root.parents, root/'runtime', root/'runtime/python.exe'):
         plain(path)
-    require(not archive.resolve().is_relative_to(root), '请将更新包解压在原程序目录外。')
+    check_location(root, archive)
     print('1/3 正在校验更新包和运行环境…')
     with tempfile.TemporaryDirectory(prefix='.arb-stage-', dir=root) as tmp:
         stage = Path(tmp)
@@ -348,22 +439,30 @@ def update(root: Path, archive: Path, expected: str):
                     recover(root)
                 print('恢复完成。如需更新，请重新运行。')
                 return
-            old_image = image(root)
+            leftovers = set()
+            old_image = original_image(root, leftovers=leftovers)
             before, after = compatible(root, stage)
-            if before == after:
-                require(old_image == expected_image, '同版本文件不同，请使用完整包核对。')
-                print(f'已经是第 {after} 版，无需更新。')
-                return
-            print(f'2/3 第 {before} 版 → 第 {after} 版 · {RUNTIME}，正在离线自检…')
-            probe(root, stage)
             print('安装目录：', root)
+            if before == after:
+                require({k: v for k, v in old_image.items() if k not in leftovers} == expected_image,
+                        '同版本程序文件不同，请使用完整包核对。')
+                if not leftovers:
+                    print(f'已经是第 {after} 版，无需更新。')
+                    return
+            action = f'第 {before} 版 → 第 {after} 版' if before != after else f'第 {before} 版 · 仅清理旧程序残留'
+            print(f'2/3 {action} · {RUNTIME}，正在离线自检…')
+            probe(root, stage)
+            if leftovers:
+                examples = '、'.join(sorted(leftovers)[:3]) + (' 等' if len(leftovers) > 3 else '')
+                print(f'发现 {len(leftovers)} 个旧程序残留：{examples}。')
+                print('确认后将随原程序移到 .arb-backup-版本-编号\\previous，不混入新版；原报告及外部数据留在原位。')
             if input('确认更新？将正常停止此目录服务，完成后请手动开启。[Y/N] ').strip().upper() != 'Y':
                 print('已取消，原程序未改动。')
                 return
-            require(image(root) == old_image, '检查期间程序文件发生变化，请重试。')
+            require(original_image(root) == old_image, '检查期间程序文件发生变化，请重试。')
             with idle(manager, root):
                 print('3/3 正在备份、替换程序并复核…')
-                replace(root, stage, expected_image, before)
+                replace(root, stage, expected_image, before, old_image)
             print(f'第 {after} 版更新完成，运行环境及外部数据已保留。请使用原目录的开启脚本，浏览器按 Ctrl+F5。')
 
 
@@ -377,4 +476,4 @@ if __name__ == '__main__':
     except (subprocess.SubprocessError, ImportError):
         sys.exit('离线程序自检失败。'+FULL)
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, EOFError, zipfile.BadZipFile) as exc:
-        sys.exit(f'更新未完成：{exc}。如安装不完整，请使用完整包。')
+        sys.exit(f'更新未完成：{exc}')

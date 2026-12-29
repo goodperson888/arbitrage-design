@@ -13,10 +13,28 @@ function Read-Sha256([string]$FileName) {
     } finally { $algorithm.Dispose() }
 }
 
+function Test-Install([string]$Folder) {
+    # A previous update may have moved build-info.json before interruption.
+    return [IO.File]::Exists([IO.Path]::Combine($Folder, 'runtime\python.exe')) -and (
+        [IO.File]::Exists([IO.Path]::Combine($Folder, 'build-info.json')) -or
+        [IO.Directory]::Exists([IO.Path]::Combine($Folder, '.arb-updating')))
+}
+
 try {
     if (-not $Target) {
-        $sibling = Join-Path (Split-Path -Parent $PSScriptRoot) 'ArbitrageDesign'
-        if (Test-Path -LiteralPath (Join-Path $sibling 'runtime\python.exe') -PathType Leaf) {
+        # Also handle Explorer's extra extraction folder around the update ZIP.
+        $folder = [IO.DirectoryInfo]::new($PSScriptRoot)
+        for ($i = 0; $i -lt 3 -and $null -ne $folder; $i++) {
+            if (Test-Install $folder.FullName) {
+                $Target = $folder.FullName
+                break
+            }
+            $folder = $folder.Parent
+        }
+        $sibling = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..\ArbitrageDesign'))
+        if ($Target) {
+            Write-Host "已识别原程序目录：$Target"
+        } elseif (Test-Install $sibling) {
             Write-Host "发现原程序目录：$sibling"
             $Target = Read-Host '按回车使用此目录，或粘贴其他完整程序目录（不是数据目录）'
             if (-not $Target) { $Target = $sibling }
@@ -30,10 +48,15 @@ try {
     if ($Target.Length -le 3) { throw '不能选择磁盘根目录。' }
     $python = Join-Path $Target 'runtime\python.exe'
     $script = Join-Path $PSScriptRoot 'update.py'
-    $item = Get-Item -LiteralPath $python -Force
-    while ($null -ne $item) {
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '不支持链接或挂载点。' }
-        if ($item -is [IO.DirectoryInfo]) { $item = $item.Parent } else { $item = $item.Directory }
+    if (-not [IO.File]::Exists($script) -or -not [IO.File]::Exists((Join-Path $PSScriptRoot 'program.zip'))) {
+        throw '缺少 update.py 或 program.zip，请把更新包的四个文件一起解压。'
+    }
+    foreach ($file in @($python, $script)) {
+        $item = Get-Item -LiteralPath $file -Force
+        while ($null -ne $item) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '不支持链接或挂载点。' }
+            if ($item -is [IO.DirectoryInfo]) { $item = $item.Parent } else { $item = $item.Directory }
+        }
     }
     if ((Read-Sha256 $python) -ne '@PYTHON@') {
         throw '原环境不兼容或损坏，请下载 Windows 完整包。'
