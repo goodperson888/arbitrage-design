@@ -71,6 +71,9 @@ function Expand-Checked([string]$archive, [string]$target) {
 }
 
 try {
+    if (Test-Path -LiteralPath (Join-Path $root '.arb-updating')) {
+        throw '程序更新未完成，请先重新运行一键更新.cmd 恢复原程序。'
+    }
     if (-not $ManagerArgs -or $ManagerArgs.Count -eq 0) { $ManagerArgs = @('launch') }
     $readOnlyOrStop = $ManagerArgs[0] -in @('stop', 'status', 'open', 'audit-data')
     if ($ManagerArgs[0] -eq 'stop' -and -not (Test-Path -LiteralPath $settings)) {

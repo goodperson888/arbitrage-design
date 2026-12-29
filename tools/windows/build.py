@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from package_layout import copy_runtime_packages
 from distribution import copy_application
+import update
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_SPEC = json.loads((ROOT / "tools/windows/runtime-spec.json").read_text(encoding="utf-8"))
@@ -39,6 +41,50 @@ def extract(archive: Path, target: Path) -> None:
             if (info.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ValueError("Archive must not contain symbolic links")
         source.extractall(target)
+
+
+def write_packages(app: Path, info: dict, number: int) -> Path:
+    """Produce both downloads from the same finalized application tree."""
+    destination = app.parent
+    tools = ROOT / 'tools/windows'
+    info = dict(info, application=update.APP_ID, updateProtocol=update.PROTOCOL,
+                releaseNumber=number, runtimeProfile=update.RUNTIME, dataProfile=update.DATA,
+                runtimeDigest=update.runtime_digest(app/'runtime'))
+    (app / 'build-info.json').write_text(json.dumps(info, indent=2), encoding='utf-8')
+    # Batch files must work from Explorer and from paths with spaces/non-ASCII.
+    for path in app.rglob('*.cmd'):
+        value = path.read_text(encoding='utf-8').replace('\n', '\r\n')
+        path.write_bytes(value.encode('utf-8'))
+    names = sorted(update.image(app))
+    archive = destination / 'ArbitrageDesign-Windows-x64.zip'
+    small = destination / 'ArbitrageDesign-Update-x64.zip'
+    with zipfile.ZipFile(archive, 'x', zipfile.ZIP_DEFLATED, compresslevel=6) as output:
+        for path in sorted(app.rglob('*')):
+            if path.is_file():
+                output.write(path, path.relative_to(destination))
+    with tempfile.TemporaryDirectory() as tmp:
+        program = Path(tmp) / 'program.zip'
+        with zipfile.ZipFile(program, 'x', zipfile.ZIP_DEFLATED, compresslevel=6) as payload:
+            for name in names:
+                payload.write(app/name, name)
+        script = (tools/'update.ps1').read_text(encoding='utf-8-sig')
+        for token, path in (('@UPDATER@', tools/'update.py'), ('@PROGRAM@', program),
+                            ('@PYTHON@', app/'runtime/python.exe')):
+            if script.count(token) != 1:
+                raise RuntimeError(f'Missing unique checksum placeholder: {token}')
+            script = script.replace(token, update.digest(path))
+        prefix = 'ArbitrageDesign-Update/'
+        with zipfile.ZipFile(small, 'x', zipfile.ZIP_DEFLATED) as out:
+            cmd = (tools/'update.cmd').read_text(encoding='utf-8').replace('\n', '\r\n')
+            out.writestr(prefix+'一键更新.cmd', cmd.encode('utf-8'))
+            out.writestr(prefix+'update.ps1', script.encode('utf-8-sig'))
+            out.write(tools/'update.py', prefix+'update.py')
+            out.write(program, prefix+'program.zip', compress_type=zipfile.ZIP_STORED)
+    with (destination / 'SHA256SUMS.txt').open('x', encoding='ascii', newline='\n') as checks:
+        for path in (archive, small):
+            checks.write(f'{update.digest(path)}  {path.name}\n')
+            print(f'Built {path.name} ({path.stat().st_size / 1048576:.2f} MiB); commit {info["commit"]}')
+    return archive
 
 
 def build(destination: Path) -> Path:
@@ -83,25 +129,9 @@ def build(destination: Path) -> Path:
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     (app / "dependency-lock.json").write_text(json.dumps(lock, indent=2), encoding="utf-8")
     (runtime / "dependency-layout.json").write_text(json.dumps(layout, indent=2), encoding="utf-8")
-    (app / "build-info.json").write_text(json.dumps({"commit": commit, "python": "3.12.10",
-        "node": "24.22.3", "pythonSha256": PYTHON_SHA256, "nodeSha256": NODE_SHA256,
-        "platform": "windows-x64"}, indent=2), encoding="utf-8")
-    # Batch files must work from Explorer and from paths with spaces/non-ASCII.
-    for path in app.rglob("*.cmd"):
-        value = path.read_text(encoding="utf-8").replace("\r\n", "\n")
-        path.write_bytes(value.replace("\n", "\r\n").encode("utf-8"))
-    archive = destination / "ArbitrageDesign-Windows-x64.zip"
-    with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=6) as output:
-        for path in sorted(app.rglob("*")):
-            if path.is_file():
-                output.write(path, path.relative_to(destination))
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (destination / "SHA256SUMS.txt").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
-    with zipfile.ZipFile(archive) as result:
-        entries = result.infolist()
-        print(f"Package: {len(entries)} files; extracted {sum(p.file_size for p in entries) / 1048576:.1f} MiB")
-    print(f"Built {archive} ({archive.stat().st_size / 1048576:.1f} MiB); commit {commit}")
-    return archive
+    info = {"commit": commit, "python": "3.12.10", "node": "24.22.3",
+            "pythonSha256": PYTHON_SHA256, "nodeSha256": NODE_SHA256, "platform": "windows-x64"}
+    return write_packages(app, info, int(os.environ.get('GITHUB_RUN_NUMBER', '0')))
 
 
 if __name__ == "__main__":

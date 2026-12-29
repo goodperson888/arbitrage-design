@@ -1,4 +1,20 @@
-Windows x64 完整便携包，内含 Python、Node.js 和运行依赖。无需登录 GitHub 即可下载下方的 `ArbitrageDesign-Windows-x64.zip`。
+## Windows x64 下载（二选一）
+
+- **首次安装、换电脑、环境损坏或不兼容**：[完整包 ArbitrageDesign-Windows-x64.zip](https://github.com/goodperson888/arbitrage-design/releases/latest/download/ArbitrageDesign-Windows-x64.zip)，内含 Python、Node.js 和依赖。
+- **已装兼容的完整包**：[纯程序更新包 ArbitrageDesign-Update-x64.zip](https://github.com/goodperson888/arbitrage-design/releases/latest/download/ArbitrageDesign-Update-x64.zip)，约 1 MB，包含最新整套程序，可跳版，不用补装中间版本。第一次支持第 43、45、46、48、50 版及此后兼容的正式包。运行环境、数据版本和当前程序必须通过检查。
+
+两个固定链接指向最新正式版；下载此发布对应版本请在下方 Assets 选择。请勿下载 GitHub 自动生成的 Source code。
+
+### 使用更新包
+
+1. 把**整个更新包解压在原程序文件夹旁边**，不要解压到旧目录、不要自行覆盖，也不要单独解压里面的 `program.zip`。
+2. 双击 `ArbitrageDesign-Update\一键更新.cmd`，确认或粘贴原来包含 `开启.cmd` 的程序目录（不是数据目录）。核对目标和版本，输入 `Y`。工具会在自检通过后正常停止该安装的服务，保留外部数据、环境和程序备份。请勿中途关窗。
+3. 成功后从原目录手动运行 `仅开启纸上策略.cmd` 或 `开启.cmd`，浏览器按 Ctrl+F5。若中途断电，再次运行更新器先恢复旧程序。环境不兼容请用完整包解压到新目录，沿用外部数据，不要并开两个版本。
+
+---
+
+### 过往功能说明
+
 
 2026-12-26 纸上实盘对照：查看同秒诊断 ±3 秒
 

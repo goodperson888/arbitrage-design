@@ -6,3 +6,14 @@ websockets==17.4
 python-socks[asyncio]==3.2.2
 pyarrow==26.0.1
 tzdata==2026.6
+
+# Keep the R1 transitive set reproducible across routine application releases.
+# When changing these pins, review the runtime profile and legacy upgrade tests.
+anyio==4.16.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+h11==0.16.0
+httpcore==1.0.9
+idna==3.22
+typing_extensions==4.16.0
+urllib3==2.8.1

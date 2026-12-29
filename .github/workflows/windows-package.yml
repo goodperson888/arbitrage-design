@@ -98,6 +98,8 @@ jobs:
           node --test @nodeTests
       - name: Build optimized portable collector runtime
         run: python tools/windows/build.py --output dist/windows
+      - name: Test offline cross-version program update and data preservation
+        run: python tools/windows/update_smoke_test.py dist/windows
       - name: Test relocated portable package on Windows
         shell: pwsh
         run: |
@@ -117,6 +119,7 @@ jobs:
           name: ArbitrageDesign-Windows-x64
           path: |
             dist/windows/ArbitrageDesign-Windows-x64.zip
+            dist/windows/ArbitrageDesign-Update-x64.zip
             dist/windows/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
@@ -129,4 +132,4 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $shortCommit = $env:GITHUB_SHA.Substring(0, 7)
           $releaseTag = "windows-$env:GITHUB_RUN_NUMBER-$shortCommit"
-          gh release create $releaseTag dist/windows/ArbitrageDesign-Windows-x64.zip dist/windows/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Windows portable - $shortCommit" --notes-file tools/windows/release-notes.md --latest
+          gh release create $releaseTag dist/windows/ArbitrageDesign-Windows-x64.zip dist/windows/ArbitrageDesign-Update-x64.zip dist/windows/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Windows portable - $shortCommit" --notes-file tools/windows/release-notes.md --latest

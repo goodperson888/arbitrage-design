@@ -8,7 +8,7 @@ Mac 用于开发；Windows 用于长期监控和记录。便携包包含 Windows
 
 [直接下载最新版完整包](https://github.com/goodperson888/arbitrage-design/releases/latest/download/ArbitrageDesign-Windows-x64.zip)，无需登录 GitHub，可在其他电脑直接使用这个固定地址。下载后解压到固定目录，例如 `D:\Apps\ArbitrageDesign`。不要直接在 ZIP 预览里双击脚本。
 
-[Releases 页面](https://github.com/goodperson888/arbitrage-design/releases)保留各次公开发布及 `SHA256SUMS.txt`。请选择 `ArbitrageDesign-Windows-x64.zip`，GitHub 自动生成的 Source code ZIP 只是源码。
+[Releases 页面](https://github.com/goodperson888/arbitrage-design/releases)保留各次公开发布及 `SHA256SUMS.txt`。新机选择 `ArbitrageDesign-Windows-x64.zip`，已有兼容便携版可选择[最新版纯程序更新包](https://github.com/goodperson888/arbitrage-design/releases/latest/download/ArbitrageDesign-Update-x64.zip)；GitHub 自动生成的 Source code ZIP 只是源码。
 
 GitHub 的绿色 **Code → Download ZIP** 下载的是源码，不包含便携运行时；也可以解压后点击 `开启.cmd`，首次会联网自动准备环境。推荐完整便携包，省去目标机器上的首次安装下载。Actions 的 Artifacts 仍作为备用下载，需要登录且保留 30 天；公开 Release 下载没有这项登录要求，也不受 Artifacts 的 30 天保留期限制。
 
@@ -110,6 +110,18 @@ Mac 的钥匙串不会随数据文件迁移到 Windows。Windows 版本改用当
 
 ## 更新代码，保留数据
 
+### 常规更新：纯程序包，可跨版
+
+每次从同一份程序清单生成完整包和 `ArbitrageDesign-Update-x64.zip`。更新包不是相邻版本差分：内层 `program.zip` 与完整包中除 `runtime/` 外的所有程序文件逐字节相同。旧程序目录的 `runtime/` 保留，启动器设置、外部账本、原报告不属于替换清单。客户端不需要系统 Python，不自动联网下载或启动采集。
+
+1. 完整解压到旧安装目录**外**，推荐同级 `ArbitrageDesign-Update`。不要直接合并文件或展开内层 ZIP。使用原 Windows 用户和原设置。双击 `一键更新.cmd`，选择原目录；也可把旧目录作为第一参数传入。核对版本后输入 `Y`。
+2. 预检在停机之前完成：包校验、旧程序清单、版本、防降级、运行环境指纹、依赖锁定清单、数据兼容版本以及新程序离线导入。只对能核实属于本安装的服务按启动标识请求正常停止，并持有启动和服务互斥锁；不强杀。多开、文件占用、链接、未纳入清单的额外程序文件等需先处理。
+3. 旧程序文件先移动到同盘备份，按程序目录和固定文件整体切换；复核文件和离线自检成功才提交为 `.arb-backup-版本-编号/previous`。自检或替换失败回滚；若断电，重新运行更新器先恢复旧版，再次运行才升级。备份不包含运行环境、账本或配置，不用它回退数据。完成后手动运行原入口，浏览器 Ctrl+F5。
+
+首次小包按发行提交识别第 43、45、46、48、50 版；之后以 `build-info.json` 的 `application`、`releaseNumber`、`updateProtocol`、`runtimeProfile`、`dataProfile` 辨认。只有同一环境和数据兼容代际才允许跳版。`R1` 使用锁定 wheel、实际运行文件摘要和版本自检，忽略 pip 启动器、安装路径记录和运行缓存等可变项。调整解释器、依赖或布局应重新审查并升级环境代号；破坏性数据变化必须升级数据代号并另行提供迁移说明，完整包本身不是迁移脚本。校验和用于完整性核对，不是签名认证；仅运行可信发布来源的脚本。
+
+### 首次安装、旧版无法识别或环境不兼容：完整包
+
 1. 使用旧版本 `停止.cmd`（更早版本为 `04-Stop-All.cmd`），确认六项服务均停止。
 2. 下载新的成功构建包，解压到一个新目录。
 3. 双击新目录里的 `开启.cmd`，自动检查并启动。启动器继续读取同一个 `%LOCALAPPDATA%` 配置和外部数据目录。
@@ -125,4 +137,4 @@ Mac 开发并 `git push` 后由 Actions 自动打包。也可在已安装 Python
 python tools\windows\build.py --output dist\manual-build
 ```
 
-输出目录必须不存在，构建器不会清理或覆盖已有目录。构建只从 Git 跟踪的文件中选择发布清单允许的文件，缺少必需文件会中止；下载官方 Python/Node 运行时后验证固定 SHA-256，依赖只安装 Windows 二进制 wheel。最终包仍通过独立的 `tools/windows/smoke_test.py` 验证，并检查没有混入项目设计文档、研究报告或离线分析脚本。
+输出目录必须不存在，构建器不会清理或覆盖已有目录。正式包由 Actions 的 `GITHUB_RUN_NUMBER` 提供发布序号；本地无序号构建仅供测试，不能作为升级来源或目标。两个 ZIP 及其 SHA-256 同次发布，`update_smoke_test.py` 用 Windows 真实启动脚本及离线模拟进程检查跨版替换、正常停服、重复更新和外部数据保留。构建只从 Git 跟踪的文件中选择发布清单允许的文件，缺少必需文件会中止；下载官方 Python/Node 运行时后验证固定 SHA-256，依赖只安装 Windows 二进制 wheel。最终包仍通过独立的 `tools/windows/smoke_test.py` 验证，并检查没有混入项目设计文档、研究报告或离线分析脚本。
