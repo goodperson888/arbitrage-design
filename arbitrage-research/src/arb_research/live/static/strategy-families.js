@@ -71,7 +71,7 @@
 
   function syncSourceOptions(payload) {
     const select = $("sf-source");
-    if (!select) return;
+    if (!select || select.disabled) return;
     const sources = (payload.sources || []).filter((row) => row?.source);
     const signature = sources.map((row) => `${row.source}:${row.variants}`).join("|");
     if (select.dataset.optionsKey === signature) return;
