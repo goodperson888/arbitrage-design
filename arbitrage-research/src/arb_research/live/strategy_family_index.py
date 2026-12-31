@@ -73,17 +73,90 @@ def _integer(value: Any, default: int | None = None) -> int | None:
     return default if number is None else int(number)
 
 
-def _paper_account_rows(journals: dict[str, Path]) -> Iterable[dict[str, Any]]:
-    """Yield the latest paper account snapshot for each account id."""
+def _canonical_json(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _cached_accounts(path: Path) -> tuple[dict[str, dict[str, Any]], int] | None:
+    """Read latest account records from the journal's restart index.
+
+    Paper engines already maintain ``startup-index-v1.json`` with one checked
+    offset per account.  Reusing it avoids replaying millions of historical
+    observations just to build a display index.  The unindexed append-only
+    suffix is still read so a fresh account update is not missed.  Any cache
+    mismatch returns ``None`` and the safe full replay path remains available.
+    """
+    sidecar = path.with_name("startup-index-v1.json")
+    if not path.is_file() or not sidecar.is_file():
+        return None
+    try:
+        envelope = json.loads(sidecar.read_text(encoding="utf-8"))
+        cache = envelope["index"]
+        if envelope.get("sha256") != hashlib.sha256(_canonical_json(cache)).hexdigest():
+            return None
+        stat = path.stat()
+        saved = cache["source"]
+        offset = int(cache["offset"])
+        if offset < 0 or stat.st_size < offset or [stat.st_dev, stat.st_ino] != saved["identity"]:
+            return None
+        accounts: dict[str, dict[str, Any]] = {}
+        with path.open("rb") as source:
+            for ref in cache.get("accounts", {}).values():
+                at, length, checksum = (int(ref[0]), int(ref[1]), str(ref[2]))
+                if at < 0 or length <= 0 or at + length > offset or length > 2 * 1024 * 1024:
+                    return None
+                source.seek(at)
+                raw = source.read(length)
+                if not raw.endswith(b"\n") or hashlib.sha256(raw).hexdigest() != checksum:
+                    return None
+                row = json.loads(raw)
+                account = row.get("account")
+                account_id = row.get("accountId") or (account or {}).get("id")
+                if isinstance(account, dict) and account_id:
+                    accounts[str(account_id)] = dict(account)
+            # The writer may have appended records after the sidecar was
+            # written.  Only this short suffix needs to be replayed.
+            source.seek(offset)
+            while True:
+                raw = source.readline()
+                if not raw:
+                    break
+                row = json.loads(raw)
+                account = row.get("account")
+                account_id = row.get("accountId") or (account or {}).get("id")
+                if isinstance(account, dict) and account_id:
+                    accounts[str(account_id)] = dict(account)
+        return accounts, stat.st_size
+    except (OSError, ValueError, TypeError, KeyError, IndexError, json.JSONDecodeError):
+        return None
+
+
+def _paper_account_rows(journals: dict[str, Path], progress=None) -> Iterable[dict[str, Any]]:
+    """Yield the latest paper account snapshot for each account id.
+
+    Prefer the engine-maintained restart index; only fall back to a complete
+    NDJSON replay when that sidecar is absent or fails validation.
+    """
     accounts: dict[str, tuple[str, dict[str, Any]]] = {}
     for source, raw_path in journals.items():
         path = Path(raw_path)
         paths = sorted(path.rglob("*.ndjson")) + sorted(path.rglob("*.ndjson.gz")) if path.is_dir() else [path]
         for item in paths:
+            cached = _cached_accounts(item) if item.suffix == ".ndjson" else None
+            if cached is not None:
+                cached_accounts, bytes_read = cached
+                for account_id, account in cached_accounts.items():
+                    accounts[account_id] = (str(source), account)
+                if progress:
+                    progress(bytes_read, bytes_read, len(accounts), True)
+                continue
             try:
                 opener = gzip.open if item.suffix == ".gz" else open
+                total = item.stat().st_size
+                read_bytes = 0
                 with opener(item, "rt", encoding="utf-8") as handle:
                     for line in handle:
+                        read_bytes += len(line.encode("utf-8"))
                         try:
                             event = json.loads(line)
                         except (TypeError, ValueError):
@@ -92,6 +165,8 @@ def _paper_account_rows(journals: dict[str, Path]) -> Iterable[dict[str, Any]]:
                         account_id = event.get("accountId") or (account or {}).get("id")
                         if isinstance(account, dict) and account_id:
                             accounts[str(account_id)] = (str(source), dict(account))
+                        if progress and (read_bytes == total or read_bytes % (1024 * 1024) < len(line)):
+                            progress(read_bytes, total, len(accounts), False)
             except OSError:
                 continue
     for source, account in accounts.values():
@@ -299,7 +374,21 @@ class StrategyFamilyIndex:
                        "display_name", "paper_source", "paper_status", "max_drawdown", "settled_trades"]
             insert = "INSERT OR REPLACE INTO variants (" + ",".join(columns) + ") VALUES (" + ",".join("?" for _ in columns) + ")"
             if self.paper_mode:
-                rows = _paper_account_rows(self.paper_journals)
+                total_bytes = 0
+                for raw_path in self.paper_journals.values():
+                    path = Path(raw_path)
+                    paths = sorted(path.rglob("*.ndjson")) + sorted(path.rglob("*.ndjson.gz")) if path.is_dir() else [path]
+                    total_bytes += sum((item.stat().st_size for item in paths if item.exists()), 0)
+
+                def progress(bytes_read, file_total, accounts, cached):
+                    with self._lock:
+                        current = self._status
+                        self._status = {**current, "status": "ready" if self.index_path.is_file() else "building",
+                                        "rebuilding": self.index_path.is_file(), "bytesRead": bytes_read,
+                                        "totalBytes": total_bytes or file_total, "accountsSeen": accounts,
+                                        "usingRestartIndex": bool(cached)}
+
+                rows = _paper_account_rows(self.paper_journals, progress=progress)
             else:
                 source = self.source_path
                 opener = lzma.open if source.suffix == ".xz" else gzip.open if source.suffix == ".gz" else open

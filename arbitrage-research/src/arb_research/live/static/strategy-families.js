@@ -68,7 +68,8 @@
       if (!payload.ready) {
         render([], { ...payload, total: 0 });
         const status = payload.index?.status || "building";
-        setStatus(status === "unavailable" ? (payload.index?.error || "没有找到纸上交易账本") : `纸上索引${status === "queued" ? "排队构建" : "正在构建"}… 已处理 ${num(payload.index?.rowsBuilt, 0)} 条`, status);
+        const progress = payload.index?.totalBytes ? ` · ${num(payload.index?.bytesRead / payload.index.totalBytes * 100, 1)}%` : "";
+        setStatus(status === "unavailable" ? (payload.index?.error || "没有找到纸上交易账本") : `纸上索引${status === "queued" ? "排队构建" : "正在构建"}… 已处理 ${num(payload.index?.accountsSeen ?? payload.index?.rowsBuilt, 0)} 个账户${progress}`, status);
         clearTimeout(pollTimer); pollTimer = setTimeout(load, 1200);
         return;
       }
