@@ -7,6 +7,14 @@
   const num = (v, digits = 2) => v == null || Number.isNaN(Number(v)) ? "—" : Number(v).toLocaleString("zh-CN", { maximumFractionDigits: digits });
   const pct = (v) => v == null ? "—" : `${(Number(v) * 100).toFixed(1)}%`;
   const money = (v) => v == null ? "—" : `${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(2)}U`;
+  function sourceLabel(source) {
+    const value = String(source || "");
+    if (value === "inventory") return "原有81条候选";
+    if (value === "legacy") return "原策略";
+    const match = value.match(/^new-methods-\d{8}-d(300|1000)$/);
+    if (match) return `新方法首批 · ${match[1] === "1000" ? "1秒" : "300毫秒"}`;
+    return value || "未标注来源";
+  }
   let page = 1, pageSize = 30, loaded = false, request = 0, detailRequest = 0, pollTimer = null;
 
   function params(extra = {}) {
@@ -43,7 +51,7 @@
     const emptyTitle = building ? "纸上账本索引正在更新" : "没有符合条件的纸上策略族";
     const emptyHint = building ? "只读取纸上交易账本；完成后会自动刷新，不会加载本地回测候选。" : "可放宽最低结算笔数或胜率条件。";
     body.innerHTML = rows.length ? rows.map((row) => `<tr data-family-row="${esc(row.family_id)}">
-      <th scope="row"><button type="button" class="strategy-family-open" data-family="${esc(row.family_id)}" aria-expanded="false"><span class="row-chevron">›</span><span class="family-readable-name">${esc(readable(row))}</span></button><span class="inventory-sub">纸上累计 · ${num(row.variant_count, 0)} 个金额版本</span></th>
+      <th scope="row"><button type="button" class="strategy-family-open" data-family="${esc(row.family_id)}" aria-expanded="false"><span class="row-chevron">›</span><span class="family-readable-name">${esc(readable(row))}</span></button><span class="inventory-sub">纸上累计 · ${num(row.variant_count, 0)} 个金额版本 · 来源：${esc(sourceLabel(row.paper_source))}</span></th>
       <td>${num(row.variant_count, 0)} / ${num(row.core_count, 0)}</td>
       <td>${num(row.passed_count, 0)} / ${num(row.variant_count, 0)}</td>
       <td>${row.trades_min_300 == null ? "—" : `${num(row.trades_min_300, 0)} 笔`}<span class="inventory-sub">族内最低结算笔数</span></td>
@@ -124,8 +132,12 @@
       if (serial !== detailRequest) return;
       if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
       if (!payload.ready) { panel.innerHTML = `<div class="sf-detail-loading">索引仍在构建，请稍后重试。</div>`; return; }
-      panel.innerHTML = `<div class="sf-detail-heading"><div><strong>${esc(payload.variants?.[0]?.display_name || "策略族明细")}</strong><span>${num(payload.total, 0)} 个纸上版本</span></div><button type="button" class="quality-button" data-sf-close>收起</button></div>
-        <div class="table-scroll"><table class="candidate-table sf-detail-table"><thead><tr><th>策略版本</th><th>金额模式</th><th>纸上状态</th><th>已结算</th><th>胜率</th><th>净收益</th><th>最大回撤 / 连亏</th></tr></thead><tbody>${(payload.variants || []).map((row) => `<tr><th scope="row"><span class="family-readable-name">${esc(row.display_name || row.word)}</span><span class="inventory-sub">${esc(row.paper_source || row.ref)} · 内部账户 ${esc(row.variant_id)}</span></th><td>${esc(row.mode || "—")}</td><td>${esc(row.paper_status || "—")}</td><td>${num(row.settled_trades ?? row.n300, 0)} 笔</td><td>${pct(row.winrate300)}</td><td>${money(row.pnl300)}</td><td>${money(row.max_drawdown)} / ${num(row.longest300, 0)} 次</td></tr>`).join("") || '<tr><td colspan="7">没有纸上子项</td></tr>'}</tbody></table></div>`;
+      const source = payload.variants?.[0]?.paper_source || payload.variants?.[0]?.ref;
+      const variants = payload.variants || [];
+      const emptyNote = variants.length && variants.every((row) => Number(row.settled_trades ?? row.n300 ?? 0) === 0)
+        ? `<p class="candidate-note sf-no-trades">该来源下的纸上版本目前尚未成交，所以胜率、收益和回撤显示为“—/0”；这不是明细丢失。</p>` : "";
+      panel.innerHTML = `<div class="sf-detail-heading"><div><strong>${esc(payload.variants?.[0]?.display_name || "策略族明细")}</strong><span>${num(payload.total, 0)} 个纸上版本 · 来源：${esc(sourceLabel(source))}</span></div><button type="button" class="quality-button" data-sf-close>收起</button></div>
+        ${emptyNote}<div class="table-scroll"><table class="candidate-table sf-detail-table"><thead><tr><th>策略版本</th><th>金额模式</th><th>纸上状态</th><th>已结算</th><th>胜率</th><th>净收益</th><th>最大回撤 / 连亏</th></tr></thead><tbody>${variants.map((row) => `<tr><th scope="row"><span class="family-readable-name">${esc(row.display_name || row.word)}</span><span class="inventory-sub">来源：${esc(sourceLabel(row.paper_source || row.ref))} · 内部账户 ${esc(row.variant_id)}</span></th><td>${esc(row.mode || "—")}</td><td>${esc(row.paper_status || "—")}</td><td>${num(row.settled_trades ?? row.n300, 0)} 笔</td><td>${pct(row.winrate300)}</td><td>${money(row.pnl300)}</td><td>${money(row.max_drawdown)} / ${num(row.longest300, 0)} 次</td></tr>`).join("") || '<tr><td colspan="7">没有纸上子项</td></tr>'}</tbody></table></div>`;
     } catch (error) {
       if (serial === detailRequest) panel.innerHTML = `<div class="sf-detail-error">详情读取失败：${esc(error.message || error)}</div>`;
     }

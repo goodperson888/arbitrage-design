@@ -66,6 +66,7 @@
 .sf-detail-heading span { color: var(--color-secondary-text); font-size: 12px; }
 .sf-detail-loading, .sf-detail-error { padding: 16px 4px; color: var(--color-secondary-text); }
 .sf-detail-error { color: var(--color-danger); }
+.sf-no-trades { margin: 0 0 12px; padding: 10px 12px; border-left: 3px solid var(--color-warning); background: color-mix(in srgb, var(--color-warning) 8%, transparent); }
 .sf-detail-table { min-width: 820px; }
 @media (max-width: 600px) { .sf-detail-inline { padding-left: 14px; } }
 .chart-legend { display: flex; flex-wrap: wrap; gap: 20px; font-size: 13px; }

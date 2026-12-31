@@ -481,6 +481,7 @@ class StrategyFamilyIndex:
             pages = max(1, (total + size - 1) // size)
             current = min(pages, max(1, int(page)))
             rows = db.execute(f"""SELECT {group_col} AS family_id, min(display_name) AS family_label,
+                       min(paper_source) AS paper_source,
                        count(*) AS variant_count, count(DISTINCT core_id) AS core_count,
                        min(minutes) AS min_minutes, max(minutes) AS max_minutes,
                        max(pnl300) AS pnl_best_300, max(pnl1s) AS pnl_best_1s,
