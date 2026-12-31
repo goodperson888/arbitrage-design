@@ -11,6 +11,9 @@ VENUE = {'fok_not_filled': '平台明确拒绝：FOK 未整单成交',
          'post_only_mode': '平台暂时只允许挂单和撤单', 'market_not_ready': '平台市场未就绪',
          'invalid_nonce': '平台拒绝：序号无效', 'invalid_expiration': '平台拒绝：过期时间无效',
          'post_only_would_cross': '平台拒绝：仅挂单将立即成交', 'fak_not_filled': '平台拒绝：FAK 未成交'}
+RISK_REASONS = ('可用余额尚未核对或已过期', '自动分档等待重新核对', '超过实例可分配资金', '全局分配资金投影',
+                '单笔预算投影', '总风险敞口投影', 'UTC当日净亏损投影', '已实现高点回撤投影')
+MAX_REASONS = 32  # v0.3.4 can project 22 distinct labels from up to 16 checks.
 REASONS = ('盘口超过2秒', '盘口陈旧', '盘口缺失', '限价内完整预算深度不足', '盘口余量不足', '深度不足',
            '最新卖一为空或超出策略允许价格区间', '卖一超出上限', '卖一低于下限', '信号过期或已换场',
            '签名前后费用、tick或最小订单份额改变', '预热市场参数冲突', '公开参数重查失败',
@@ -20,7 +23,7 @@ REASONS = ('盘口超过2秒', '盘口陈旧', '盘口缺失', '限价内完整�
            '校时未就绪、已过期或不确定度过大', '应用时间基准已更新', '两路公开校时请求同时超时',
            '等待CLOB实时最小订单份额', '原策略限价低于最小tick', 'FOK取整后金额/份额无法保持价格保护',
            'SDK实际签名金额/份额与本地FOK精度预检不一致', '手续费预留不足以保留签名本金',
-           '已核对可用资金或授权额度不足', 'FOK编码份额低于CLOB最小份额')
+           '已核对可用资金或授权额度不足', 'FOK编码份额低于CLOB最小份额', *RISK_REASONS)
 GROUPS = ('强顺势', '弱顺势', '横盘', '弱逆势', '强逆势', '短期反转', '缺测')
 MOVES = ('缺测', '区间外', '低位上穿', '高位回落', '横盘', '小幅上涨', '小幅回落', '中幅上涨', '中幅回落', '大幅上涨', '大幅回落')
 ORDER_TYPES = ('FOK', 'FAK', 'GTC', 'GTD', 'IOC')
@@ -45,7 +48,13 @@ def reasons(values):
                 matches.append('FOK编码份额低于CLOB最小份额')
             elif label := next((label for label in REASONS if label in value), None):
                 matches.append(label)
-    return list(dict.fromkeys(matches))[:5]
+    return list(dict.fromkeys(matches))[:MAX_REASONS]
+
+
+def event_reasons(details):
+    items = details.get('reasons')
+    return reasons([details.get('reason'), details.get('message'),
+                    *(items[:MAX_REASONS] if isinstance(items, list) else [])])
 
 
 def _numeric(v):

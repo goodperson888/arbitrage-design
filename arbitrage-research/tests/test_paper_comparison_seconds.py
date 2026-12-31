@@ -283,3 +283,45 @@ def test_conflicting_probe_time_is_not_spliced_onto_a_snapshot(tmp_path):
     p = at_center(tmp_path, raw)['paper']
     assert p['stage']['probeAtUs'] == PAPER+1 and '不可视为同时' in p['conflict']
     assert 'probeAllowed' not in p['inferred']
+
+
+def test_034_local_event_and_observation_fill_only_missing_codes_in_diagnostics(tmp_path):
+    path, *_ = sources(tmp_path)
+    with sqlite3.connect(path) as db:
+        body = json.loads(db.execute("SELECT body FROM events WHERE at_us=? AND kind='ENTRY_CHECK'", (LIVE,)).fetchone()[0])
+        t = body['decisionTrace']
+        t.update(reasonCode='clock', reasonLabel='DO_NOT_COPY')
+        db.execute("UPDATE events SET body=? WHERE at_us=? AND kind='ENTRY_CHECK'", (json.dumps(body),LIVE))
+        t.pop('reasonCode')
+        t.update(recoveryStage='orders', recoveryLabel='DO_NOT_COPY')
+        db.execute('CREATE TABLE IF NOT EXISTS observations(at_us INTEGER PRIMARY KEY, body BLOB)')
+        db.execute('INSERT INTO observations(at_us,body) VALUES(?,?)', (LIVE,zlib.compress(json.dumps(body).encode())))
+    before = path.read_bytes()
+    diagnostic = result(tmp_path)
+    t, = diagnostic['decisionWindow']['seconds'][3]['live']
+    assert t['reasonCode'] == 'clock' and t['reasonLabel'] == '等待可靠校时'
+    assert t['recoveryStage'] == 'orders' and t['recoveryLabel'] == '等待未决订单或意图核对'
+    assert before == path.read_bytes()
+
+
+def test_paper_v036_optional_evidence_exports_with_missing_fields_explicitly():
+    from arb_research.live.reconciliation.diagnostic_export import _fields
+    value = {
+        'comparisonContext': {
+            'policyVersion': 2, 'allowDifferentRuntimeConfig': True,
+            'runtime': {'mode': 'paper', 'sizing': 'martin11', 'budget': '2', 'cap': '.50'},
+            'evidence': {'mode': 'candidate_window', 'windowBeforeUs': 3_000_000,
+                         'windowAfterUs': 3_000_001, 'present': ['decision', 'book'],
+                         'missing': ['contentHash'], 'networkRequestsAdded': False},
+        },
+        'bookSummary': {'state': 'stale', 'freshnessSource': 'market_stream',
+                        'sourceUs': LIVE - 3_000_000, 'receivedUs': LIVE - 1000,
+                        'bestAsk': '.31', 'availableShares': '2', 'cap': '.50'},
+        'wouldSend': False, 'blockReason': '盘口超过2秒',
+        'riskReasons': ['盘口超过2秒'],
+    }
+    clean = _fields(value)
+    assert clean['comparisonContext']['policyVersion'] == 2
+    assert clean['bookSummary']['state'] == 'stale'
+    assert clean['wouldSend'] is False
+    assert clean['blockReason'] == '盘口超过2秒'

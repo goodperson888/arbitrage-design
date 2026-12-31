@@ -12,6 +12,7 @@ from ..execution_telemetry.storage import encoded
 from .entry_stages import merge_stage, summarize
 
 SECOND = 1_000_000
+MARKET_ROUND = 300 * SECOND
 BEIJING = timezone(timedelta(hours=8))
 GROUPS = {
     'clock': ('校时', '时钟'), 'system': ('断档', '错过', '调度', '模块异常', '断开'),
@@ -153,12 +154,20 @@ class EntryTrace:
                     detail.setdefault('localAheadMs', context['localAheadMs'])
             if evidence:
                 for name in ('depthAtCapShares', 'sourceAgeMs', 'receivedAgeMs', 'actualDelayMs', 'priceCap',
-                             'schedulerLatenessMs', 'plannedDelayMs', 'loopSample'):
+                             'schedulerLatenessMs', 'plannedDelayMs', 'loopSample', 'comparisonContext',
+                             'reasonEvidence', 'decisionTrace', 'bookSummary', 'riskReasons', 'wouldSend',
+                             'blockReason', 'contentHash', 'sourceHash', 'configHash', 'amountMode',
+                             'initialCapital'):
                     if evidence.get(name) is not None:
                         detail[name] = evidence[name]
                 offset = (evidence.get('timeSync') or {}).get('localAheadMs')
                 if offset is not None:
                     detail['localAheadMs'] = offset
+            candidate_keys = ('comparisonContext', 'decisionTrace', 'bookSummary', 'reasonEvidence',
+                              'riskReasons', 'wouldSend', 'blockReason')
+            candidate = {key: detail[key] for key in candidate_keys if key in detail}
+            if candidate:
+                detail['candidateEvidence'] = candidate
         self.dirty = True
 
 
@@ -201,7 +210,10 @@ def _read_day(db, source, account, start, end):
     sql = '''SELECT body FROM attempts WHERE source=? AND account=? AND at_us>=? AND at_us<?
              AND mode='paper' ORDER BY at_us'''
     fields = ('decisionUs', 'atUs', 'side', 'budget', 'step', 'cap', 'referenceAsk',
-              'status', 'reason', 'vwap', 'actualDelayMs', 'cost', 'clockSynced', 'move1', 'move3', 'move5')
+              'status', 'reason', 'vwap', 'actualDelayMs', 'cost', 'clockSynced', 'move1', 'move3', 'move5',
+              'comparisonContext', 'reasonEvidence', 'decisionTrace', 'bookSummary', 'riskReasons',
+              'wouldSend', 'blockReason', 'contentHash', 'sourceHash', 'configHash', 'amountMode',
+              'initialCapital')
     for body, in db.execute(sql, (source, account, start, end)):
         a = json.loads(body)
         market = a['marketId']
@@ -214,6 +226,148 @@ def _read_day(db, source, account, start, end):
     return rows.values()
 
 
+
+def _filled(item):
+    return bool(item.get('filled')) or any(a.get('status') == 'filled' for a in item.get('attempts', ()))
+
+
+def _text_bucket(text):
+    """Classify an already-recorded reason without inventing a missing cause."""
+    text = str(text or '')
+    if any(word in text for word in ('盘口', '卖一', '深度', '限价', '报价', '买不到')):
+        return 'book'
+    if any(word in text for word in ('余额', '资金', '持仓', '官方结果', '结算', '上一笔')):
+        return 'account'
+    if any(word in text for word in ('K线', '指标', 'Spot', '校时', '时钟', '断档', '缺失', '陈旧', '数据')):
+        return 'feed'
+    if any(word in text for word in ('ATR', 'EMA', '方向', '信号', '形态', '阈值', '条件')):
+        return 'strategy'
+    if any(word in text for word in ('调度', '执行')):
+        return 'execution'
+    return 'unknown'
+
+
+def _skip_cause(item):
+    """Return (bucket, evidence, short_reason) for a known non-fill market.
+
+    This is deliberately conservative: only a saved attempt or a saved stage
+    check is considered direct evidence. A market absent from the index is
+    handled by _continuity as missing evidence, never as a book rejection.
+    """
+    attempts = item.get('attempts') or ()
+    if attempts:
+        reason = next((a.get('reason') for a in reversed(attempts) if a.get('reason')), None)
+        bucket = _text_bucket(reason)
+        return bucket, 'direct', reason or '已有下单尝试但结果不完整'
+    stages = item.get('stages') or {}
+    probe_blocks = stages.get('probeBlocks') or {}
+    if probe_blocks:
+        reason, count = max(probe_blocks.items(), key=lambda pair: pair[1])
+        return 'book', 'direct', f'{reason}（{count}秒）'
+    direction_blocks = stages.get('directionBlocks') or {}
+    if direction_blocks:
+        reason, count = max(direction_blocks.items(), key=lambda pair: pair[1])
+        return 'strategy', 'direct', f'{reason}（{count}秒）'
+    directions = stages.get('directions') or {}
+    if sum(int(v or 0) for v in directions.values()):
+        return 'unknown', 'incomplete', '方向曾达标，但没有首个1U有效机会证据'
+    checks = item.get('checks') or {}
+    if checks:
+        _, (at, reason, _side) = min(checks.items(), key=lambda pair: pair[1][0])
+        return _text_bucket(reason), 'historical', reason or '仅有历史检查代表'
+    if item.get('firstUs'):
+        return 'unknown', 'incomplete', '已有机会时间，但没有下单或阶段拒绝证据'
+    return 'unknown', 'missing', '没有足够证据判定跳过原因'
+
+
+def _continuity(items):
+    """Build a cheap, read-only continuity report from the already loaded rows.
+
+    It intentionally analyzes only the interval between known fills. It does
+    not turn absent rows into no-fills and does not alter the paper ledger.
+    """
+    ordered = sorted(items, key=lambda item: int(item.get('startUs') or 0))
+    fills = [item for item in ordered if _filled(item)]
+    causes = {key: 0 for key in ('book', 'strategy', 'account', 'feed', 'execution', 'unknown')}
+    evidence = {key: 0 for key in ('direct', 'historical', 'incomplete', 'missing')}
+    reason_counts = {}
+    known_skipped = 0
+    missing_slots = 0
+    adjacent_pairs = 0
+    gapped_pairs = 0
+    longest_run = 1 if fills else 0
+    current_run = 1 if fills else 0
+    carried_after_gap = 0
+    gap_pairs = []
+    previous_fill = None
+    for item in fills:
+        if previous_fill is None:
+            item['fillGapMarkets'] = None
+            item['fillContinuity'] = '首笔成交'
+            previous_fill = item
+            continue
+        delta = int(item['startUs']) - int(previous_fill['startUs'])
+        aligned = delta >= 0 and delta % MARKET_ROUND == 0
+        slots = delta // MARKET_ROUND if aligned else None
+        gap = max(0, slots - 1) if slots is not None else None
+        if gap == 0:
+            adjacent_pairs += 1
+            current_run += 1
+            longest_run = max(longest_run, current_run)
+            item['fillContinuity'] = '与上一成交相邻'
+        else:
+            gapped_pairs += 1
+            current_run = 1
+            if gap is not None:
+                known_between = [candidate for candidate in ordered
+                                 if int(previous_fill['startUs']) < int(candidate.get('startUs') or 0)
+                                 < int(item['startUs'])]
+                known_skipped += len(known_between)
+                missing = max(0, gap - len(known_between))
+                missing_slots += missing
+                pair = dict(fromUs=previous_fill['startUs'], toUs=item['startUs'],
+                            skippedMarkets=gap, knownSkipped=len(known_between),
+                            missingEvidence=missing)
+                gap_pairs.append(pair)
+                item['fillContinuity'] = (f'跨{gap}场后成交（有记录{len(known_between)}场，'
+                                          f'缺少该账户证据{missing}场）')
+            else:
+                item['fillContinuity'] = '跨场后成交（市场间隔无法按5分钟对齐）'
+            if item.get('step', 0) not in (None, 0):
+                carried_after_gap += 1
+        item['fillGapMarkets'] = gap
+        previous_fill = item
+    for pair in gap_pairs:
+        between = [candidate for candidate in ordered
+                   if pair['fromUs'] < int(candidate.get('startUs') or 0) < pair['toUs']]
+        for candidate in between:
+            bucket, kind, reason = _skip_cause(candidate)
+            causes[bucket] += 1
+            evidence[kind] += 1
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        if pair['missingEvidence']:
+            causes['unknown'] += pair['missingEvidence']
+            evidence['missing'] += pair['missingEvidence']
+            reason_counts['没有该账户的场次记录'] = reason_counts.get('没有该账户的场次记录', 0) + pair['missingEvidence']
+    if not fills:
+        note = '所选时段没有已成交场次，无法判断连续成交；未记录场次不等于未成交。'
+    elif len(fills) < 2:
+        note = '只有1场已成交，暂时没有可比较的相邻或跳场关系。'
+    else:
+        note = '连续成交只按相邻5分钟市场计算；跳过原因仅统计已有证据，缺记录不会归因于盘口。'
+    return dict(version=1, scope='known_fills_interval', knownMarkets=len(ordered),
+                filledMarkets=len(fills), signalMarkets=sum(bool(item.get('firstUs') or item.get('signal')
+                                       or any(int(v or 0) for v in (item.get('stages') or {}).get('directions', {}).values()))
+                               for item in ordered),
+                adjacentFillPairs=adjacent_pairs, gappedFillPairs=gapped_pairs,
+                longestConsecutiveRun=longest_run, skippedMarkets=known_skipped + missing_slots,
+                knownSkippedMarkets=known_skipped, missingEvidenceMarkets=missing_slots,
+                carriedLevelAfterGap=carried_after_gap, causes=causes, evidence=evidence,
+                reasonCounts=dict(sorted(reason_counts.items(), key=lambda pair: (-pair[1], pair[0]))[:8]),
+                gapPairs=gap_pairs[:24], partial=bool(missing_slots or any(not item.get('stages') for item in ordered)),
+                note=note)
+
+
 def _finish(item, now, winner):
     attempts = item['attempts']
     final = next((a for a in attempts if a['status'] == 'filled'), attempts[-1] if attempts else None)
@@ -221,7 +375,19 @@ def _finish(item, now, winner):
         for name in ('side', 'budget', 'step'):
             item[name] = final.get(name, item.get(name))
     checks = item['checks']
-    item['signal'] = item.pop('details').get('signal')
+    details = item.pop('details')
+    item['signal'] = details.get('signal')
+    candidate = details.get('candidateEvidence')
+    if candidate:
+        item['candidateEvidence'] = candidate
+        # Keep the older flat fields available to callers that already render
+        # attempts, while the grouped object is the compatibility contract.
+        for key in ('comparisonContext', 'decisionTrace', 'bookSummary', 'reasonEvidence',
+                    'riskReasons', 'wouldSend', 'blockReason'):
+            if key in candidate:
+                item[key] = candidate[key]
+    elif details:
+        item['candidateEvidenceMissing'] = ['candidateEvidence']
     stage = item.pop('_stage', None)
     if stage:
         # Minute checkpoints can lag the running worker. Don't call unsaved
@@ -309,10 +475,12 @@ def query_entries(path, *, source, account, date='', minute='', status='recent',
         db.execute('BEGIN')
         now = time.time_ns() // 1000
         items = []
+        all_items = []
         counts = result['counts']
         for item in _read_day(db, source, account, start, end):
             label = db.execute('SELECT winner FROM labels WHERE market=?', (item['marketId'],)).fetchone()
             _finish(item, now, label[0] if label else None)
+            all_items.append(item)
             state = item['status']
             bucket = 'unfilled' if state in ('rejected', 'no_fill', 'blocked') else state
             counts[bucket] = counts.get(bucket, 0) + 1
@@ -330,6 +498,7 @@ def query_entries(path, *, source, account, date='', minute='', status='recent',
             if status not in ('all', 'recent', bucket):
                 continue
             items.append(item)
+        result['continuity'] = _continuity(all_items)
         items.sort(key=lambda i: i['startUs'], reverse=True)
         pages = max(1, (len(items)+19)//20)
         page = min(page, pages)

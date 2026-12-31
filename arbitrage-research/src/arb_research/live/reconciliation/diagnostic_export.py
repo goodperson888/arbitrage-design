@@ -9,10 +9,11 @@ import zlib
 
 from .decision_window import DIRECTION_REASONS, inventory_spec, plan, window
 from .paper_seconds import Samples
-from .order_evidence import LOCAL, MOVES, REASONS, safe_details
+from .order_evidence import LOCAL, MAX_REASONS, MOVES, REASONS, safe_details
 from .history import DecisionHistory, diagnostics_path
 from .matcher import DETAIL_LABELS, LABELS
 from .replay import PHASES, ROUND, SECOND, SIDES, paper_slot
+from .trace_evidence import TRACE_CODES, describe
 from .sources import MAX_BODY, ScanLimit, _decode, resolve_v2_path
 
 
@@ -26,12 +27,17 @@ _BLOCKS = ('盘口缺失', '盘口时间戳缺失', '盘口来源超过2秒', '�
            '等待同向真实翻转交集', '盘口陈旧', '盘口超过2秒', *DIRECTION_REASONS)
 _ENUMS = dict(status=_STATUS, statusDetail=tuple(DETAIL_LABELS), side=SIDES, sizing=('fixed', 'martin11'),
               mode=('live', 'paper'), stage=(*PHASES, 'pre_sign', 'pre_send', 'prepare', 'unknown'),
-              rejectStage=tuple(LOCAL), rejectOrigin=('local', 'venue', 'unknown', 'conflict'),
+              rejectStage=(*LOCAL, 'RISK_REJECTED'), rejectOrigin=('local', 'venue', 'unknown', 'conflict'),
               move1=MOVES, move3=MOVES, move5=MOVES,
               state=_STATES, source=('inventory', 'legacy', 't121-v1'),
               freshnessSource=('market_stream', 'clob_rest_snapshot', 'missing'),
               amountMode=('principal', 'budget', 'total', 'fee_inclusive'),
-              confidence=('candidate', 'decision_id', 'unmatched', 'ambiguous'), reason=(*_BLOCKS, *REASONS))
+              confidence=('candidate', 'decision_id', 'unmatched', 'ambiguous'), reason=(*_BLOCKS, *REASONS), **TRACE_CODES)
+_HASH = re.compile(r'[0-9a-f]{64}\Z')
+_OPTIONAL_STRINGS = {'mode', 'side', 'stage', 'sizing', 'amountMode', 'state', 'freshnessSource',
+                     'strategyId', 'definitionHash', 'sourceHash', 'contentHash', 'configHash',
+                     'blockReason', 'reason', 'source'}
+
 _BOOLS = ('executionComparable', 'accountComparable', 'settledComparable', 'probeAllowed',
           'probeQuotePassed', 'synced', 'clockSynced', 'fok', 'secondsOnly',
           'decisionDerived', 'quantityDerived', 'oppositeOrder')
@@ -49,21 +55,69 @@ def _numeric(value):
             (isinstance(value, str) and re.fullmatch(r'-?(?:[0-9]{1,16}(?:\.[0-9]{1,32})?|\.[0-9]{1,32})', value)))
 
 
+def _optional_mapping(value, depth=0):
+    """Project v0.3.6 optional evidence without allowing arbitrary source text."""
+    if not isinstance(value, dict) or depth > 3:
+        return {}
+    result = {}
+    for key, item in list(value.items())[:32]:
+        if not isinstance(key, str) or len(key) > 64:
+            continue
+        if isinstance(item, dict):
+            child = _optional_mapping(item, depth + 1)
+            if child:
+                result[key] = child
+        elif isinstance(item, list):
+            if key in ('riskReasons', 'missing', 'present'):
+                values = [v for v in item[:16] if isinstance(v, str) and len(v) <= 180]
+                if values:
+                    result[key] = values
+        elif type(item) in (bool, int, float) or _numeric(item):
+            result[key] = item
+        elif key in _OPTIONAL_STRINGS and isinstance(item, str) and len(item) <= 180:
+            if key.endswith('Hash') and not _HASH.fullmatch(item):
+                continue
+            if key == 'blockReason' and item not in (*_BLOCKS, *REASONS):
+                continue
+            result[key] = item
+    return result
+
+
 def _fields(obj):
     if not isinstance(obj, dict):
         return {}
     result = {k: obj[k] for k in _NUMBERS if k in obj and _numeric(obj[k])}
     result.update({k: obj[k] for k in _BOOLS if type(obj.get(k)) is bool})
     result.update({k: obj[k] for k, choices in _ENUMS.items() if obj.get(k) in choices})
-    for key in ('book', 'decisionBook', 'executionBook'):
+    for key in ('book', 'decisionBook', 'executionBook', 'bookSummary', 'comparisonContext',
+                'reasonEvidence', 'decisionTrace'):
         if isinstance(obj.get(key), dict):
-            book = obj[key]
-            # Book scalars only: exclude token, hash, and free text even in older formats.
-            result[key] = _fields({k: book[k] for k in (*_NUMBERS, 'state', 'freshnessSource') if k in book})
-            levels = book.get('levels')
-            if isinstance(levels, list):
-                result[key]['levels'] = [v for v in levels[:32] if isinstance(v, list) and len(v) == 2
-                                         and all(_numeric(x) for x in v)]
+            result[key] = _optional_mapping(obj[key])
+            if key in ('book', 'decisionBook', 'executionBook', 'bookSummary'):
+                levels = obj[key].get('levels')
+                if isinstance(levels, list):
+                    result[key]['levels'] = [v for v in levels[:32] if isinstance(v, list) and len(v) == 2
+                                             and all(_numeric(x) for x in v)]
+    for key in ('riskReasons',):
+        if isinstance(obj.get(key), list):
+            result[key] = [v for v in obj[key][:16] if isinstance(v, str) and len(v) <= 180 and
+                           (v in (*_BLOCKS, *REASONS))]
+    for key in ('wouldSend',):
+        if type(obj.get(key)) is bool:
+            result[key] = obj[key]
+    if isinstance(obj.get('blockReason'), str) and obj['blockReason'] in (*_BLOCKS, *REASONS):
+        result['blockReason'] = obj['blockReason']
+    for key in ('definitionHash', 'sourceHash', 'contentHash', 'configHash'):
+        if isinstance(obj.get(key), str) and _HASH.fullmatch(obj[key]):
+            result[key] = obj[key]
+    return result
+
+
+def _block(block):
+    result = _fields(block)
+    reasons = block.get('reasons')
+    if isinstance(reasons, list):
+        result['reasons'] = [r for r in reasons[:MAX_REASONS] if r in REASONS]
     return result
 
 
@@ -75,8 +129,11 @@ def _comparison(row):
         result['strategyId'] = row['strategyId']
     if re.fullmatch(r'(?:btc|eth|sol|xrp)-updown-5m-[0-9]{10}', row.get('slug', '')):
         result['slug'] = row['slug']
-    for key in ('paper', 'live', 'blocking', 'match'):
+    for key in ('paper', 'live', 'match'):
         result[key] = _fields(row[key]) if row.get(key) else None
+    result['blocking'] = _block(row['blocking']) if row.get('blocking') else None
+    if row.get('priorLocalBlock'):
+        result['priorLocalBlock'] = _block(row['priorLocalBlock'])
     result['delta'] = {k:v for k,v in row.get('delta',{}).items()
                        if k in ('decisionMs','executionMs','vwap','quantity','fee','cost','pnl') and _numeric(v)}
     if row.get('paperIssues'):
@@ -163,7 +220,11 @@ def _read(path, targets):
                     marker = at, trace['stage'], trace.get('side')
                     if len(traces[key]) >= 900 and marker not in traces[key]:
                         raise ScanLimit('单场记录过多，无法导出')
-                    traces[key].setdefault(marker, _fields(trace))
+                    saved = traces[key].setdefault(marker, _fields(trace))
+                    for field in TRACE_CODES:
+                        if field in trace:
+                            if saved.setdefault(field, trace[field]) != trace[field]:
+                                history.groups[(*key, 'live')]['conflict'] = True
                 except ScanLimit:
                     raise
                 except (ValueError, KeyError, TypeError, AttributeError, RecursionError, zlib.error):
@@ -217,6 +278,7 @@ def build(path, directory, selected, instances, *, evidence=None, paper_lookup=N
     records, size = [], 0
     for n, (row, key) in enumerate(zip(selected, keys), 1):
         diagnostics = []
+        comparison = _comparison(row)
         boundary = '场次、规则或身份不唯一，不自动归属'
         if key:
             slot = groups.get((*key, 'live'), {})
@@ -229,8 +291,9 @@ def build(path, directory, selected, instances, *, evidence=None, paper_lookup=N
                 anchor = anchor or (row.get('live') or {}).get('decisionUs')
                 timeline, same = _timeline(traces[key], anchor)
                 samples = slot.get('samples', 0)
-                paired = window(row, raw, specs[key[0]], paper_samples, traces[key], _fields, _BLOCKS)
-                diagnostics.append(dict(paper=paper, anchorUs=anchor, traceTimeline=timeline, decisionWindow=paired,
+                blocks = [comparison[k] for k in ('priorLocalBlock', 'blocking') if comparison.get(k)]
+                paired = window(row, raw, specs[key[0]], paper_samples, traces[key], _fields, _BLOCKS, blocks=blocks)
+                diagnostics.append(dict(paper=paper, anchorUs=anchor, traceTimeline=[describe(t) for t in timeline], decisionWindow=paired,
                     sameSecondSaved=same, observationSeconds=samples.bit_count(),
                     observationHoles=(samples.bit_length() - (samples & -samples).bit_length() + 1 - samples.bit_count()) if samples else None,
                     phases={k: v.bit_count() for k, v in slot.get('phases', {}).items() if k in PHASES},
@@ -242,7 +305,7 @@ def build(path, directory, selected, instances, *, evidence=None, paper_lookup=N
                     boundary = '纸上阶段记录可用' if paper else '纸上阶段证据缺失或无法核对'
                 boundary += '；' + (
                     '原时间线锚点同秒有实盘记录' if same else '原时间线锚点未取得实盘同秒证据，不代表未触发')
-        record = dict(number=n, comparison=_comparison(row), diagnostics=diagnostics, evidenceBoundary=boundary)
+        record = dict(number=n, comparison=comparison, diagnostics=diagnostics, evidenceBoundary=boundary)
         size += len(json.dumps(record, ensure_ascii=False).encode())
         if size > 12 * 1024 * 1024:
             raise ValueError('文件过大，请缩小日期范围')

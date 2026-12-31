@@ -48,6 +48,7 @@ class VenueExecution:
         if self.new_methods:
             kwargs['execution_delay_ms'] = execution_delay_ms
         super().__init__(*args, **kwargs)
+        self.amount_mode = 'principal' if self.principal_mode else 'budget'
 
     def tick(self, market, books, feed, data, labels, now):
         with self.lock:

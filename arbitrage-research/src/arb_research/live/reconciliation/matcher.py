@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 
-from .order_evidence import LOCAL, VENUE, project, reasons as safe_reasons
+from .order_evidence import LOCAL, VENUE, event_reasons, project
 
 
 LABELS = dict(matched="已配对", paper_only="仅纸上记录", live_only="仅实盘记录", ambiguous="多条证据，无法唯一配对",
@@ -106,7 +106,13 @@ def paper_records(sources):
             if m["startUs"] is not None or m["conditionId"]:
                 item["market"].update({k: v for k, v in m.items() if v not in (None, "")})
             if item["initialCapital"] is None:
-                item["initialCapital"] = numeric(event.get("_initialCapital"))
+                item["initialCapital"] = numeric(event.get("initialCapital", event.get("_initialCapital")))
+            for name in ('amountMode', 'cap', 'contentHash', 'configHash', 'comparisonContext',
+                         'reasonEvidence', 'decisionTrace', 'bookSummary', 'riskReasons',
+                         'wouldSend', 'blockReason'):
+                value = event.get(name) or evidence.get(name)
+                if value is not None:
+                    item[name] = value
             decision = stamp(pending.get("decisionUs") or evidence.get("decisionUs"))
             if decision is not None:
                 item["_decisions"].add(decision)
@@ -235,8 +241,9 @@ def live_records(snapshot):
                     if key in detail.get('audit', {}):
                         audit.setdefault(key, detail['audit'][key])
                 audit.update(rejectStage=event['type'], rejectedUs=stamp(event.get('atUs')))
-                if detail.get('reasons'):
-                    audit.setdefault('rejectionReason', next(iter(safe_reasons(detail['reasons'])), None))
+                if labels := event_reasons(detail):
+                    audit.setdefault('rejectionReason', labels[0])
+                    audit['_blockReasons'] = labels
         order_type = audit.get('orderType')
         record = dict(instance, market=m, side=str(order.get("side") or "").upper(), orderId=str(order_id),
             remoteId=order.get("remoteId"), budget=numeric(evidence.get("budget", order.get("budget"))),
@@ -292,13 +299,15 @@ def live_records(snapshot):
             continue
         stage, code = record.get('rejectStage'), record.get('rejectionCode')
         risk = block and block['side'] == record['side'] and _same_market(block['market'], record['market'])
-        sent = any(record.get(k) is not None for k in ('submittedUs', 'transportCallStartedUs', 'acknowledgedUs'))
+        sent = any(record.get(k) is not None for k in ('submittedUs', 'transportCallStartedUs',
+                   'transportReturnedUs', 'acknowledgedUs', 'confirmedUs', 'executionUs'))
         if (record['_ambiguous'] or record.get('quantity') or (stage or risk) and (code or sent or record.get('remoteId'))
                 or code == 'fok_not_filled' and (record.get('typeConflict') or record.get('fok') is False)):
             record['rejectOrigin'] = 'conflict'
         elif stage in LOCAL:
             record['rejectOrigin'] = 'local'
             record['blocking'] = dict(stage=LOCAL[stage], rejectStage=stage, atUs=record.get('rejectedUs'),
+                                      reasons=record.get('_blockReasons', []),
                                       reason=record.get('rejectionReason') or '未记录可公开原因')
         elif risk:
             record.update(blocking=block, rejectOrigin='local')
@@ -327,7 +336,7 @@ def _rejections(snapshot):
             if nested_id and nested_id != decision_id:
                 continue
             attempts[key].append(pending)
-        elif event.get("type") == "RISK_REJECTED":
+        elif event.get("type") == "RISK_REJECTED" and details.get('mode', 'live') == 'live':
             rejected[key].append(dict(details, atUs=event.get('atUs')))
     result = []
     for key, values in rejected.items():
@@ -345,9 +354,9 @@ def _rejections(snapshot):
                           ('rejectStage', 'blockingStage', 'stage', 'phase', 'rejectionStage') if rejection.get(name)), '')
         stage = LOCAL.get(str(raw_stage), {'pre_sign': 'pre_sign', 'prepare': 'prepare', 'pre_send': 'pre_send',
                                            'preflight': 'pre_send'}.get(str(raw_stage), 'risk'))
-        reasons = safe_reasons([rejection.get('reason'), rejection.get('message'), *(rejection.get('reasons') or [])])
+        reasons = event_reasons(rejection)
         reason = reasons[0] if reasons else '未记录可公开原因'
-        result.append(dict(instanceId=key[0], decisionId=key[1], market=m, side=side,
+        result.append(dict(instanceId=key[0], decisionId=key[1], market=m, side=side, rejectStage='RISK_REJECTED',
                            reasons=reasons, reason=reason, stage=stage,
                            atUs=rejection.get('atUs')))
     return result
@@ -364,7 +373,9 @@ def _public_record(record):
         return None
     extra = ("rejectStage", "rejectionCode", "rejectOrigin", "rejectionReason", "rejectedUs", "typeConflict",
             "localDepth", "sendLiquidity", "rejectionDepth", "decisionBook", "submissionBook", "entryMotion",
-            "executionTiming", "metadataReview", "transportCallStartedUs", "transportReturnedUs", "dueUs", "amountMode", "cap")
+            "executionTiming", "metadataReview", "transportCallStartedUs", "transportReturnedUs", "dueUs", "amountMode", "cap",
+            "contentHash", "sourceHash", "configHash", "comparisonContext", "reasonEvidence", "decisionTrace",
+            "bookSummary", "riskReasons", "wouldSend", "blockReason")
     keys = ("status", "orderId", "remoteId", "decisionUs", "executionUs", "submittedUs", "acknowledgedUs", "confirmedUs", "rawStatus", "orderType", "fok", "budget", "step", "initialCapital", "quantity", "vwap", "fee", "cost", "pnl")
     return dict(recordId=_id(record.get("source"), record.get("paperAccountId"), record.get("fingerprint"),
                            record.get("instanceId"), record.get("orderId"), record["market"], record["side"]),
@@ -482,6 +493,33 @@ def _row(paper, live, *, status=None, instances=None, blocking=None):
                    blockingReason=blocking.get("reason") if blocking else None), notes=notes)
 
 
+def _separate_unsent(first, later, orders):
+    """Only a proven local veto can step aside for a subsequent T121 order.
+
+    The export does not prove that the recheck option was enabled. Keep two
+    distinct records and never infer a causal link, retry or platform receipt.
+    """
+    if (first['source'] != 't121-v1' or first['instanceId'] != later['instanceId']
+            or first['_ambiguous'] or later['_ambiguous'] or not _same_market(first['market'], later['market'])
+            or first.get('rejectOrigin') != 'local' or first.get('rejectStage') not in ('SIGN_GATE_REJECTED', 'SEND_GATE_REJECTED')
+            or later.get('rejectOrigin') in ('local', 'conflict') or later.get('rejectStage') in LOCAL):
+        return False
+    if not (later.get('submittedUs') or later.get('transportCallStartedUs') or later.get('acknowledgedUs')
+            or later.get('rejectOrigin') == 'venue' or later['status'] in ('filled', 'partial_filled', 'settled')):
+        return False
+    a, b = [orders[r['orderId']] for r in (first, later)]
+    ea, eb = a.get('comparisonEvidence') or {}, b.get('comparisonEvidence') or {}
+    da, db = a.get('decisionId') or ea.get('decisionId'), b.get('decisionId') or eb.get('decisionId')
+    at, then = stamp(ea.get('decisionUs')), stamp(eb.get('decisionUs'))
+    if not at or not then or at >= then or (da and da == db):
+        return False
+    if first.get('rejectedUs') and not at <= first['rejectedUs'] <= then:
+        return False
+    return all(x is None or y is None or x == y for x, y in (
+        (ea.get('configHash'), eb.get('configHash')), (first['step'], later['step']),
+        (number(first['budget']), number(later['budget']))))
+
+
 def compare(snapshot, paper_sources, *, intervals=None, coverage=None):
     papers = paper_records(paper_sources)
     lives, instances = live_records(snapshot)
@@ -531,6 +569,16 @@ def compare(snapshot, paper_sources, *, intervals=None, coverage=None):
             if _same_market(paper["market"], live["market"]) and (live.get("createdUs") is None or paper.get("decisionUs") is None or paper["decisionUs"] >= live["createdUs"]):
                 edges[j].append(i)
                 reverse[i].append(j)
+    prior = {}
+    for i, candidates in reverse.items():
+        if papers[i]['source'] != 't121-v1' or papers[i]['_ambiguous'] or len(candidates) != 2:
+            continue
+        a, b = sorted(candidates, key=lambda j: lives[j].get('decisionUs') or 0)
+        if (len(edges[a]) == len(edges[b]) == 1 and _separate_unsent(lives[a], lives[b], snapshot['orders'])
+                and not (papers[i]['decisionId'] and papers[i]['decisionId'] == lives[a]['decisionId'])):
+            edges[a] = []
+            reverse[i] = [b]
+            prior[b] = dict(lives[a]['blocking'], decisionUs=lives[a]['decisionUs'])
     rows, consumed = [], set()
     for j, live in enumerate(lives):
         candidates = edges[j]
@@ -540,6 +588,9 @@ def compare(snapshot, paper_sources, *, intervals=None, coverage=None):
             ambiguous = live["_ambiguous"] or paper["_ambiguous"]
             rows.append(_row(paper, live, status="ambiguous" if ambiguous else None,
                              blocking=live.get("blocking")))
+            if j in prior:
+                rows[-1]['priorLocalBlock'] = prior[j]
+                rows[-1]['notes'].append('同场此前另有本地拦截，未发送。此条为后续独立决策，不据此认定启用了复判。')
             consumed.add(i)
         else:
             rows.append(_row(None, live, status="ambiguous" if candidates or live["_ambiguous"] else None,

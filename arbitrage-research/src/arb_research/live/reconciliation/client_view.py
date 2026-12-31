@@ -70,7 +70,9 @@ def _load(db, device, iid, revision, lower, upper):
                 snapshot[kind].update(value[kind])
     context = dict(alias=row[0], revision=row[1], version=spans[0][4], exportedAtUs=spans[0][2],
                    spans=coverage, warning=warning, partial=any(s[5] for s in spans),
-                   amountMode=instance.get('amountMode'), baseAmount=instance.get('baseAmount'))
+                   amountMode=instance.get('amountMode'), baseAmount=instance.get('baseAmount'),
+                   comparisonPolicy=info.get('comparisonPolicy',
+                       dict(version=1, allowDifferentRuntimeConfig=False)))
     return snapshot, enabled, context, configs
 
 
@@ -78,7 +80,7 @@ def _stats(selected, lookup):
     # Count actual decision seconds; never extrapolate from sparse trace counts.
     result = dict(same=0, opposite=0, blocked=0, missing=0, checked=0, execution=0, funds=0, liveDecisions=0,
                   paired=0, liveAlone=0, paperAlone=0, bothFilled=0, liveOrders=0, differentPrice=0,
-                  liveFilled=0, liveUnfilled=0, liveUnclear=0, principalOrders=0,
+                  liveFilled=0, liveUnfilled=0, liveUnclear=0, localUnsent=0, principalOrders=0,
                   oppositeMarkets=len({r['startUs'] for r in selected if r.get('oppositeOrder')}))
     filled = {'filled', 'settled', 'partial_filled'}
     unfilled = {'no_fill', 'rejected', 'canceled'}
@@ -86,7 +88,9 @@ def _stats(selected, lookup):
         codes = row['match']['classifications']
         result['funds'] += int(any(c in ('step_mismatch','budget_mismatch','initial_capital_mismatch') for c in codes))
         paper, live = row.get('paper') or {}, row.get('live') or {}
-        if live:
+        if live.get('rejectOrigin') == 'local':
+            result['localUnsent'] += 1
+        elif live:
             result['liveOrders'] += 1
             result['principalOrders'] += int(live.get('amountMode') == 'principal')
             if row['status'] == 'ambiguous' or live.get('rejectOrigin') == 'conflict':

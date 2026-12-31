@@ -1,5 +1,5 @@
 """Paper event adapter. Diagnostics never write back into accounts or journals."""
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from decimal import Decimal
 
 from ..execution_telemetry import ExecutionTelemetry
@@ -7,6 +7,11 @@ from ..execution_telemetry.contract import compact_book, identity, midpoint
 from .entry_records import EntryTrace
 from .entry_stages import record_stage
 from .entry_motion import AskTrail
+from ..portable_strategy.liquidity import price_cap
+
+
+WINDOW_BEFORE_US = 3_000_000
+WINDOW_AFTER_US = 3_000_001
 
 
 class PaperExecutionDiagnostics:
@@ -16,6 +21,8 @@ class PaperExecutionDiagnostics:
         self.current, self.checks, self.hashes = OrderedDict(), OrderedDict(), {}
         self.traces = []
         self.trails = {}
+        self.bundle_hashes = {}
+        self.nearby = {}
 
     @property
     def path(self):
@@ -40,12 +47,32 @@ class PaperExecutionDiagnostics:
                 for side, book in books.items()}
             context = dict(market=market, books=reference, clockSynced=feed.get('timeSync', {}).get('status') == 'synced',
                            localAheadMs=feed.get('timeSync', {}).get('localAheadMs'),
-                           clockGeneration=feed.get('timeSync', {}).get('generation'))
+                           clockGeneration=feed.get('timeSync', {}).get('generation'),
+                           # Kept only for the current tick. Candidate records below
+                           # retain scalar summaries, never complete daily books.
+                           decisionBooks={side: dict(book, asks=list(book.get('asks', ()))[:64],
+                                                     bids=list(book.get('bids', ()))[:8])
+                                          for side, book in books.items()})
             from .paper_rest import book_evidence
             decision = books if decision_books is None else decision_books
             context['bookProofs'] = {s: book_evidence(b) for s, b in decision.items()}
             if engines:
                 lane = engines[0].diagnostic_source
+                if market:
+                    key = (lane, market.get('marketId'))
+                    # Candidate loop is normally ~50ms; 64 frames cover the requested
+                    # three-second window while remaining bounded (not a daily tape).
+                    frames = self.nearby.setdefault(key, deque(maxlen=64))
+                    if not frames or frames[-1]['atUs'] != now:
+                        frames.append(dict(atUs=now, books=context['decisionBooks'], proofs=context['bookProofs']))
+                    while frames and now - frames[0]['atUs'] > 3_000_000:
+                        frames.popleft()
+                    # Candidate evidence is created when a decision happens, but
+                    # its after-window cannot be known yet. Extend the existing
+                    # in-memory trace record from the bounded frame cache only;
+                    # this never re-runs a strategy or changes an execution.
+                    for engine in engines:
+                        self._extend_candidate_windows(engine, market, now)
                 if lane not in self.trails:
                     self.trails[lane] = AskTrail()
                 context['motion'] = self.trails[lane].update(market, reference, feed, now,
@@ -93,6 +120,191 @@ class PaperExecutionDiagnostics:
         except Exception:
             self.observer.health['invalid'] += 1
 
+    def _standard_hashes(self, engine, account):
+        """Return only hashes from a real local portable bundle, never aliases."""
+        key = (getattr(engine, 'diagnostic_source', ''), account.get('rule'), account.get('sizing'))
+        if key in self.bundle_hashes:
+            return self.bundle_hashes[key]
+        provided = getattr(engine, 'comparison_hashes', None)
+        if isinstance(provided, dict):
+            value = {name: provided.get(name) for name in ('contentHash', 'definitionHash', 'sourceHash', 'configHash')}
+            self.bundle_hashes[key] = value
+            return value
+        value = {name: None for name in ('contentHash', 'definitionHash', 'sourceHash', 'configHash')}
+        # Inventory paper has an application-owned portable export. Other lanes
+        # may not have a standard bundle available in this process, so remain
+        # explicitly missing instead of copying the execution fingerprint.
+        if key[0] == 'inventory' and key[1] and key[2]:
+            try:
+                from .strategy_export import export_strategy
+                bundle, _ = export_strategy({}, 'inventory', key[1], key[2])
+                value.update({name: bundle.get(name) for name in ('contentHash', 'definitionHash')})
+                value['sourceHash'] = (bundle.get('runtime') or {}).get('sourceHash')
+            except (LookupError, ValueError, TypeError, KeyError, ImportError):
+                pass
+        self.bundle_hashes[key] = value
+        return value
+
+    @staticmethod
+    def _book_summary(context, side, now, cap):
+        raw = (context.get('decisionBooks') or {}).get(side) or {}
+        proof = (context.get('bookProofs') or {}).get(side) or {}
+        asks = []
+        for price, size in raw.get('asks', ()):
+            try:
+                p, q = Decimal(str(price)), Decimal(str(size))
+                if p > 0 and q > 0:
+                    asks.append((p, q))
+            except (ArithmeticError, TypeError, ValueError):
+                continue
+        asks.sort(key=lambda pair: pair[0])
+        cap_value = None
+        try:
+            cap_value = Decimal(str(cap)) if cap is not None else None
+        except (ArithmeticError, TypeError, ValueError):
+            cap_value = None
+        best = asks[0] if asks else None
+        available = sum((q for p, q in asks if cap_value is None or p <= cap_value), Decimal(0))
+        source = proof.get('sourceUs', raw.get('sourceUs'))
+        received = proof.get('receivedUs', raw.get('receivedUs'))
+        state = 'missing'
+        if raw and not asks:
+            state = 'empty'
+        elif asks and (not source or not received):
+            state = 'missing'
+        elif asks and (now - int(source) > 2_000_000 or now - int(received) > 2_000_000):
+            state = 'stale'
+        elif best and cap_value is not None and best[0] > cap_value:
+            state = 'above_cap'
+        elif asks and available > 0:
+            state = 'in_range'
+        elif asks:
+            state = 'empty'
+        result = dict(state=state, freshnessSource=proof.get('freshnessSource', 'market_stream'),
+                      sourceUs=source, receivedUs=received, bestAsk=str(best[0]) if best else None,
+                      bestAskShares=str(best[1]) if best else None,
+                      availableShares=str(available) if asks else None, cap=str(cap) if cap is not None else None)
+        for name in ('rawSourceUs', 'rawReceivedUs', 'wsSourceUs', 'wsReceivedUs', 'tickSize', 'verifiedUs'):
+            if proof.get(name) is not None:
+                result[name] = proof[name]
+        return {key: value for key, value in result.items() if value is not None}
+
+    def _candidate_window(self, engine, market, side, anchor, cap, *, after=False):
+        frames = self.nearby.get((engine.diagnostic_source, market.get('marketId')), ())
+        result = []
+        for frame in frames:
+            at = frame.get('atUs')
+            if at is None:
+                continue
+            if after:
+                if not anchor < at <= anchor + WINDOW_AFTER_US:
+                    continue
+            elif not anchor - 3_000_000 <= at <= anchor:
+                continue
+            frame_context = dict(decisionBooks=frame.get('books', {}), bookProofs=frame.get('proofs', {}))
+            summary = self._book_summary(frame_context, side, at, cap)
+            summary['atUs'] = at
+            result.append(summary)
+        return result
+
+    def _extend_candidate_windows(self, engine, market, now):
+        """Attach later bounded book frames to already-created candidate rows.
+
+        The record is deliberately updated in the existing EntryTrace rather
+        than writing a new row for every tick. Only the candidate's own
+        market, side and [decision, decision+3s] interval are considered.
+        Missing after-window evidence remains explicit when no frame arrived.
+        """
+        trace = getattr(engine, 'entry_trace', None)
+        if trace is None or not trace.market or trace.market.get('marketId') != market.get('marketId'):
+            return
+        for record in trace.rows.values():
+            if not isinstance(record, dict):
+                continue
+            for detail in (record.get('details') or {}).values():
+                if not isinstance(detail, dict):
+                    continue
+                candidate = detail.get('candidateEvidence')
+                if not isinstance(candidate, dict):
+                    continue
+                decision_trace = candidate.get('decisionTrace')
+                if not isinstance(decision_trace, dict):
+                    continue
+                anchor = decision_trace.get('atUs')
+                side = decision_trace.get('side')
+                if type(anchor) is not int or side not in ('UP', 'DOWN'):
+                    continue
+                if not anchor < now <= anchor + WINDOW_AFTER_US:
+                    continue
+                cap = (candidate.get('bookSummary') or {}).get('cap')
+                after = self._candidate_window(engine, market, side, anchor, cap, after=True)
+                window = decision_trace.setdefault('window', {})
+                old = window.get('after')
+                if old == after:
+                    continue
+                window['after'] = after
+                missing = list(window.get('missing') or [])
+                evidence = candidate.get('comparisonContext', {}).get('evidence')
+                present = evidence.get('present') if isinstance(evidence, dict) else None
+                if after:
+                    missing = [item for item in missing if item != 'afterWindow']
+                    if isinstance(present, list) and 'afterWindow' not in present:
+                        present.append('afterWindow')
+                elif 'afterWindow' not in missing:
+                    missing.append('afterWindow')
+                window['missing'] = missing
+                if isinstance(evidence, dict):
+                    evidence['missing'] = missing
+                # candidateEvidence and the top-level decisionTrace point to the
+                # same dict in EntryTrace; mark once for the periodic checkpoint.
+                trace.dirty = True
+
+    def _candidate_evidence(self, engine, account, event, kind, context, pending, side, now, spec, decision):
+        reason = event.get('reason') or ('首机会被EMA拒绝' if event.get('allowed') is False else None)
+        cap = pending.get('cap')
+        if cap is None:
+            try:
+                cap = str(price_cap(spec))
+            except (KeyError, TypeError, ValueError):
+                cap = None
+        budget = str(event.get('budget') or pending.get('budget') or (
+            Decimal(2) ** account['step'] if account.get('sizing') == 'martin11' else 1))
+        hashes = self._standard_hashes(engine, account)
+        amount_mode = pending.get('amountMode') or event.get('amountMode') or getattr(engine, 'amount_mode', None)
+        if amount_mode is None and pending.get('executionOrder'):
+            amount_mode = pending['executionOrder'].get('amountMode')
+        initial = account.get('initialCapital') or getattr(engine, 'initial_capital', None)
+        would_send = kind in ('attempt', 'encoded', 'no_fill', 'filled')
+        book = self._book_summary(context, side, now, cap)
+        window_before = self._candidate_window(engine, context.get('market') or {}, side, decision, cap)
+        missing = [key for key, value in (
+            ('contentHash', hashes.get('contentHash')), ('definitionHash', hashes.get('definitionHash')),
+            ('sourceHash', hashes.get('sourceHash')), ('configHash', hashes.get('configHash')),
+            ('amountMode', amount_mode), ('initialCapital', initial), ('book', book),
+        ) if value is None]
+        if not window_before:
+            missing.append('beforeWindow')
+        missing.append('afterWindow')
+        stage = dict(opportunity='probe', checked_rejected='risk', attempt='intent', encoded='preflight',
+                     no_fill='observe', filled='intent').get(kind, 'unknown')
+        trace = dict(schemaVersion=1, atUs=now, marketStartUs=context.get('market', {}).get('startUs'),
+                     marketEndUs=context.get('market', {}).get('endUs'), mode='paper', stage=stage, side=side,
+                     sizing=account.get('sizing'), level=account.get('step', 0) + 1, budget=budget, cap=cap,
+                     strategyId=account.get('rule'), **{k: v for k, v in hashes.items() if v is not None})
+        trace['book'] = book
+        trace['window'] = dict(before=window_before, after=[], missing=['afterWindow'])
+        context_value = dict(policyVersion=2, allowDifferentRuntimeConfig=True,
+            runtime=dict(mode='paper', sizing=account.get('sizing'), amountMode=amount_mode,
+                         step=account.get('step'), initialCapital=initial, budget=budget, cap=cap),
+            strategyBundle={key: value for key, value in hashes.items() if value is not None},
+            evidence=dict(mode='candidate_window', windowBeforeUs=WINDOW_BEFORE_US, windowAfterUs=WINDOW_AFTER_US,
+                          present=['decision', 'book'], missing=missing, networkRequestsAdded=False))
+        return dict(comparisonContext=context_value, decisionTrace=trace, bookSummary=book,
+                    riskReasons=[reason] if reason and not would_send else [],
+                    reasonEvidence=dict(available=bool(reason), matched=bool(reason and not would_send),
+                                        inputCount=1 if reason else 0),
+                    wouldSend=would_send, blockReason=None if would_send else reason)
+
     def _record(self, engine, account, event, kind):
         pending = account.get('pending') or account.get('position') or {}
         context = getattr(engine, 'diagnostic_context', {})
@@ -130,6 +342,13 @@ class PaperExecutionDiagnostics:
             cap=pending.get('cap', previous.get('cap')), referenceAsk=book['asks'][0][0] if book['asks'] else None,
             reason=event.get('reason') or ('首机会被EMA拒绝' if event.get('allowed') is False else None),
             clockSynced=context.get('clockSynced', False), clockGeneration=context.get('clockGeneration'))
+        evidence_context = self._candidate_evidence(engine, account, event, kind, context, pending, side, now, spec, decision)
+        row.update(evidence_context)
+        row.update(amountMode=evidence_context['comparisonContext']['runtime'].get('amountMode'),
+                   initialCapital=evidence_context['comparisonContext']['runtime'].get('initialCapital'),
+                   contentHash=evidence_context['comparisonContext']['strategyBundle'].get('contentHash'),
+                   sourceHash=evidence_context['comparisonContext']['strategyBundle'].get('sourceHash'),
+                   configHash=evidence_context['comparisonContext']['strategyBundle'].get('configHash'))
         if kind in ('attempt', 'opportunity'):
             row['referenceMid'] = str(mid) if mid is not None else None
         if not previous or kind == 'attempt':
@@ -162,7 +381,8 @@ class PaperExecutionDiagnostics:
             evidence = dict(evidence, plannedDelayMs=getattr(engine, 'execution_delay_ms', 300))
             if evidence.get('schedulerLatenessMs', 0) > 1000:
                 evidence['loopSample'] = getattr(engine, 'loop_sample', None)
-        engine.entry_trace.event(account, row, pending, evidence, context)
+        entry_evidence = dict(evidence, **evidence_context)
+        engine.entry_trace.event(account, row, pending, entry_evidence, context)
 
     def stages(self, engine, market, books, feed, data, now):
         # Only the original probe model. Window rules and execution controls

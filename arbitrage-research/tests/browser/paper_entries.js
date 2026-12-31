@@ -12,6 +12,7 @@ async page => {
   const entries = new Promise(resolve => { releaseEntries = resolve; });
   const mock = async route => {
     const {pathname, searchParams: q} = new URL(route.request().url());
+    if (pathname === '/api/funnel') return route.fulfill({json:{items:{}, limit:20, enabled:true, labels:['观察']}});
     if (pathname === '/api/state') {
       const source = q.get('source'), sizing = source.split(':')[2] || 'martin11';
       if (source.includes(rule)) await detail;

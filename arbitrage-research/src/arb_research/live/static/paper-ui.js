@@ -159,13 +159,34 @@
     return true;
   }
 
+  // Measure immediately before a synchronous paint, never when the request
+  // starts. Only compensate for an offscreen block above the reader, and only
+  // for the displacement the browser's own scroll anchoring didn't absorb.
+  function keepReadingPosition(node, edge = 'bottom') {
+    if (!node?.isConnected || document.hidden || !root.scrollBy) return;
+    const before = node.getBoundingClientRect();
+    if (!before.height || before[edge] > 0) return;
+    return () => {
+      if (!node.isConnected) return;
+      const after = node.getBoundingClientRect();
+      const shift = Math.round(after[edge] - before[edge]);
+      if (after.height && shift) root.scrollBy({ top: shift, behavior: 'instant' });
+    };
+  }
+
   function patch(container, markup) {
     if (container.dataset.markup === markup) return;
     const template = document.createElement("template"); template.innerHTML = markup;
-    const panel = document.activeElement?.closest?.('[data-paper-entries], [data-execution-diagnostics]')
-      || container.querySelector?.('[data-paper-entries][open]');
+    const active = document.activeElement;
+    // An open but unfocused panel must not be patched around when the focused
+    // element is a sibling: that would remove the sibling partway through.
+    const panel = active?.closest?.('[data-paper-entries], [data-execution-diagnostics]')
+      || (!container.contains(active) && container.querySelector('[data-paper-entries][open]'));
     let slot;
-    // Capture folds before persistent nodes are moved out of the old tree.
+    // Keep the old row at its full height until the browser has removed its
+    // focused button. Moving the account into the template first makes Chrome
+    // lay out a shorter table on blur, pulling the scrollbar back every tick.
+    const transfers = [];
     const opened = new Set([...container.querySelectorAll("details[data-fold][open]")].map((node) => node.dataset.fold));
     for (const selector of ["[data-persist-key]", "[data-chart-key]"]) {
       const attribute = selector.includes("persist") ? "data-persist-key" : "data-chart-key";
@@ -174,7 +195,11 @@
         const node = old.get(placeholder.getAttribute(attribute));
         if (!node) return;
         if (node === panel) slot = placeholder;
-        else placeholder.replaceWith(node);
+        else {
+          const marker = document.createComment('persist');
+          placeholder.replaceWith(marker);
+          transfers.push([marker, node]);
+        }
       });
     }
     template.content.querySelectorAll("details[data-fold]").forEach((node) => { node.open = opened.has(node.dataset.fold); });
@@ -182,6 +207,7 @@
       if (slot) slot.replaceWith(panel);
       container.replaceChildren(template.content);
     }
+    for (const [marker, node] of transfers) marker.replaceWith(node);
     container.dataset.markup = markup;
     for (const [key, record] of charts) if (!record.node.isConnected) { record.chart.dispose(); charts.delete(key); }
   }
@@ -385,6 +411,7 @@
     node.dataset.busy = "true";
     const params = new URLSearchParams({ source: node.dataset.accountSource, accountId: node.dataset.accountId, lossPage: node.dataset.lossPage || 1, roundPage: node.dataset.roundPage || 1, tradePage: node.dataset.tradePage || 1, lossPageSize: 30, tradePageSize: 30, roundPageSize: 30, async: "1", compact: '1' });
     if (!node.dataset.wantRows) params.set('overview','1');
+    let restorePosition;
     try {
       const url = `/api/paper-analytics?${params}`;
       const previous = recentAccounts.get(url);
@@ -401,6 +428,7 @@
       if (root.AnalysisUI) data = await root.AnalysisUI.readJSON(requestURL, { signal: request.signal });
       else { const response = await fetch(requestURL, { cache: "no-store", signal: request.signal }); data = await response.json(); if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`); }
       if (!node.isConnected || accountRequests.get(node) !== request) return;
+      restorePosition = keepReadingPosition(node);
       if (data.meta?.unchanged) {
         if (!previous || previous.meta.viewId!==data.meta.viewId) throw Error('缓存标识不一致');
         data={...previous,...data};
@@ -466,7 +494,13 @@
       node.dataset.retrying = 'true';
       node.dataset.fetchedAt = Date.now();
       retryAccount(node, 5000);
-    } finally { if (accountRequests.get(node) === request) { node.dataset.busy = "false"; accountRequests.delete(node); } }
+    } finally {
+      if (accountRequests.get(node) === request) {
+        node.dataset.busy = "false";
+        accountRequests.delete(node);
+        restorePosition?.();
+      }
+    }
   }
 
   function refreshAccounts(container = document) { container.querySelectorAll("[data-account-id]").forEach((node) => loadAccount(node)); }
@@ -518,7 +552,7 @@
     root.addEventListener("resize", () => charts.forEach(({ chart }) => chart.resize()));
     root.addEventListener("monitor-tab-change", () => { charts.forEach(({ chart }) => chart.resize()); refreshAccounts(); });
   }
-  const api = { esc, num, money, stamp, pct, accountMetrics, matchesFilters, paginate, filterMarkup, readFilters, bindFilters, batchDisplayLabel, updateFilterContext, pagerMarkup, bindPager, patch, renderChart, summaryMarkup, accountMount, accountProgress, refreshAccounts, refreshRules };
+  const api = { esc, num, money, stamp, pct, accountMetrics, matchesFilters, paginate, filterMarkup, readFilters, bindFilters, batchDisplayLabel, updateFilterContext, pagerMarkup, bindPager, patch, keepReadingPosition, renderChart, summaryMarkup, accountMount, accountProgress, refreshAccounts, refreshRules };
   root.PaperUI = api;
   root.document?.getElementById?.('paper-ui-check')?.setAttribute('hidden', '');
   if (typeof module !== "undefined" && module.exports) module.exports = api;

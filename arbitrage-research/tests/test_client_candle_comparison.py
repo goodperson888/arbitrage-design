@@ -264,3 +264,76 @@ def test_reconnect_after_market_end_is_not_a_missing_order_or_same_market_block(
     assert view['offline']['candle']['unattributedIssues']==1
     assert view['offline']['candle']['skipped']==0 and '达到限额' not in str(view['meta']['warnings'])
     assert view['summary']['matched']==1 and not view['rows'][0]['paperIssues']
+
+
+def rechecked(stage='SEND_GATE_REJECTED'):
+    from copy import deepcopy
+    p = customer()
+    p['version'] = '0.3.4'
+    prior = deepcopy(p['orders'][OID])
+    prior.update(id='b'*32, decisionId='c'*32, status='REJECTED', rejectStage=stage)
+    prior['comparisonEvidence'].pop('acknowledgedUs')
+    prior['comparisonEvidence']['decisionUs'] = LIVE-2*SECOND
+    p['orders'][prior['id']] = prior
+    p['orders'][OID]['decisionId'] = 'd'*32
+    p['orders'][OID]['comparisonEvidence']['submittedUs'] = LIVE+300000
+    p['events'].append(dict(type=stage, seq=3, atUs=LIVE-SECOND, details=dict(
+        orderId=prior['id'], instanceId=IID, decisionId=prior['decisionId'], reasons=['盘口超过2秒', SECRET])))
+    p['observations'][0]['decisionTrace'].update(reasonCode='intent')
+    return p
+
+
+@pytest.mark.parametrize('stage', ['SIGN_GATE_REJECTED','SEND_GATE_REJECTED'])
+def test_034_t121_unsent_and_later_trade_keep_two_records_but_one_fill(tmp_path,engine,stage):
+    paper(engine)
+    p = rechecked(stage)
+    svc = service_at(tmp_path,engine)
+    assert svc.library.ingest(raw(p))['added'] == 2
+    assert svc.library.ingest(raw(p))['duplicate']
+    view = svc.read(DEVICE,IID)
+    actual, stopped = view['rows']
+    assert not stopped['paper'] and stopped['live']['rejectOrigin'] == 'local'
+    assert stopped['blocking']['rejectStage'] == stage and not stopped['live']['submittedUs']
+    assert actual['match']['confidence'] == 'candidate' and not actual['blocking']
+    assert actual['priorLocalBlock']['decisionUs'] == LIVE-2*SECOND
+    assert actual['live']['decisionUs'] == LIVE and actual['paper']['decisionUs'] == PAPER
+    stats = view['differences']
+    assert stats['liveFilled'] == stats['localUnsent'] == stats['liveOrders'] == stats['bothFilled'] == 1
+    assert stats['liveUnclear'] == stats['liveUnfilled'] == stats['execution'] == 0
+    assert view['summary']['liveSettledTotal'] == view['summary']['settledComparable'] == 1
+    assert view['summary']['liveAllSettledPnl'] == '1.1664' and 'live_fok_zero_fill' not in str(view)
+    report,_ = svc.read(DEVICE,IID,export=True)
+    assert report['differences'] == stats and len(report['records']) == 2
+    rec = report['records'][0]
+    assert rec['comparison']['priorLocalBlock']['reason'] == '盘口超过2秒'
+    seconds = rec['diagnostics'][0]['decisionWindow']['seconds']
+    assert seconds[2]['liveBlocks'][0]['atUs'] == LIVE-SECOND and not seconds[2]['live']
+    assert 'liveBlocks' not in seconds[3] and seconds[3]['live'][0]['reasonCode'] == 'intent'
+    assert all(value not in str(report) for value in (SECRET, IID, OID, 'b'*32, 'c'*32, 'd'*32))
+
+
+@pytest.mark.parametrize('case',['sent','same_id','unknown','same_time','different_config','same_budget_only'])
+def test_034_no_preference_when_local_veto_or_independent_later_order_not_proved(tmp_path,engine,case):
+    paper(engine)
+    p = rechecked()
+    old, new = p['orders']['b'*32], p['orders'][OID]
+    if case == 'sent':
+        old['comparisonEvidence']['submittedUs'] = LIVE-SECOND
+    elif case == 'same_id':
+        new['decisionId'] = old['decisionId']
+    elif case == 'unknown':
+        new.update(status='UNKNOWN')
+        p.update(fills={},positions={})
+        for key in ('submittedUs','acknowledgedUs'):
+            new['comparisonEvidence'].pop(key)
+    elif case == 'same_time':
+        old['comparisonEvidence']['decisionUs'] = LIVE
+    elif case == 'different_config':
+        old['comparisonEvidence']['configHash'] = 'f'*64
+    else:
+        old['comparisonEvidence']['step'] = 1
+    svc = service_at(tmp_path,engine)
+    svc.library.ingest(raw(p))
+    data = svc.read(DEVICE,IID)
+    assert data['summary']['ambiguous'] == 3 and not data['differences']['paired']
+    assert not data['summary']['settledComparable'] and 'priorLocalBlock' not in str(data)

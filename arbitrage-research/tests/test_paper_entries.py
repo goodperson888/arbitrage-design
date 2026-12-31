@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from arb_research.live.entry_records import BEIJING, SECOND, query_entries
+from arb_research.live.entry_records import BEIJING, SECOND, _continuity, query_entries
 from arb_research.live.execution_diagnostics import PaperExecutionDiagnostics
 from .test_retry_paper import make_engine, inputs, market, NOW, START, account
 
@@ -48,6 +48,7 @@ def test_retry_and_first_rejection_count_once_with_price_and_execution_depth(pap
     trace.snapshot(None, {}, {}, {market()['marketId']:dict(winner='UP')}, START+301*SECOND)
     result = read(paper)
     assert result['counts'] == {'filled': 1}
+    assert result['continuity']['filledMarkets'] == 1
     assert result['breakdown'] == {'filled': dict(total=1, known=1, wins=1)}
     item, = result['items']
     assert item['step'] == 1 and item['budget'] == '2'
@@ -115,4 +116,90 @@ def test_restart_pending_rejection_keeps_original_decision_and_one_attempt(paper
         assert attempt['depthAtCapShares'] == '0.01'
     finally:
         restarted.close()
+        diagnostics.close()
+
+
+
+def test_continuity_report_separates_adjacent_fills_from_ladder_carry_and_missing_evidence():
+    start = 1_800_000_000 * SECOND
+    rows = [
+        dict(startUs=start, attempts=[dict(status='filled')], step=0),
+        dict(startUs=start + 300 * SECOND,
+             stages=dict(directions={'UP': 0, 'DOWN': 0}, directionBlocks={'等待ATR距离阈值': 12}),
+             attempts=[]),
+        dict(startUs=start + 600 * SECOND,
+             stages=dict(directions={'UP': 4, 'DOWN': 0}, firstProbe={}, probeBlocks={'盘口来源超过2秒': 4}),
+             attempts=[]),
+        dict(startUs=start + 900 * SECOND,
+             attempts=[dict(status='no_fill', reason='执行时盘口缺失或超过2秒')], step=1),
+        # One unindexed 5-minute market exists between this fill and the first.
+        dict(startUs=start + 1_500 * SECOND, attempts=[dict(status='filled')], step=1),
+    ]
+    report = _continuity(rows)
+    assert report['filledMarkets'] == 2
+    assert report['adjacentFillPairs'] == 0
+    assert report['gappedFillPairs'] == 1
+    assert report['longestConsecutiveRun'] == 1
+    assert report['skippedMarkets'] == 4
+    assert report['knownSkippedMarkets'] == 3
+    assert report['missingEvidenceMarkets'] == 1
+    assert report['causes']['book'] == 2
+    assert report['causes']['strategy'] == 1
+    assert report['evidence']['missing'] == 1
+    assert report['carriedLevelAfterGap'] == 1
+    assert rows[-1]['fillContinuity'].startswith('跨4场后成交')
+
+
+def test_v036_candidate_evidence_is_bounded_and_survives_telemetry_roundtrip(tmp_path):
+    engine = make_engine(tmp_path / 'accounts')
+    diagnostics = PaperExecutionDiagnostics(tmp_path / 'diagnostics')
+    diagnostics.attach(engine, 'retry')
+    try:
+        tick((engine, diagnostics))
+        engine.entry_trace.save()
+        assert diagnostics.observer.flush()
+        from arb_research.execution_telemetry.storage import query
+        item = query(diagnostics.path, source='retry', account=account(engine)['id'])['items'][0]
+        context = item['comparisonContext']
+        assert context['policyVersion'] == 2
+        assert context['evidence']['mode'] == 'candidate_window'
+        assert context['evidence']['windowBeforeUs'] == 3_000_000
+        assert context['evidence']['windowAfterUs'] == 3_000_001
+        assert context['evidence']['networkRequestsAdded'] is False
+        assert item['decisionTrace']['mode'] == 'paper'
+        assert item['bookSummary']['state'] == 'in_range'
+        assert item['bookSummary']['availableShares'] == '100000'
+        assert item['wouldSend'] is True
+        assert 'afterWindow' in item['comparisonContext']['evidence']['missing']
+        assert item['decisionTrace']['window']['after'] == []
+        assert 'asks' not in item['bookSummary'] and 'bids' not in item['bookSummary']
+    finally:
+        engine.close()
+        diagnostics.close()
+
+
+def test_v036_candidate_evidence_extends_after_window_without_new_orders(tmp_path):
+    engine = make_engine(tmp_path / 'accounts')
+    diagnostics = PaperExecutionDiagnostics(tmp_path / 'diagnostics')
+    diagnostics.attach(engine, 'retry')
+    try:
+        tick((engine, diagnostics), NOW)
+        # A later tick supplies only a bounded diagnostic frame. It must not
+        # create another attempt or alter the original decision timestamp.
+        tick((engine, diagnostics), NOW + SECOND)
+        engine.entry_trace.save()
+        assert diagnostics.observer.flush()
+        from arb_research.execution_telemetry.storage import query
+        item = query(diagnostics.path, source='retry', account=account(engine)['id'])['items'][0]
+        # query_entries exposes the latest summary; inspect the immutable
+        # decision-keyed detail to ensure the original candidate was extended.
+        detail = engine.entry_trace.rows[account(engine)['id']]['details']['signal']
+        after = detail['decisionTrace']['window']['after']
+        assert after and all(NOW < frame['atUs'] <= NOW + 3 * SECOND for frame in after)
+        assert 'afterWindow' not in detail['comparisonContext']['evidence']['missing']
+        assert 'afterWindow' in detail['comparisonContext']['evidence']['present']
+        assert detail['decisionTrace']['atUs'] == NOW
+        assert item.get('attempts', []) == []
+    finally:
+        engine.close()
         diagnostics.close()

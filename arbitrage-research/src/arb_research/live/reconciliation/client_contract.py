@@ -5,9 +5,10 @@ import re
 
 from .diagnostic_export import _fields
 from .matcher import live_records
-from .order_evidence import LOCAL, project, reasons
+from .order_evidence import LOCAL, event_reasons, project
 from .replay import ROUND, SECOND, SIDES, decision
 from .sources import EVENT_KINDS, KINDS, _entity
+from .trace_evidence import merge_trace
 
 MAX_FILE = 16 * 1024**2
 IDENTITY = '匿名实例、订单或策略身份冲突，未保存此包'
@@ -199,6 +200,18 @@ def _orders(data, profiles, start, end):
     return result
 
 
+def _reason_evidence(value):
+    if not isinstance(value, dict):
+        return {}
+    clean = {}
+    for key in ('available', 'matched'):
+        if type(value.get(key)) is bool:
+            clean[key] = value[key]
+    if type(value.get('inputCount')) is int and 0 <= value['inputCount'] <= 100000:
+        clean['inputCount'] = value['inputCount']
+    return clean
+
+
 def _event(kind, details):
     clean = {}
     for key in ('instanceId', 'decisionId', 'orderId'):
@@ -226,9 +239,24 @@ def _event(kind, details):
         for k in ('stage','blockingStage','phase','rejectionStage','rejectStage'):
             if details.get(k) in (*LOCAL, 'pre_sign','pre_send','prepare','preflight'):
                 clean[k] = details[k]
-        items = details.get('reasons') or []
-        clean['reasons'] = reasons([details.get('reason'), details.get('message'), *(items[:16] if isinstance(items,list) else [])])
+        clean['reasons'] = event_reasons(details)
+        if isinstance(details.get('reasonEvidence'), dict):
+            clean['reasonEvidence'] = _reason_evidence(details['reasonEvidence'])
+        if details.get('riskStatus') in ('blocked', 'allowed', 'unknown'):
+            clean['riskStatus'] = details['riskStatus']
     return clean
+
+
+def _comparison_policy(raw):
+    value = raw.get('comparisonPolicy')
+    if value is None:
+        return dict(version=1, allowDifferentRuntimeConfig=False)
+    if not isinstance(value, dict) or type(value.get('version')) is not int or value['version'] not in (1, 2):
+        raise ValueError('对照策略版本无效')
+    allowed = value.get('allowDifferentRuntimeConfig', False)
+    if type(allowed) is not bool:
+        raise ValueError('对照策略运行配置标记无效')
+    return dict(version=value['version'], allowDifferentRuntimeConfig=allowed)
 
 
 def normalize(data):
@@ -237,6 +265,7 @@ def normalize(data):
             data['schemaVersion'] != 1):
         raise ValueError('需要 V2 客户脱敏对照包 clientComparison v1；旧 entryHistory 请使用临时回放')
     version = _text(data['version'], r'\d{1,4}\.\d{1,4}\.\d{1,5}', '导出程序版本格式无效')
+    comparison_policy = _comparison_policy(data)
     device = anonymous(data['deviceId'])
     start, end, exported = (_us(data[k]) for k in ('startUs','endUs','exportedAtUs'))
     if not 0 < end-start <= 86400*SECOND or exported < start:
@@ -278,9 +307,12 @@ def normalize(data):
         if raw.get('configHash'):
             trace['configHash'] = raw['configHash']
         key = (iid, at, trace['mode'], trace['stage'], trace.get('side',''))
-        if key in traces and traces[key]['trace'] != trace:
-            raise ValueError('同一决策轨迹证据冲突，未保存')
-        traces.setdefault(key, dict(iid=iid, trace=trace, observation=False))['observation'] |= observation
+        if key in traces:
+            entry = traces[key]
+            entry['trace'] = merge_trace(entry['trace'], trace)
+            entry['observation'] |= observation
+        else:
+            traces[key] = dict(iid=iid, trace=trace, observation=observation)
 
     for item in data['events']:
         at, seq, kind, details = _us(item['atUs']), item['seq'], item['type'], item['details']
@@ -312,5 +344,6 @@ def normalize(data):
             b = min(end, window['toUs'] or end)
             if a < b:
                 intervals[inst['instanceId']].append([a,b])
-    return dict(device=device, version=version, start=start, end=end, exported=exported, profiles=profiles,
-                orders=orders, events=events, traces=list(traces.values()), intervals=dict(intervals), omitted=omitted)
+    return dict(device=device, version=version, start=start, end=end, exported=exported,
+                comparisonPolicy=comparison_policy, profiles=profiles, orders=orders, events=events,
+                traces=list(traces.values()), intervals=dict(intervals), omitted=omitted)

@@ -62,3 +62,27 @@ test('T121 recovered decision is never called a direct market snapshot or a prov
   assert.match(detail,/未保存方向，不判为同笔拦截/);
   assert.doesNotMatch(detail,/<bad>/);
 });
+
+test('0.3.4 wait, recovery and local risk stay with the exact check, not an order or the next second',()=>{
+  const at=1798218725001378, block={atUs:at+1000000, stage:'risk', reasons:['全局分配资金投影','总风险敞口投影']};
+  const trace={atUs:at,relation:'unknown_side',stage:'hold',reasonCode:'clock',reasonLabel:'等待可靠校时',
+    recoveryStage:'wallet',recoveryLabel:'等待余额、授权和外部挂单复核'};
+  const html=live.windowMarkup({basis:'paper',side:'DOWN',anchorUs:at,seconds:[
+    {offset:0,secondUs:at-1378,paper:{},live:[trace]},
+    {offset:1,secondUs:at-1378+1000000,paper:{},live:[],liveBlocks:[block]},
+  ]});
+  const [first,second]=html.split('</tr>').slice(1);
+  assert.match(first,/方向未记录.*等待可靠校时.*恢复阶段：等待余额、授权和外部挂单复核/);
+  assert.doesNotMatch(first,/风控阶段|未发送/);
+  assert.match(second,/本地风控阶段 · 全局分配资金投影；总风险敞口投影 · 未发送/);
+  assert.match(second,/当秒决策轨迹缺测/);
+  assert.doesNotMatch(second,/等待可靠校时|平台FOK/);
+  assert.match(live.roundsMarkup([{mode:'live',trace}]),/该次检查原因.*等待可靠校时/);
+  const stopped={status:'live_only', live:{rejectOrigin:'local',status:'rejected'}, blocking:block};
+  assert.match(live.rowsMarkup([stopped]),/本地拦截 · 未发送/);
+  assert.match(live.detailMarkup({priorLocalBlock:block}),/同场此前的独立记录.*总风险敞口投影/);
+  const stats=clients.details({offline:{spans:[]},instances:[{source:'t121-v1'}],summary:{},
+    differences:{liveOrders:1,localUnsent:1,liveFilled:1,liveUnfilled:0,liveUnclear:0}});
+  assert.match(stats,/成交或部分成交 1 笔，未成交或拒绝 0 笔/);
+  assert.match(stats,/本地拦截 1 条，未发送/);
+});

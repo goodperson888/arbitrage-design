@@ -56,7 +56,13 @@
     const checks = Object.entries(r.checks || {}).sort((a,b)=>a[1][0]-b[1][0]);
     const signal = r.signal;
     const attempts = r.attempts.map((a,i)=>`<tr><td>${i+1} · ${time(a.decisionUs,true)} · ${esc(a.side)}</td><td>${unit(a.ask)} / ${unit(a.priceCap ?? a.cap)}</td><td>${unit(a.depthAtCapShares,'份')}</td><td>${unit(a.sourceAgeMs,'ms')} / ${unit(a.actualDelayMs,'ms')}</td><td>${a.synced === false ? '未校准' : unit(a.localAheadMs,'ms')}</td><td>${a.status === 'filled' ? `成交均价 ${unit(a.vwap)}` : esc(a.reason || (a.status==='no_fill' ? '未成交' : '等待确认'))}</td></tr>`);
+    const continuity = r.fillContinuity ? `<p><strong>成交连续性</strong>　${esc(r.fillContinuity)}${r.fillGapMarkets == null ? '' : ` · 中间跳过 ${unit(r.fillGapMarkets,'场')}`}</p>` : '';
+    const ce = r.candidateEvidence;
+    const book = ce?.bookSummary;
+    const evidenceText = ce ? `<p><strong>候选对照证据</strong>　${ce.wouldSend === true ? '会生成模拟订单意图' : ce.wouldSend === false ? `未生成订单意图：${esc(ce.blockReason || '原因缺测')}` : '是否生成订单意图缺测'}${book ? ` · 盘口 ${esc(book.state || '缺测')} · 卖一 ${unit(book.bestAsk)} · 限价内可见深度 ${unit(book.availableShares,'份')} · 来源 ${book.sourceUs ? time(book.sourceUs,true) : '未知'} · 接收 ${book.receivedUs ? time(book.receivedUs,true) : '未知'}` : ' · 盘口摘要缺测'}</p>` : '<p class="candidate-note">旧记录没有 v0.3.6 候选对照字段，不能回填。</p>';
     return `<p>${esc(r.marketId)} · ${r.step == null ? '档位未知' : `第${Number(r.step)+1}档`} · ${r.firstUs ? `账户首个机会 ${time(r.firstUs,true)}` : '未记录账户机会'} · 市场结果 ${esc(r.winner || '待确认')}</p>
+      ${continuity}
+      ${evidenceText}
       ${stages(r)}
       ${signal ? `<p>信号时卖一 ${unit(signal.ask)} · 盘口年龄 ${unit(signal.sourceAgeMs,'ms')} · 本机时差 ${unit(signal.localAheadMs,'ms')} · 校时${signal.synced ? '正常' : '未确认'}</p>` : ''}
       ${r.attempts[0]?.score != null ? `<p>首次下单时策略分数 ${unit(r.attempts[0].score)}</p>` : ''}
@@ -73,6 +79,24 @@
       }).join('')}
       ${attempts.length ? table(['尝试 / 决策时间','决策卖一 / 限价','执行时限价内深度','盘口年龄 / 执行延迟','本机时差','结果'],attempts) : '<p>没有已保存的下单尝试。</p>'}`;
   }
+  function continuityMarkup(c) {
+    if (!c) return '';
+    const causes = c.causes || {};
+    const evidence = c.evidence || {};
+    const reasonRows = Object.entries(c.reasonCounts || {}).map(([reason, count]) => `<li>${esc(reason)} ${unit(count,'场')}</li>`).join('');
+    const fillText = `${unit(c.filledMarkets,'场')}，相邻成交 ${unit(c.adjacentFillPairs,'对')}，最长连续 ${unit(c.longestConsecutiveRun,'场')}`;
+    const gapText = `${unit(c.skippedMarkets,'场')}（已有该账户记录 ${unit(c.knownSkippedMarkets,'场')}，缺少证据 ${unit(c.missingEvidenceMarkets,'场')}）`;
+    return `<details class="paper-continuity" data-entry-fold="continuity" open>
+      <summary>连续性分析（只读，不改变当前策略规则）</summary>
+      <p class="candidate-note">按当前日期和账户的所有已加载记录计算，不受下方状态、原因和分页筛选影响。</p>
+      <p><strong>实际成交连续性</strong>　${fillText} · 方向/机会证据 ${unit(c.signalMarkets,'场')} · 跨跳场后仍沿用高档 ${unit(c.carriedLevelAfterGap,'次')}</p>
+      <p><strong>成交之间的跳场</strong>　${unit(c.gappedFillPairs,'段')} 段，共跳过 ${gapText}。这里的“连续”按相邻五分钟市场计算，不是倍投档位连续。</p>
+      <p><strong>已有证据的原因</strong>　盘口明确拦截 ${unit(causes.book,'场')} · 策略条件未达标 ${unit(causes.strategy,'场')} · 账户/结算等待 ${unit(causes.account,'场')} · 行情/指标/时钟 ${unit(causes.feed,'场')} · 已尝试未成交 ${unit(causes.execution,'场')} · 无法判定 ${unit(causes.unknown,'场')}</p>
+      ${reasonRows ? `<p>代表性原因（只列已保存证据）</p><ul>${reasonRows}</ul>` : ''}
+      <p class="candidate-note">直接证据 ${unit(evidence.direct,'场')}；历史代表性检查 ${unit(evidence.historical,'场')}；不完整 ${unit(evidence.incomplete,'场')}；没有该账户记录 ${unit(evidence.missing,'场')}。${esc(c.note || '')}</p>
+    </details>`;
+  }
+
   function markup(data) {
     const c = data.counts || {}, fill=c.filled||0, missed=c.unfilled||0;
     const h = data.health || {};
@@ -82,6 +106,7 @@
     }
     const breakdown = Object.entries(data.breakdown || {}).map(([k,v])=>`<tr><td>${esc(groups[k]||k)}</td><td>${v.total}</td><td>${v.known}</td><td>${v.wins}</td><td>${rate(v.wins,v.known)}</td></tr>`);
     return warning + `<p>所选时段 · 已成交 ${fill} 场　有机会未成交 ${missed} 场　成交率 ${rate(fill,fill+missed)}　数据异常 ${c.anomaly||0} 场　无法判定 ${c.unknown||0} 场</p>
+      ${continuityMarkup(data.continuity)}
       ${breakdown.length ? `<details data-entry-fold="breakdown"><summary>按主要原因看方向正确率</summary>${table(['成交或未成交原因','场次','已有结果','方向正确','正确率'],breakdown)}<p>每场只计一次，重试成功归入成交。未成交只比较方向，不计收益或连亏。状态和原因筛选只影响下方明细。</p></details>` : ''}
       ${data.items.length ? data.items.map(r=>`<details class="entry-event" data-entry-fold="market:${esc(r.startUs)}"><summary><strong>${time(r.startUs)}　${esc(states[r.status])}</strong><span>${esc(r.side)} · ${unit(r.budget,'U')} · 尝试 ${r.attempts.length} 次</span><span>${esc(r.reason)}${r.stages ? ` · 达标 ${unit(r.stages.directions.UP + r.stages.directions.DOWN)} 次 · 缺 ${unit(r.stages.missing)} 秒` : ''}</span><span>${r.won==null?'—':r.won?'方向正确':'方向错误'}</span></summary>${detail(r)}</details>`).join('') : '<p>未找到匹配记录。可选择「全部场次」查看普通检查。升级前或采集中断的场次可能无法判定。</p>'}`;
   }

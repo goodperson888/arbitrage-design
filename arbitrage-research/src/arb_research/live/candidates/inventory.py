@@ -41,6 +41,10 @@ class InventoryEngine:
         self.writer_lock = exclusive_lock(directory / 'writer.lock')
         self.journal = directory / 'accounts.ndjson'
         self.stop_after_failure = bool(stop_after_failure)
+        # Runtime-only descriptors for independent paper diagnostics; these do
+        # not enter account journals or change sizing/settlement semantics.
+        self.initial_capital = MODEL['bankroll']
+        self.amount_mode = 'budget'
         self.batch_id, self.batch_label = batch_id, batch_label
         self.definition_version = definition_version
         self.account_namespace = account_namespace or REGISTRY['version']

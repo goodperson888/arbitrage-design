@@ -51,13 +51,18 @@
   }
   const instant = us => finite(us) ? `${stamp(us)}.${String(Number(us)%1000000).padStart(6,'0')}` : '—';
   const millis = us => finite(us) ? `${number(us / 1000, 3)} ms` : '—';
+  function localBlock(block) {
+    const label = {pre_sign:'签名前', prepare:'准备订单时', pre_send:'发送前', risk:'风控阶段'}[block.stage] || '阶段不明';
+    const why = block.reasons?.join('；') || block.reason || '未记录可公开原因';
+    return `本地${label} · ${why} · 未发送${block.atUs ? ' · ' + instant(block.atUs) : ''}`;
+  }
+  function traceReason(t) {
+    return [t.reasonLabel || t.reasonCode, t.recoveryStage && `恢复阶段：${t.recoveryLabel || t.recoveryStage}`].filter(Boolean).join(' · ');
+  }
   function rejection(row, live) {
     const block = row.blocking;
     if (live.rejectOrigin === 'conflict') return '本地与回执证据冲突，无法判定';
-    if (block) {
-      const label = {pre_sign:'签名前', prepare:'准备订单时', pre_send:'发送前', risk:'风控阶段'}[block.stage] || '阶段不明';
-      return `本地${label} · ${block.reason || '未记录可公开原因'}${block.atUs ? ' · ' + instant(block.atUs) : ''}`;
-    }
+    if (block) return localBlock(block);
     if (live.rejectOrigin === 'venue') return `${live.rejectionReason || '平台拒绝'} · ${live.rejectionCode}`;
     if (live.status === 'rejected') return [live.rejectionReason, '拒绝阶段证据不足，不能判为平台零成交'].filter(Boolean).join(' · ');
     return '—';
@@ -139,10 +144,11 @@
     const lines = [];
     if (item.liveDecisionUs) lines.push(`实盘决策 · ${wall(item.liveDecisionUs)}`);
     if (item.liveDecisionBook) lines.push(`订单快照 · ${bookFacts(item.liveDecisionBook, item.liveDecisionUs)} · 来源 ${wall(item.liveDecisionBook.sourceUs)} · 接收 ${wall(item.liveDecisionBook.receivedUs)}`);
+    for (const block of item.liveBlocks || []) lines.push(`独立事件 · ${localBlock(block)}`);
     if (!item.live?.length) lines.push('当秒决策轨迹缺测，不代表未触发');
     for (const t of item.live || []) {
       const relation = {opposite:'反方向，仅供对照', unknown_side:'方向未记录', same_instant:'同向同刻'}[t.relation];
-      lines.push([t.secondsOnly ? '旧事件 · 仅秒级' : `直接记录 · ${wall(t.atUs)}`, t.side, relation, phaseNames[t.stage],
+      lines.push([t.secondsOnly ? '旧事件 · 仅秒级' : `直接记录 · ${wall(t.atUs)}`, t.side, relation, phaseNames[t.stage], traceReason(t),
         t.probeAtUs && `首个 1U ${wall(t.probeAtUs)}`, t.probeQuotePassed === true ? '1U 报价通过' : t.probeQuotePassed === false ? '1U 深度不足' : '',
         typeof t.probeAllowed === 'boolean' ? probeText(t.probeAllowed) : '',
         finite(t.paperMinusLiveUs) && `纸上 − 此条 ${signed(t.paperMinusLiveUs/1000, ' ms', 3)}`].filter(Boolean).join(' · '));
@@ -186,6 +192,7 @@
       ["账户初始本金", amount(p.initialCapital), amount(l.initialCapital)],
       ["订单类型", "纸上模拟", l.typeConflict ? "类型证据冲突" : l.orderType || "未记录"],
       ["阻断阶段 / 原因", "—", rejection(row,l)],
+      ...(row.priorLocalBlock ? [['同场此前的独立记录', '—', localBlock(row.priorLocalBlock)]] : []),
       ...orderFacts(p,l),
       ["成交份额", amount(p.quantity, "份", 4) + (p.quantityDerived ? '（按成本扣费后除以均价还原）' : ''), amount(l.quantity, "份", 4)],
       ["成交VWAP", number(p.vwap, 4), number(l.vwap, 4)],
@@ -201,6 +208,7 @@
   }
   function fillMarkup(value) {
     if (!value) return "—";
+    if (value.rejectOrigin === 'local') return '本地拦截 · 未发送';
     return `${esc(orderStatus(value.status))}<span class="lc-sub">${amount(value.quantity, "份", 4)}${value.quantityDerived ? '（还原）' : ''} · VWAP ${number(value.vwap, 4)}<br>费用 ${amount(value.fee, "U", 5)}</span>`;
   }
   async function exportRequest(parameters = {}, ids = [], dependencies = {}) {
@@ -322,12 +330,13 @@
         ['本次 1U 报价', '见方向后的拦截记录', t.probeQuotePassed === false ? '理论报价深度不足' : t.probeQuotePassed === true ? '理论报价通过，非发单' : '无回调证据']]),
         ['费率系数 / 指数', '以所选纸上规则为准', `${t.feeRate ?? '—'} / ${t.feeExponent ?? '—'}`],
         ['核对时刻', r.sameSecond || '同秒证据不足', `${t.secondsOnly ? stamp(t.atUs) : instant(t.atUs)} ${t.side || '—'} · ${phaseNames[t.stage] || '阶段未知'}`],
+        ...(traceReason(t) ? [['该次检查原因 / 恢复阶段', '—', traceReason(t)]] : []),
         ['盘口样本', paperBook ? `${p.sample ? '同秒' : first ? '首次方向' : '决策'} ${stamp(sample?.atUs || a.decisionUs)} · ${bookFacts(paperBook,sample?.atUs || a.decisionUs)}` : '缺少原始盘口证据',bookFacts(t.book,t.atUs)],
         ['分数 / ATR（各自样本）',`${number(sample?.score,6)} / ${number(sample?.atr,6)}`,`${number(t.score,6)} / ${number(t.atr,6)}`],
         ['拦截 / 状态（秒）',listFacts(p.probeBlocks && Object.keys(p.probeBlocks).length ? p.probeBlocks : p.directionBlocks),listFacts(r.bookStates)],
         ['档位 / 预算',`${finite(p.step ?? p.ledger?.step) ? Number(p.step ?? p.ledger.step)+1 : '—'} / ${amount(p.budget ?? p.ledger?.budget)}`,`${t.level ?? '—'} / ${amount(t.budget)} · ${t.amountMode === 'principal' ? '本金' : t.amountMode === 'total' ? '含费' : '口径不明'}`],
         ['检查与风控',p.reason || '缺少账户记录', listFacts(r.phases)],
-        ['纸上决策 / V2 提交',`${stamp(p.ledger?.decisionUs || a.decisionUs)}${p.ledger?.decisionDerived ? '（延迟还原）' : ''} · ${orderStatus(p.ledger?.status || a.status || p.status)}`,r.order ? `${stamp(o.submittedUs)} · ${orderStatus(o.status)}` : '无唯一归属订单'],
+        ['纸上决策 / V2 提交',`${stamp(p.ledger?.decisionUs || a.decisionUs)}${p.ledger?.decisionDerived ? '（延迟还原）' : ''} · ${orderStatus(p.ledger?.status || a.status || p.status)}`,o.rejectOrigin === 'local' ? '本地拦截 · 未发送' : r.order ? `${stamp(o.submittedUs)} · ${orderStatus(o.status)}` : '无唯一归属订单'],
         ['成交 / 回执', `模拟成交 ${instant(p.ledger?.executionUs || (a.status === 'filled' ? a.atUs : null))}`, `回执 ${instant(o.acknowledgedUs)} · 确认 ${instant(o.confirmedUs)}`],
         ['执行证据', a.executionBook ? bookFacts(a.executionBook,a.atUs) : '未记录',listFacts(r.events,stamp)]
       ];

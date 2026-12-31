@@ -151,21 +151,23 @@ test('account evidence mounts have independent identities for new batches', () =
 
 test('expanded evidence survives a parent refresh which moves its persistent DOM node', () => {
   const previousDocument = globalThis.document;
-  let moved = false, rendered;
+  let committed = false, rendered;
   const details = { dataset: { fold: 'quality-account:batch:rule' }, open: true,
     getAttribute: () => 'quality-account:batch:rule' };
-  const placeholder = { getAttribute: () => details.getAttribute(), replaceWith(node) { moved = true; rendered = node; } };
+  const marker = { replaceWith(node) {
+    assert.ok(committed, 'moving evidence before the focused row is removed collapses the table');
+    rendered = node;
+  } };
+  const placeholder = { getAttribute: () => details.getAttribute(), replaceWith(node) { assert.equal(node, marker); } };
   const content = { querySelectorAll(selector) {
     if (selector === '[data-persist-key]') return [placeholder];
-    if (selector === 'details[data-fold]') return [rendered || details];
     return [];
   } };
-  const container = { dataset: {}, querySelectorAll(selector) {
-    if (moved) return [];
+  const container = { dataset: {}, contains: () => true, querySelectorAll(selector) {
     if (selector === '[data-persist-key]' || selector === 'details[data-fold][open]') return [details];
     return [];
-  }, replaceChildren() {} };
-  globalThis.document = { createElement: () => ({ content }) };
+  }, replaceChildren() { committed = true; } };
+  globalThis.document = { activeElement: {}, createElement: () => ({ content }), createComment: () => marker };
   try {
     UI.patch(container, '<details data-fold="quality-account:batch:rule"></details>');
     assert.equal(rendered, details);

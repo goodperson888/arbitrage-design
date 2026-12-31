@@ -10,7 +10,9 @@ import threading
 
 from .client_contract import IDENTITY, anonymous, decode, encoded
 from .decision_window import inventory_spec
+from .order_evidence import LOCAL, RISK_REASONS
 from .replay import ROUND, add_trace, new_slot
+from .trace_evidence import merge_trace
 
 _SCHEMA = '''
 CREATE TABLE IF NOT EXISTS clients(device TEXT PRIMARY KEY, alias TEXT NOT NULL, revision INTEGER NOT NULL);
@@ -90,6 +92,20 @@ def _save_order(db, device, key, item, exported):
     return 'updated' if old and old[3] != body else 'unchanged' if old else 'added'
 
 
+def _merge_event(old, new):
+    # A previous importer may have discarded v0.3.4 risk labels. Never
+    # replace a different event, change an existing reason, or undo enrichment.
+    if old['type'] in (*LOCAL, 'RISK_REJECTED'):
+        left, right = old['details'].pop('reasons', []), new['details'].pop('reasons', [])
+        if encoded(old) == encoded(new):
+            for short, full in ((left, right), (right, left)):
+                previous = [s for s in full if s not in RISK_REASONS]
+                if short == previous or short == previous[:5]:
+                    old['details']['reasons'] = full
+                    return encoded(old)
+    raise ValueError('同一设备事件序号冲突，未保存此包')
+
+
 def _store(db, packet, alias):
     dev, exported = packet['device'], packet['exported']
     digest = hashlib.sha256(encoded(packet).encode()).hexdigest()
@@ -102,6 +118,10 @@ def _store(db, packet, alias):
     if not db.execute('INSERT OR IGNORE INTO imports VALUES(?,?)', (dev,digest)).rowcount:
         return dict(result, duplicate=True, unchanged=len(packet['orders']))
     for iid, info in packet['profiles'].items():
+        # Keep the optional package policy with the local profile so reports
+        # can explain runtime differences after the import file is gone.
+        info = dict(info, comparisonPolicy=packet.get('comparisonPolicy',
+                         dict(version=1, allowDifferentRuntimeConfig=False)))
         key = dev, iid
         before = db.execute('SELECT info FROM profiles WHERE device=? AND iid=?', key).fetchone()
         if before:
@@ -126,15 +146,22 @@ def _store(db, packet, alias):
     for event in packet['events']:
         iid, seq, body = event['details']['instanceId'], event['seq'], encoded(event)
         if not db.execute('INSERT OR IGNORE INTO events VALUES(?,?,?,?,?)',(dev,iid,seq,event['atUs'],body)).rowcount:
-            if db.execute('SELECT body FROM events WHERE device=? AND seq=?',(dev,seq)).fetchone()[0] != body:
-                raise ValueError('同一设备事件序号冲突，未保存此包')
+            old = db.execute('SELECT body FROM events WHERE device=? AND seq=?',(dev,seq)).fetchone()[0]
+            if old != body:
+                merged = _merge_event(json.loads(old), json.loads(body))
+                if merged != old:
+                    db.execute('UPDATE events SET body=? WHERE device=? AND seq=?', (merged,dev,seq))
     for entry in packet['traces']:
         t = entry['trace']
         key = dev,entry['iid'],t['atUs'],t['mode'],t['stage'],t.get('side','')
         if not db.execute('''INSERT INTO traces VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
                 observation=max(traces.observation,excluded.observation) WHERE traces.body=excluded.body''',
                 (*key,entry['observation'],encoded(t))).rowcount:
-            raise ValueError('同一决策轨迹冲突，未保存此包')
+            where = 'device=? AND iid=? AND stamp=? AND mode=? AND stage=? AND side=?'
+            old = json.loads(db.execute('SELECT body FROM traces WHERE '+where, key).fetchone()[0])
+            merged = merge_trace(old, t)
+            db.execute('UPDATE traces SET body=?,observation=max(observation,?) WHERE '+where,
+                       (encoded(merged),entry['observation'],*key))
     db.execute('UPDATE clients SET revision=revision+1 WHERE device=?', (dev,))
     return result
 

@@ -33,6 +33,7 @@
       ${issue ? `<p class="lc-caution">${esc(issue)}</p>` : ''}
       ${grid(cards)}
       ${d.liveOrders ? `<p>客户订单：成交或部分成交 ${d.liveFilled} 笔，未成交或拒绝 ${d.liveUnfilled} 笔，未确认或证据冲突 ${d.liveUnclear} 笔。</p>` : ''}
+      ${d.localUnsent ? `<p>另有本地拦截 ${esc(String(d.localUnsent))} 条，未发送。保留逐条记录，不计入客户订单或平台零成交。</p>` : ''}
       ${d.principalOrders ? `<p class="lc-caution">客户有 ${d.principalOrders} 笔按本金下单，纸上按含费预算。即使金额相同，实际占用也可能不同。</p>` : ''}
       ${d.oppositeMarkets ? `<p class="lc-caution">同场订单方向相反 ${esc(String(d.oppositeMarkets))} 场，分列两侧，不计入配对收益。</p>` : ''}
       <p>可比已结算 ${totals.settledComparable ?? 0} 对，净收益差（客户 − 纸上）${money(totals.pnlDelta)}。独立运行的候选配对，不是纯滑点；单侧记录不等于另一侧没触发。</p>
@@ -114,7 +115,7 @@
         const prev=customer.value === saved.clientId ? instance.value : '';
         options(saved.clientId); select(prev || saved.instanceId);
         file.value=''; label.value='';
-        message.textContent=`${saved.duplicate?'重复包，已去重':'已保存'} · 文件含 ${saved.instances} 个实例 · 新增订单 ${saved.added}，更新 ${saved.updated}，未重复计入 ${saved.unchanged}。${saved.omitted?`另有 ${saved.omitted} 条未采信。`:''}`;
+        message.textContent=`${saved.duplicate?'重复包，已去重':'已保存'} · 文件含 ${saved.instances} 个实例 · 订单记录（含本地拦截）新增 ${saved.added}，更新 ${saved.updated}，未重复计入 ${saved.unchanged}。${saved.omitted?`另有 ${saved.omitted} 条未采信。`:''}`;
       });
     });
     return {load, selected:()=>customer.value ? {clientId:customer.value,instanceId:instance.value} : null};

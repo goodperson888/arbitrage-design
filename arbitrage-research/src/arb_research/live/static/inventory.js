@@ -270,12 +270,17 @@
       <div class="table-scroll" tabindex="0"><table class="candidate-table"><thead><tr><th>方式</th><th>启用 / 截止（北京）</th><th>成交 / 未成交</th><th>已结算收益</th><th>最大回撤</th><th>最长连亏</th><th>当前状态与拒绝原因</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
   }
 
+  function hasComparison(rule) {
+    return !latest.stateView || latest.stateView.source.split(':')[3]?.split(',').includes(rule);
+  }
+
   function detailMarkup(c, selected) {
     const source = c.batchId;
     const a = (c.accounts || []).find((x) => x.rule === selected && x.sizing === sizing);
     const d = (c.definitions || []).find((x) => x.id === selected);
-    const section = `<section class="row-detail" aria-label="${esc(d?.name || a?.name || selected)}详情">`;
-    if (latest.stateView && !latest.stateView.source.split(':')[3]?.split(',').includes(selected)) {
+    const pending = !hasComparison(selected);
+    const section = `<section class="row-detail" aria-label="${esc(d?.name || a?.name || selected)}详情"${pending ? ` data-waiting-comparison="${esc(selected)}"` : ''}>`;
+    if (pending) {
       // Start the independent history read in parallel with the richer SSE
       // projection. The persistent account node survives its arrival.
       return `${section}<p role="status">正在加载本策略的独立执行对照…</p>${a?.id ? UI.accountMount(source, a) : ''}</section>`;
@@ -427,10 +432,19 @@
     if (rows !== renderedRows) {
       const active = $("inventory-rows").contains(document.activeElement) ? document.activeElement : null;
       const focusedRule = active?.dataset.rule, focusedSummary = active?.dataset.rulesSummary;
+      // The execution comparison arrives independently above the account.
+      // Anchor only the last arriving section the user has scrolled past.
+      let restorePosition;
+      for (const waiting of $("inventory-rows").querySelectorAll('[data-waiting-comparison]')) {
+        if (hasComparison(waiting.dataset.waitingComparison)) {
+          restorePosition = UI.keepReadingPosition?.(waiting.querySelector('[data-account-id]'), 'top') || restorePosition;
+        }
+      }
       UI.patch($("inventory-rows"), rows);
       renderedRows = rows;
       if (focusedRule) [...$("inventory-rows").querySelectorAll("button[data-rule]")].find((b) => b.dataset.rule === focusedRule)?.focus({ preventScroll: true });
       if (focusedSummary) [...$("inventory-rows").querySelectorAll("summary[data-rules-summary]")].find((s) => s.dataset.rulesSummary === focusedSummary)?.focus({ preventScroll: true });
+      restorePosition?.();
     }
     UI.refreshAccounts($("inventory-rows"));
     UI.refreshRules($("inventory-rows"));

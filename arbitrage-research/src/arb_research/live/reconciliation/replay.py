@@ -7,6 +7,7 @@ import time
 
 from ..entry_records import BEIJING, SECOND, _finish, _read_day
 from .sources import _scalars
+from .trace_evidence import TRACE_CODES, describe
 
 ROUND = 300 * SECOND
 SIDES = ('UP', 'DOWN')
@@ -91,6 +92,7 @@ def decision(raw, start):
     for k in ('probeAllowed', 'probeQuotePassed'):
         if type(t.get(k)) is not bool:
             t.pop(k, None)
+    t.update({k: raw[k] for k, choices in TRACE_CODES.items() if raw.get(k) in choices})
     t['book'] = b = _scalars(raw.get('book'), BOOK_FIELDS)
     for key in ('source', 'received', 'rawSource', 'rawReceived', 'wsSource', 'wsReceived'):
         if _time(b.get(key + 'Us')):
@@ -250,7 +252,7 @@ def _same_second(mask, at):
 
 def explain(slot, paper, *, strategy, sizing, instance='', orders=()):
     """An explanation is separate from compare() and never upgrades its confidence."""
-    trace = slot.get('trace', {})
+    trace = describe(slot.get('trace', {}))
     stages = paper.get('stages', {})
     side, at = trace.get('side'), trace.get('atUs')
     reasons, warnings = [], []
@@ -360,6 +362,8 @@ def explain(slot, paper, *, strategy, sizing, instance='', orders=()):
                     reasons.append('V2 有成交，纸上该场未见成交')
                 else:
                     warnings.append('V2 有成交，纸上结果证据不足')
+            elif live.get('rejectOrigin') == 'local':
+                reasons.append('该次实盘意图被本地拦截，未发送；不代表本场没有后续订单')
             elif paper_fill and live.get('status') in ('canceled', 'rejected'):
                 reasons.append('纸上有成交，V2 订单取消或拒绝')
             elif live.get('status') in ('pending', 'unknown'):

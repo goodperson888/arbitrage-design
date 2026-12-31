@@ -5,6 +5,33 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const UI = require('../../src/arb_research/live/static/paper-ui.js');
 
+test('late details compensate only the remaining shift above the reader', () => {
+  const doc = globalThis.document, scroll = globalThis.scrollBy, changes = [];
+  globalThis.document = { hidden: false };
+  globalThis.scrollBy = ({top}) => changes.push(top);
+  let top = -100, height = 180;
+  const node = { isConnected: true, getBoundingClientRect: () => ({top, height, bottom: top + height}) };
+  try {
+    assert.equal(UI.keepReadingPosition(node), undefined, 'account is still visible');
+    const comparison = UI.keepReadingPosition(node, 'top');
+    top += 300;
+    comparison();
+    top = -600;
+    const chart = UI.keepReadingPosition(node);
+    height += 900;
+    top -= 250; // Browser already compensated part of the expansion.
+    chart();
+    top = -1200;
+    const anchored = UI.keepReadingPosition(node);
+    top -= 60; height += 60;
+    anchored();
+    const obsolete = UI.keepReadingPosition(node);
+    node.isConnected = false; top += 80;
+    obsolete();
+    assert.deepEqual(changes, [300, 650]);
+  } finally { globalThis.document = doc; globalThis.scrollBy = scroll; }
+});
+
 test('opening a detail shows the live summary and only its own recent fills and settlements', () => {
   const events = Array.from({ length: 6 }, (_, index) => ({ accountId: 'A', type: 'FILLED', marketId: `m${index}`, cost: 1 }));
   events.push({ accountId: 'B', type: 'SETTLED', marketId: 'other' },

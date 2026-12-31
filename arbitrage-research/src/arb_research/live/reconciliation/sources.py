@@ -8,7 +8,7 @@ import sqlite3
 import time
 import zlib
 
-from .order_evidence import LOCAL, project, reasons as safe_reasons
+from .order_evidence import LOCAL, event_reasons, project
 
 
 MAX_BODY = 2 * 1024 * 1024
@@ -37,8 +37,14 @@ def _market(value):
 
 
 def _evidence(value):
-    return _scalars(value, ("decisionId", "definitionHash", "sourceHash", "configHash", "budget", "step",
-                            "initialCapital", "decisionUs", "submittedUs", "acknowledgedUs", "confirmedUs", "exchangeExecutionUs"))
+    result = _scalars(value, ("decisionId", "definitionHash", "sourceHash", "configHash", "contentHash",
+                              "budget", "step", "initialCapital", "decisionUs", "submittedUs",
+                              "acknowledgedUs", "confirmedUs", "exchangeExecutionUs", "amountMode", "cap"))
+    if isinstance(value, dict):
+        for key in ('comparisonContext', 'reasonEvidence'):
+            if isinstance(value.get(key), dict):
+                result[key] = value[key]
+    return result
 
 
 def _entity(kind, value):
@@ -183,9 +189,11 @@ def read_v2(path: Path, *, max_entities=20000, max_events=50000, max_decoded_byt
                     stages = ('pre_sign', 'pre_send', 'preflight', 'prepare', *LOCAL)
                     compact.update({k: details[k] for k in ('stage', 'blockingStage', 'phase', 'rejectionStage', 'rejectStage')
                                     if details.get(k) in stages})
-                    raw = details.get('reasons')
-                    compact['reasons'] = safe_reasons([details.get('reason'), details.get('message'),
-                                                       *(raw[:16] if isinstance(raw, list) else [])])
+                    compact['reasons'] = event_reasons(details)
+                    if isinstance(details.get('reasonEvidence'), dict):
+                        compact['reasonEvidence'] = _scalars(details['reasonEvidence'], ('available', 'matched', 'inputCount'))
+                    if details.get('riskStatus') in ('blocked', 'allowed', 'unknown'):
+                        compact['riskStatus'] = details['riskStatus']
                     if isinstance(details.get("market"), dict):
                         compact["market"] = _market(details["market"])
                 result["events"].append(dict(seq=seq, atUs=at, type=kind, details=compact))

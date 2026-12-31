@@ -19,3 +19,20 @@ test('old records do not imply a complete sample window',()=>{
   assert.match(html,/没有逐秒阶段统计/);
   assert.doesNotMatch(html,/缺记录 0秒/);
 });
+
+test('continuity analysis distinguishes adjacent fills from skipped markets and missing evidence',()=>{
+  const html = markup({
+    continuity: {
+      filledMarkets: 2, adjacentFillPairs: 0, gappedFillPairs: 1,
+      longestConsecutiveRun: 1, signalMarkets: 3, carriedLevelAfterGap: 1,
+      skippedMarkets: 4, knownSkippedMarkets: 3, missingEvidenceMarkets: 1,
+      causes: {book: 2, strategy: 1, account: 0, feed: 0, execution: 0, unknown: 1},
+      evidence: {direct: 3, historical: 0, incomplete: 0, missing: 1},
+      note: '缺记录不归因于盘口。', reasonCounts: {'盘口来源超过2秒（4秒）': 1}
+    },
+    counts: {filled: 2}, items: []
+  });
+  for (const token of ['连续性分析','相邻成交 0对','最长连续 1场','共跳过 4场','缺少证据 1场','盘口明确拦截 2场','缺记录不归因于盘口']) {
+    assert.ok(html.includes(token), token);
+  }
+});

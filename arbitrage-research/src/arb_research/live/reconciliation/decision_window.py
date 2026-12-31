@@ -5,6 +5,7 @@ from ...portable_strategy.liquidity import book_allowed, buy_budget, fresh, pric
 from ...portable_strategy.signals import direction, trend_row
 from ..entry_stages import book_block
 from .replay import ROUND, SECOND, SIDES
+from .trace_evidence import describe
 
 DIRECTION_REASONS = ('等待ATR距离阈值', '等待真实趋势翻转', '等待已确认趋势', '等待大周期方向与1分钟翻转一致',
                      '市场已结束')
@@ -245,7 +246,7 @@ def _trace(t, anchor, side, fields):
         relation = 'same_instant'
     else:
         relation = 'same_side'
-    return dict(projected, relation=relation)
+    return dict(describe(projected), relation=relation)
 
 
 def _candle_second(row, sec):
@@ -259,7 +260,7 @@ def _candle_second(row, sec):
     return result
 
 
-def window(row, raw, spec, samples, traces, fields, reasons):
+def window(row, raw, spec, samples, traces, fields, reasons, *, blocks=()):
     center = plan(row)
     if not center:
         return None
@@ -284,6 +285,11 @@ def window(row, raw, spec, samples, traces, fields, reasons):
         except (ValueError, KeyError, TypeError, ArithmeticError, IndexError, AttributeError):
             paper = dict(source='missing', issue='当秒阶段记录不完整，无法核对')
         item = dict(offset=offset, secondUs=sec*SECOND, paper=paper, live=values[:12])
+        # A local rejection is a separate event, sometimes seconds after the
+        # decision. Never attach it to the nearest trace or infer a submission.
+        events = [b for b in blocks if type(b.get('atUs')) is int and b['atUs']//SECOND == sec]
+        if events:
+            item['liveBlocks'] = events
         if len(values) > 12:
             item['truncated'] = True
         if offset == 0 and basis == 'live':

@@ -333,3 +333,125 @@ def test_decimal_cost_is_kept_as_supplied(digits):
     p = packet()
     p['positions'][PID]['cost'] = '1.' + digits
     assert decode(raw(p))['orders'][OID]['positions'][PID]['cost'] == '1.' + digits
+
+
+def test_034_partial_trace_codes_survive_reimport_and_stay_on_their_own_second(tmp_path):
+    p = packet()
+    p['version'] = '0.3.4'
+    service = ClientComparison(tmp_path, {'inventory':journal(tmp_path/'journal')})
+    service.library.ingest(raw(p))  # What an older importer persisted, without either field.
+    event = p['events'][1]['details']
+    event['decisionTrace'] = dict(event['decisionTrace'], reasonCode='clock', reasonLabel=SECRET)
+    t = p['observations'][0]['decisionTrace']
+    t.update(recoveryStage='book_DOWN', recoveryLabel=SECRET)
+    for i, code in [(-1,'settlement_wait'), (1,'wallet_wait'), (2,'position')]:
+        at = LIVE+i*SECOND
+        tr = dict(t, stage='hold', atUs=at, reasonCode=code, recoveryStage=SECRET, book={})
+        for k in ('side', 'probeAtUs', 'probeAllowed'):
+            tr.pop(k)
+        if i < 0:
+            p['events'].append(dict(type='ENTRY_CHECK', seq=3, atUs=at, details=dict(instanceId=IID,decisionTrace=tr)))
+        else:
+            p['observations'].append(dict(atUs=at, decisionTrace=tr))
+    assert service.library.ingest(raw(p))['unchanged'] == 1
+    assert service.library.ingest(raw(p))['duplicate']
+    view = service.read(DEVICE,IID)
+    assert view['rounds'][0]['trace']['reasonLabel'] == '等待可靠校时'
+    assert view['rounds'][0]['observationSeconds'] == 3
+    report,_ = service.read(DEVICE,IID,export=True)
+    diag, = report['records'][0]['diagnostics']
+    assert [t['reasonCode'] for t in diag['traceTimeline']] == ['settlement_wait','clock','wallet_wait','position']
+    seconds = diag['decisionWindow']['seconds']
+    assert not seconds[1]['live'] and not seconds[-1]['live']
+    before, center, after, end = [s['live'][0] for s in seconds[2:6]]
+    assert before['relation'] == 'unknown_side' and '上一笔已结算' in before['reasonLabel']
+    assert 'recoveryStage' not in before and center['reasonCode'] == 'clock'
+    assert center['recoveryStage'] == 'book_DOWN' and center['recoveryLabel'] == '等待新 DOWN 盘口'
+    assert '余额快照' in after['reasonLabel'] and '已有持仓' in end['reasonLabel']
+    assert SECRET not in str(report) and SECRET.encode() not in service.library.path.read_bytes()
+    # A second nonempty reason isn't an upgrade, even from a more recent export.
+    conflict = deepcopy(p)
+    conflict['events'][1]['details']['decisionTrace']['reasonCode'] = 'book'
+    with pytest.raises(ValueError,match='冲突'):
+        service.library.ingest(raw(conflict))
+    assert service.read(DEVICE,IID)['offline']['revision'] == view['offline']['revision']
+    conflict['observations'][0]['decisionTrace']['reasonCode'] = 'position'
+    with pytest.raises(ValueError,match='冲突'):
+        decode(raw(conflict))
+
+
+@pytest.mark.parametrize('bad',[SECRET,'CLOCK', {'code':'clock'}, ['book_UP'], True, None])
+def test_034_unknown_optional_diagnostics_never_become_public_text(bad):
+    p = packet()
+    p['observations'][0]['decisionTrace'].update(reasonCode=bad,recoveryStage=bad,reasonLabel=SECRET)
+    trace = decode(raw(p))['traces'][0]['trace']
+    assert not {'reasonCode','recoveryStage','reasonLabel','recoveryLabel'} & trace.keys()
+    assert trace['stage'] == 'intent' and SECRET not in str(trace)
+
+
+def test_034_one_verified_risk_event_is_not_a_submission_or_a_trace(tmp_path):
+    p = packet()
+    p.update(version='0.3.4', orders={},fills={},positions={})
+    p['observations'][0]['decisionTrace'].update(stage='risk', reasonCode='risk')
+    pending = dict(decisionId=OTHER, side='DOWN', decisionUs=LIVE, market=dict(slug=SLUG,startUs=START,endUs=START+ROUND))
+    p['events'].extend([
+        dict(type='ATTEMPT',seq=3,atUs=LIVE,details=dict(instanceId=IID,decisionId=OTHER,mode='live',account=dict(pending=pending))),
+        dict(type='RISK_REJECTED',seq=4,atUs=LIVE+SECOND,details=dict(instanceId=IID,decisionId=OTHER,reasons=[])),
+    ])
+    svc = ClientComparison(tmp_path, {'inventory':journal(tmp_path/'journal')})
+    svc.library.ingest(raw(p))
+    allowed = ['可用余额尚未核对或已过期','自动分档等待重新核对','超过实例可分配资金','全局分配资金投影',
+               '单笔预算投影','总风险敞口投影','UTC当日净亏损投影','已实现高点回撤投影']
+    p['events'][-1]['details']['reasons'] = [*allowed,SECRET]
+    svc.library.ingest(raw(p))
+    report,_ = svc.read(DEVICE,IID,export=True)
+    row, = report['records']
+    assert report['differences']['liveOrders'] == 0 and not row['comparison']['live']
+    assert row['comparison']['statusDetail'] == 'live_risk_blocked'
+    assert row['comparison']['blocking']['reasons'] == allowed
+    seconds = row['diagnostics'][0]['decisionWindow']['seconds']
+    assert seconds[3]['live'][0]['reasonCode'] == 'risk' and 'liveBlocks' not in seconds[3]
+    assert not seconds[4]['live'] and seconds[4]['liveBlocks'][0]['reasons'] == allowed
+    assert seconds[4]['liveBlocks'][0]['rejectStage'] == 'RISK_REJECTED'
+    assert all(value not in str(report) for value in (DEVICE, IID, OTHER, SECRET, CONFIG))
+    p['events'][-1]['details']['reasons'] = ['已核对可用资金或授权额度不足']
+    with pytest.raises(ValueError,match='冲突'):
+        svc.library.ingest(raw(p))
+
+
+def test_v036_comparison_policy_and_runtime_context_are_preserved_without_runtime_guessing():
+    p = packet()
+    p['comparisonPolicy'] = dict(version=2, allowDifferentRuntimeConfig=True)
+    p['orders'][OID]['comparisonEvidence']['comparisonContext'] = {
+        'policyVersion': 2,
+        'allowDifferentRuntimeConfig': True,
+        'runtime': {'mode': 'live', 'sizing': 'martin11', 'amountMode': 'principal',
+                    'step': 2, 'initialCapital': '50', 'budget': '4', 'cap': '.50'},
+        'strategyBundle': {'contentHash': p['orders'][OID]['comparisonEvidence']['contentHash']
+                           if 'contentHash' in p['orders'][OID]['comparisonEvidence'] else exported_bundle(RULE, 'martin11')['contentHash']},
+        'evidence': {'mode': 'candidate_window', 'windowBeforeUs': 3_000_000,
+                     'windowAfterUs': 3_000_001, 'present': ['decision'], 'missing': ['book'],
+                     'networkRequestsAdded': False},
+    }
+    decoded = decode(raw(p))
+    assert decoded['comparisonPolicy'] == {'version': 2, 'allowDifferentRuntimeConfig': True}
+    evidence = decoded['orders'][OID]['order']['comparisonEvidence']
+    assert evidence['comparisonContext']['runtime']['amountMode'] == 'principal'
+    assert evidence['comparisonContext']['evidence']['missing'] == ['book']
+
+
+def test_v036_reason_evidence_preserves_bounded_match_metadata():
+    from arb_research.live.reconciliation.client_contract import _event
+
+    clean = _event('RISK_REJECTED', {
+        'reasonEvidence': {
+            'available': True,
+            'matched': False,
+            'inputCount': 3,
+            'unexpected': 'not exported',
+        },
+        'riskStatus': 'blocked',
+        'reasons': [],
+    })
+    assert clean['reasonEvidence'] == {'available': True, 'matched': False, 'inputCount': 3}
+    assert clean['riskStatus'] == 'blocked'
