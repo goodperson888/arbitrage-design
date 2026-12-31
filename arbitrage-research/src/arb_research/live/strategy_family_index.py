@@ -30,6 +30,7 @@ GROUP_MODES = {"mirror", "rotation", "core", "variant"}
 # needlessly competes with the monitor.  A short debounce keeps the previous
 # complete index available while a refresh runs in the background.
 REBUILD_DEBOUNCE_SECONDS = 10.0
+INDEX_SCHEMA_VERSION = 3
 
 
 def _rotation(word: str) -> str:
@@ -75,6 +76,26 @@ def _integer(value: Any, default: int | None = None) -> int | None:
 
 def _canonical_json(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _strategy_display_name(account: dict[str, Any], rule: str, source: str) -> str:
+    """Prefer the frozen human name when a journal only stored an H-code.
+
+    New-method accounts historically used ``H092-01``/… as their account
+    name.  The names are already part of the application-owned registry, so
+    resolving them here keeps the family page readable without reading any
+    research markdown or importing local backtest output.
+    """
+    name = str(account.get("name") or "").strip()
+    if source.startswith("new-methods-") and rule:
+        try:
+            from .candidates.new_methods_registry import REGISTRY as new_registry
+            spec = next((item for item in new_registry.get("strategies", ()) if item.get("id") == rule), None)
+            if spec and spec.get("name"):
+                return str(spec["name"])
+        except (ImportError, AttributeError, TypeError):
+            pass
+    return name or rule
 
 
 def _cached_accounts(path: Path) -> tuple[dict[str, dict[str, Any]], int] | None:
@@ -137,7 +158,11 @@ def _paper_account_rows(journals: dict[str, Path], progress=None) -> Iterable[di
     Prefer the engine-maintained restart index; only fall back to a complete
     NDJSON replay when that sidecar is absent or fails validation.
     """
-    accounts: dict[str, tuple[str, dict[str, Any]]] = {}
+    # Account ids are normally namespaced by the paper engine, but do not rely
+    # on that: two independent source journals may legitimately reuse a local
+    # id.  Keep the source as part of the read-model key so one batch can never
+    # overwrite another batch's snapshot.
+    accounts: dict[tuple[str, str], dict[str, Any]] = {}
     for source, raw_path in journals.items():
         path = Path(raw_path)
         paths = sorted(path.rglob("*.ndjson")) + sorted(path.rglob("*.ndjson.gz")) if path.is_dir() else [path]
@@ -146,7 +171,7 @@ def _paper_account_rows(journals: dict[str, Path], progress=None) -> Iterable[di
             if cached is not None:
                 cached_accounts, bytes_read = cached
                 for account_id, account in cached_accounts.items():
-                    accounts[account_id] = (str(source), account)
+                    accounts[(str(source), str(account_id))] = account
                 if progress:
                     progress(bytes_read, bytes_read, len(accounts), True)
                 continue
@@ -164,12 +189,12 @@ def _paper_account_rows(journals: dict[str, Path], progress=None) -> Iterable[di
                         account = event.get("account")
                         account_id = event.get("accountId") or (account or {}).get("id")
                         if isinstance(account, dict) and account_id:
-                            accounts[str(account_id)] = (str(source), dict(account))
+                            accounts[(str(source), str(account_id))] = dict(account)
                         if progress and (read_bytes == total or read_bytes % (1024 * 1024) < len(line)):
                             progress(read_bytes, total, len(accounts), False)
             except OSError:
                 continue
-    for source, account in accounts.values():
+    for (source, _account_id), account in accounts.items():
         rule = str(account.get("rule") or account.get("id") or "未命名策略")
         sizing = str(account.get("sizing") or "fixed")
         family_key = f"paper|{source}|{rule}"
@@ -191,9 +216,23 @@ def _paper_account_rows(journals: dict[str, Path], progress=None) -> Iterable[di
             "longest1s": _integer(account.get("maxLossStreak"), 0) or 0,
             "across300": 0, "across1s": 0, "category": str(account.get("family") or source),
             "source_row": 0, "both_delay_pass": 1,
-            "display_name": str(account.get("name") or rule), "paper_source": source,
-            "paper_status": "已停止" if account.get("stopped") else ("已有结算" if trades else "等待成交"),
+            "display_name": _strategy_display_name(account, rule, source), "paper_source": source,
+            "paper_status": ("11档失败停止" if account.get("failureStopped") else
+                             "余额停止" if account.get("stopped") else
+                             "已有结算" if trades else "等待成交"),
             "max_drawdown": _number(account.get("maxDrawdown"), 0.0), "settled_trades": trades,
+            # Keep the real paper account identity alongside the stable family
+            # ids.  The family ids are read-model hashes and cannot be passed to
+            # /api/paper-analytics or to the live-strategy export endpoint.
+            "paper_account_id": str(account.get("id") or ""),
+            "paper_cash": _number(account.get("cash")),
+            "paper_wins": wins,
+            "paper_losses": losses,
+            "paper_initial_capital": _number(account.get("initialCapital")),
+            "paper_started_us": _integer(account.get("startedUs") or account.get("enabledAtUs")),
+            "paper_failures": _integer(account.get("capLossCycles"), 0) or 0,
+            "paper_balance_status": str(account.get("balanceStatus") or ""),
+            "paper_failure_stopped": bool(account.get("failureStopped")),
         }
 
 
@@ -273,10 +312,20 @@ class StrategyFamilyIndex:
             if fingerprint is None:
                 self._status = {"status": "unavailable", "source": "纸上账本" if self.paper_mode else str(self.source_path) if self.source_path else None,
                                 "error": "没有可读取的纸上交易账本" if self.paper_mode else "未找到离线研究文件"}
+            elif metadata and metadata.get("schemaVersion") != INDEX_SCHEMA_VERSION:
+                # Never query an older read-model schema: detail rows need the
+                # real paper account id, so serving the old table would make
+                # the family page look complete while silently disabling the
+                # account-detail and export actions.  Rebuild before serving.
+                self._status = {"status": "stale", "source": "纸上交易账本" if self.paper_mode else str(self.source_path),
+                                "sourceHash": metadata.get("fingerprint"), "currentSourceHash": fingerprint,
+                                "paperMode": self.paper_mode, "indexSchema": metadata.get("schemaVersion", 1),
+                                "currentIndexSchema": INDEX_SCHEMA_VERSION}
             elif metadata and metadata.get("fingerprint") == fingerprint:
                 self._status = {"status": "ready", "source": "纸上交易账本" if self.paper_mode else str(self.source_path),
                                 "builtAt": metadata.get("builtAt", 0), "rows": metadata.get("rows", 0),
-                                "families": metadata.get("families", 0), "sourceHash": fingerprint, "paperMode": self.paper_mode}
+                                "families": metadata.get("families", 0), "sourceHash": fingerprint,
+                                "paperMode": self.paper_mode, "indexSchema": INDEX_SCHEMA_VERSION}
             elif metadata:
                 # Keep serving the last complete snapshot.  Journals are
                 # expected to change continuously; a stale index is still far
@@ -287,7 +336,8 @@ class StrategyFamilyIndex:
                                 "builtAt": metadata.get("builtAt", 0), "rows": metadata.get("rows", 0),
                                 "families": metadata.get("families", 0),
                                 "sourceHash": metadata.get("fingerprint"),
-                                "currentSourceHash": fingerprint, "paperMode": self.paper_mode}
+                                "currentSourceHash": fingerprint, "paperMode": self.paper_mode,
+                                "indexSchema": metadata.get("schemaVersion", 1), "currentIndexSchema": INDEX_SCHEMA_VERSION}
             else:
                 self._status = {"status": "stale", "source": "纸上交易账本" if self.paper_mode else str(self.source_path),
                                 "sourceHash": fingerprint, "paperMode": self.paper_mode}
@@ -344,7 +394,11 @@ class StrategyFamilyIndex:
                 across300 INTEGER, across1s INTEGER, category TEXT, source_row INTEGER NOT NULL,
                 both_delay_pass INTEGER NOT NULL DEFAULT 0, display_name TEXT DEFAULT '',
                 paper_source TEXT DEFAULT '', paper_status TEXT DEFAULT '', max_drawdown REAL DEFAULT 0,
-                settled_trades INTEGER DEFAULT 0
+                settled_trades INTEGER DEFAULT 0,
+                paper_account_id TEXT DEFAULT '', paper_cash REAL, paper_wins INTEGER DEFAULT 0,
+                paper_losses INTEGER DEFAULT 0, paper_initial_capital REAL,
+                paper_started_us INTEGER, paper_failures INTEGER DEFAULT 0,
+                paper_balance_status TEXT DEFAULT '', paper_failure_stopped INTEGER DEFAULT 0
             );
             CREATE INDEX variants_mirror ON variants(mirror_family_id);
             CREATE INDEX variants_rotation ON variants(rotation_family_id);
@@ -371,7 +425,10 @@ class StrategyFamilyIndex:
             columns = ["variant_id", "family_id", "core_id", "rotation_family_id", "mirror_family_id", "minutes", "offset",
                        "ref", "word", "mode", "delay_pair", "n300", "n1s", "pnl300", "pnl1s", "winrate300", "winrate1s",
                        "longest300", "longest1s", "across300", "across1s", "category", "source_row", "both_delay_pass",
-                       "display_name", "paper_source", "paper_status", "max_drawdown", "settled_trades"]
+                       "display_name", "paper_source", "paper_status", "max_drawdown", "settled_trades",
+                       "paper_account_id", "paper_cash", "paper_wins", "paper_losses", "paper_initial_capital",
+                       "paper_started_us", "paper_failures", "paper_balance_status"]
+            columns.append("paper_failure_stopped")
             insert = "INSERT OR REPLACE INTO variants (" + ",".join(columns) + ") VALUES (" + ",".join("?" for _ in columns) + ")"
             if self.paper_mode:
                 total_bytes = 0
@@ -410,7 +467,10 @@ class StrategyFamilyIndex:
                                                            (n1s > 50 or (n1s > 10 and (_number(raw.get("winrate1s"), 0) or 0) > .5))),
                                    "display_name": f"{raw.get('ref', '')} · {raw.get('word', '')} · {raw.get('minutes', '')}分钟",
                                    "paper_source": "", "paper_status": "历史研究", "max_drawdown": 0,
-                                   "settled_trades": n300}
+                                   "settled_trades": n300, "paper_account_id": "", "paper_cash": None,
+                                   "paper_wins": None, "paper_losses": None, "paper_initial_capital": None,
+                                   "paper_started_us": None, "paper_failures": None, "paper_balance_status": "",
+                                   "paper_failure_stopped": 0}
                 rows = csv_rows()
             count = 0
             for raw in rows:
@@ -423,7 +483,7 @@ class StrategyFamilyIndex:
             db.commit()
             families = db.execute("SELECT count(DISTINCT mirror_family_id) FROM variants").fetchone()[0]
             metadata = {"fingerprint": fingerprint, "builtAt": time.time(), "rows": count, "families": families,
-                        "sourceRows": count, "paperMode": self.paper_mode}
+                        "sourceRows": count, "paperMode": self.paper_mode, "schemaVersion": INDEX_SCHEMA_VERSION}
             db.execute("INSERT INTO metadata VALUES('source', ?)", (json.dumps(metadata, ensure_ascii=False),))
             db.commit()
             db.close()
@@ -481,6 +541,7 @@ class StrategyFamilyIndex:
             pages = max(1, (total + size - 1) // size)
             current = min(pages, max(1, int(page)))
             rows = db.execute(f"""SELECT {group_col} AS family_id, min(display_name) AS family_label,
+                       min(word) AS family_code,
                        min(paper_source) AS paper_source,
                        count(*) AS variant_count, count(DISTINCT core_id) AS core_count,
                        min(minutes) AS min_minutes, max(minutes) AS max_minutes,

@@ -38,8 +38,9 @@
 
   function readable(row) {
     const label = row.family_label || "未命名策略";
+    const code = row.family_code && row.family_code !== label ? `（${row.family_code}）` : "";
     const range = row.min_minutes == null ? "" : ` · ${num(row.min_minutes, 0)}–${num(row.max_minutes, 0)}分钟`;
-    return `${label}${range}`;
+    return `${label}${code}${range}`;
   }
 
   function render(rows, payload) {
@@ -108,6 +109,83 @@
     return detail;
   }
 
+  function accountSnapshot(row) {
+    return {
+      id: row.paper_account_id,
+      rule: row.word,
+      name: row.display_name || row.word,
+      sizing: row.mode,
+      source: row.paper_source,
+      pnl: row.pnl300,
+      wins: row.paper_wins ?? (row.winrate300 != null && row.settled_trades != null ? Math.round(Number(row.winrate300) * Number(row.settled_trades)) : 0),
+      losses: row.paper_losses ?? 0,
+      cash: row.paper_cash,
+      initialCapital: row.paper_initial_capital,
+      maxDrawdown: row.max_drawdown,
+      maxLossStreak: row.longest300,
+      startedUs: row.paper_started_us,
+      capLossCycles: row.paper_failures,
+      balanceStatus: row.paper_balance_status,
+      stopped: row.paper_status === "余额停止",
+      failureStopped: Boolean(row.paper_failure_stopped) || row.paper_status === "11档失败停止",
+    };
+  }
+
+  function exportMarkup(row) {
+    const api = window.InventoryStrategyExport;
+    if (!row.paper_source || !row.word || !api?.exportMount) return `<span class="candidate-note">暂无可导出的规则来源</span>`;
+    // New-method batches are intentionally paper-only until their independent
+    // live execution adapter is approved.  Do not render an action that the
+    // backend will reject after the user clicks it.
+    if (row.mode === "NEW" || String(row.paper_source).startsWith("new-methods-")) {
+      return `<span class="candidate-note">仅纸上观察 · 暂不支持实盘导出</span>`;
+    }
+    return api.exportMount(row.paper_source, row.word, row.mode === "martin11" ? "martin11" : "fixed");
+  }
+
+  function variantMarkup(row) {
+    const accountId = String(row.paper_account_id || "");
+    const detailButton = accountId
+      ? `<button type="button" class="quality-button sf-account-detail-button" data-sf-account-detail="${esc(row.variant_id)}" aria-expanded="false">查看完整账户</button>`
+      : `<span class="candidate-note">没有纸上账户 ID</span>`;
+    return `<tr data-sf-variant-row="${esc(row.variant_id)}">
+      <th scope="row"><span class="family-readable-name">${esc(row.display_name || row.word)}</span><span class="inventory-sub">规则：${esc(row.word || "—")} · 来源：${esc(sourceLabel(row.paper_source || row.ref))} · ${accountId ? "已关联纸上账户" : "未关联纸上账户"}</span></th>
+      <td>${esc(row.mode || "—")}</td><td>${esc(row.paper_status || "—")}</td><td>${num(row.settled_trades ?? row.n300, 0)} 笔</td>
+      <td>${pct(row.winrate300)}</td><td>${money(row.pnl300)}</td><td>${money(row.max_drawdown)} / ${num(row.longest300, 0)} 次</td>
+      <td class="sf-variant-actions">${detailButton}${exportMarkup(row)}</td>
+    </tr>`;
+  }
+
+  function mountAccountDetail(button) {
+    const row = button.closest("tr[data-sf-variant-row]");
+    if (!row) return;
+    const existing = row.nextElementSibling;
+    if (existing?.classList.contains("sf-account-detail-row")) {
+      existing.remove();
+      button.setAttribute("aria-expanded", "false");
+      return;
+    }
+    const parent = row.closest(".sf-detail-inline");
+    const variant = parent?._sfVariants?.get(button.dataset.sfAccountDetail);
+    if (!variant) return;
+    const detail = document.createElement("tr");
+    detail.className = "sf-account-detail-row";
+    detail.innerHTML = `<td colspan="8"><div class="sf-account-detail-inline" aria-live="polite"></div></td>`;
+    row.after(detail);
+    const panel = detail.querySelector(".sf-account-detail-inline");
+    const paper = window.PaperUI;
+    if (!paper?.accountMount) {
+      panel.innerHTML = `<div class="sf-detail-error">账户详情组件未加载。请按 Ctrl+F5 强制刷新完整目录。</div>`;
+      return;
+    }
+    const ruleKey = `${variant.paper_source}:${variant.paper_account_id}:rules`;
+    const ruleBlock = `<details class="sf-account-rules" data-fold="${esc(ruleKey)}"><summary>策略规则、成交口径与历史参考</summary><div data-persist-key="sf-rules:${esc(ruleKey)}" data-rule-source="${esc(variant.paper_source)}" data-rule-id="${esc(variant.word)}" data-rule-sizing="${esc(variant.mode || "fixed")}"><p role="status">展开后读取该批次冻结规则…</p></div></details>`;
+    panel.innerHTML = ruleBlock + paper.accountMount(variant.paper_source, accountSnapshot(variant), []);
+    button.setAttribute("aria-expanded", "true");
+    paper.refreshAccounts?.(panel);
+    paper.refreshRules?.(panel);
+  }
+
   async function loadDetail(open) {
     const familyId = open.dataset.family;
     const existing = open.closest("tr")?.nextElementSibling;
@@ -137,7 +215,9 @@
       const emptyNote = variants.length && variants.every((row) => Number(row.settled_trades ?? row.n300 ?? 0) === 0)
         ? `<p class="candidate-note sf-no-trades">该来源下的纸上版本目前尚未成交，所以胜率、收益和回撤显示为“—/0”；这不是明细丢失。</p>` : "";
       panel.innerHTML = `<div class="sf-detail-heading"><div><strong>${esc(payload.variants?.[0]?.display_name || "策略族明细")}</strong><span>${num(payload.total, 0)} 个纸上版本 · 来源：${esc(sourceLabel(source))}</span></div><button type="button" class="quality-button" data-sf-close>收起</button></div>
-        ${emptyNote}<div class="table-scroll"><table class="candidate-table sf-detail-table"><thead><tr><th>策略版本</th><th>金额模式</th><th>纸上状态</th><th>已结算</th><th>胜率</th><th>净收益</th><th>最大回撤 / 连亏</th></tr></thead><tbody>${variants.map((row) => `<tr><th scope="row"><span class="family-readable-name">${esc(row.display_name || row.word)}</span><span class="inventory-sub">来源：${esc(sourceLabel(row.paper_source || row.ref))} · 内部账户 ${esc(row.variant_id)}</span></th><td>${esc(row.mode || "—")}</td><td>${esc(row.paper_status || "—")}</td><td>${num(row.settled_trades ?? row.n300, 0)} 笔</td><td>${pct(row.winrate300)}</td><td>${money(row.pnl300)}</td><td>${money(row.max_drawdown)} / ${num(row.longest300, 0)} 次</td></tr>`).join("") || '<tr><td colspan="7">没有纸上子项</td></tr>'}</tbody></table></div>`;
+        <p class="candidate-note">子项只先显示轻量摘要；点击“查看完整账户”后，会复用“全部策略”的账户详情、曲线、轮次、连亏、手续费和成交诊断。导出只包含规则包，不会把纸上余额、持仓或历史回测导入实盘。</p>
+        ${emptyNote}<div class="table-scroll"><table class="candidate-table sf-detail-table"><thead><tr><th>策略版本</th><th>金额模式</th><th>纸上状态</th><th>已结算</th><th>胜率</th><th>净收益</th><th>最大回撤 / 连亏</th><th>操作</th></tr></thead><tbody>${variants.map(variantMarkup).join("") || '<tr><td colspan="8">没有纸上子项</td></tr>'}</tbody></table></div>`;
+      panel._sfVariants = new Map(variants.map((row) => [String(row.variant_id), row]));
     } catch (error) {
       if (serial === detailRequest) panel.innerHTML = `<div class="sf-detail-error">详情读取失败：${esc(error.message || error)}</div>`;
     }
@@ -158,6 +238,13 @@
     });
     $("sf-refresh")?.addEventListener("click", () => { loaded = false; page = 1; load(); });
     document.addEventListener("click", (event) => {
+      const exportButton = event.target.closest?.("button[data-export-strategy]");
+      if (exportButton) {
+        window.InventoryStrategyExport?.handleExport?.(exportButton);
+        return;
+      }
+      const accountButton = event.target.closest?.("[data-sf-account-detail]");
+      if (accountButton) { mountAccountDetail(accountButton); return; }
       const open = event.target.closest?.(".strategy-family-open");
       if (open) { loadDetail(open); return; }
       if (event.target.closest?.("[data-sf-close]")) { event.target.closest(".sf-detail-row")?.remove(); return; }

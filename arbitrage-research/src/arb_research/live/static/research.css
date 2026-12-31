@@ -67,7 +67,15 @@
 .sf-detail-loading, .sf-detail-error { padding: 16px 4px; color: var(--color-secondary-text); }
 .sf-detail-error { color: var(--color-danger); }
 .sf-no-trades { margin: 0 0 12px; padding: 10px 12px; border-left: 3px solid var(--color-warning); background: color-mix(in srgb, var(--color-warning) 8%, transparent); }
-.sf-detail-table { min-width: 820px; }
+.sf-detail-table { min-width: 1060px; }
+.sf-detail-table .sf-variant-actions { min-width: 250px; display: grid; gap: 8px; align-content: start; }
+.sf-detail-table .sf-account-detail-button { justify-self: start; }
+.sf-detail-table .strategy-export { margin: 0; padding: 0; border: 0; background: transparent; }
+.sf-detail-table .strategy-export .candidate-note { display: block; margin: 4px 0 0; font-size: 11px; }
+.sf-account-detail-row > td { padding: 0; border-bottom: 1px solid rgba(148, 163, 184, .18); }
+.sf-account-detail-inline { padding: 12px 14px 18px 24px; background: rgba(3, 8, 20, .22); }
+.sf-account-detail-inline .paper-account-detail { margin-top: 10px; }
+.sf-account-detail-inline .paper-preview { margin-bottom: 10px; }
 @media (max-width: 600px) { .sf-detail-inline { padding-left: 14px; } }
 .chart-legend { display: flex; flex-wrap: wrap; gap: 20px; font-size: 13px; }
 .chart-legend .leg-a { color: var(--color-primary); }

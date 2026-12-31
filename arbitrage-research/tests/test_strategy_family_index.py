@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import json
 import lzma
 import time
 
@@ -96,3 +97,23 @@ def test_index_reads_xz_source(tmp_path):
     result = index.families(page=1, page_size=20, group_mode="mirror", bothDelayOnly="1")
     assert index.status()["status"] == "ready"
     assert result["total"] == 1
+
+
+def test_paper_index_keeps_real_account_id_for_lazy_details_and_export(tmp_path):
+    journal = tmp_path / "inventory.ndjson"
+    account = {
+        "id": "inventory:T073:martin11", "rule": "T073", "name": "ATR距离≥1.0",
+        "sizing": "martin11", "wins": 3, "losses": 1, "pnl": "4.25",
+        "cash": "2051.25", "maxDrawdown": "2.0", "maxLossStreak": 1,
+        "initialCapital": "2047", "startedUs": 123456789,
+    }
+    journal.write_text(json.dumps({"accountId": account["id"], "account": account}) + "\n", encoding="utf-8")
+    index = StrategyFamilyIndex(tmp_path / "data", paper_journals={"inventory": journal})
+    index._build()
+
+    family = index.families(page=1, page_size=20, group_mode="mirror")["rows"][0]["family_id"]
+    variant = index.family(family, page=1, page_size=20, group_mode="mirror")["variants"][0]
+    assert variant["paper_account_id"] == account["id"]
+    assert variant["paper_source"] == "inventory"
+    assert variant["paper_wins"] == 3
+    assert index._read_metadata()["schemaVersion"] == 3
