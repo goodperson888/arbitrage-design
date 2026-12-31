@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import time
 
 from arb_research.live.strategy_family_index import StrategyFamilyIndex, family_keys
@@ -63,3 +64,19 @@ def test_index_reuses_metadata_and_rebuilds_after_source_change(tmp_path):
         index._worker.join(timeout=5)
     assert index.status()["status"] == "ready"
     assert index.status()["sourceHash"] != before
+
+
+def test_index_reads_compressed_source(tmp_path):
+    plain = tmp_path / "source.csv"
+    compressed = tmp_path / "source.csv.gz"
+    write_source(plain)
+    with plain.open("rb") as source, compressed.open("wb") as raw:
+        with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as target:
+            target.write(source.read())
+
+    index = StrategyFamilyIndex(tmp_path, compressed)
+    index._build()
+    result = index.families(page=1, page_size=20, group_mode="mirror", bothDelayOnly="1")
+    assert index.status()["status"] == "ready"
+    assert result["total"] == 1
+    assert result["rows"][0]["variant_count"] == 2

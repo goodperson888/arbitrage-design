@@ -71,6 +71,8 @@ def test_application_copy_from_actual_repository_preserves_sources(tmp_path):
     assert report["omittedFiles"] > 200
     assert {name for name in actual if name.endswith(".md")} == {"使用说明.md"}
     assert (app / "使用说明.md").read_bytes() == (ROOT / "tools/windows/customer-guide.md").read_bytes()
+    assert (app / "arbitrage-research/configs/research/T123_strategy_candidates.csv.gz").is_file()
+    assert not (app / "arbitrage-research/outputs/T123/T123_分类候选_两延迟交集.csv").exists()
     assert (ROOT / "00-总设计文档.md").read_bytes() == original
     assert not (app / 'arbitrage-live').exists()
     assert not (app / 'arbitrage-realtime').exists()
