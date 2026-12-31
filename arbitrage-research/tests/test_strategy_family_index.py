@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import lzma
 import time
 
 from arb_research.live.strategy_family_index import StrategyFamilyIndex, family_keys
@@ -80,3 +81,18 @@ def test_index_reads_compressed_source(tmp_path):
     assert index.status()["status"] == "ready"
     assert result["total"] == 1
     assert result["rows"][0]["variant_count"] == 2
+
+
+def test_index_reads_xz_source(tmp_path):
+    plain = tmp_path / "source.csv"
+    compressed = tmp_path / "source.csv.xz"
+    write_source(plain)
+    with plain.open("rb") as source, compressed.open("wb") as raw:
+        with lzma.LZMAFile(raw, mode="wb", preset=6) as target:
+            target.write(source.read())
+
+    index = StrategyFamilyIndex(tmp_path, compressed)
+    index._build()
+    result = index.families(page=1, page_size=20, group_mode="mirror", bothDelayOnly="1")
+    assert index.status()["status"] == "ready"
+    assert result["total"] == 1

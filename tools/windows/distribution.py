@@ -30,7 +30,7 @@ FILES = {
         "arbitrage-research/src/arb_research/live/static/vendor/echarts-LICENSE.txt",
         "arbitrage-research/configs/research/cross_market_5m_validation_v1.json",
         "arbitrage-research/configs/research/cross_market_15m_validation_v1.json",
-        "arbitrage-research/configs/research/T123_strategy_candidates.csv.gz",
+        "arbitrage-research/configs/research/T123_strategy_candidates.csv.xz",
     )
 }
 FILES["tools/windows/customer-guide.md"] = "使用说明.md"

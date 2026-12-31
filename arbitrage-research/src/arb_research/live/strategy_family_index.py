@@ -12,6 +12,7 @@ import csv
 import gzip
 import hashlib
 import json
+import lzma
 import os
 from pathlib import Path
 import sqlite3
@@ -20,7 +21,11 @@ import time
 from typing import Any
 
 
-DEFAULT_SOURCE_NAMES = ("T123_strategy_candidates.csv.gz", "T123_分类候选_两延迟交集.csv")
+DEFAULT_SOURCE_NAMES = (
+    "T123_strategy_candidates.csv.xz",
+    "T123_strategy_candidates.csv.gz",
+    "T123_分类候选_两延迟交集.csv",
+)
 GROUP_MODES = {"mirror", "rotation", "core", "variant"}
 
 
@@ -229,7 +234,7 @@ class StrategyFamilyIndex:
                      "WHEN excluded.category = '' OR instr('|' || variants.category || '|', '|' || excluded.category || '|') > 0 " \
                      "THEN variants.category ELSE variants.category || '|' || excluded.category END"
             count = 0
-            opener = gzip.open if source.suffix == ".gz" else open
+            opener = (lzma.open if source.suffix == ".xz" else gzip.open if source.suffix == ".gz" else open)
             with opener(source, "rt", encoding="utf-8-sig", newline="") as handle:
                 reader = csv.DictReader(handle)
                 for source_row, raw in enumerate(reader, 2):
