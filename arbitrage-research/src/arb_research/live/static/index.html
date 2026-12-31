@@ -28,6 +28,7 @@
     <script src="/comparison-clients.js" defer></script>
     <script src="/live-comparison.js" defer></script>
     <script src="/data-hub.js" defer></script>
+    <script src="/strategy-families.js" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main">跳到主要内容</a>
@@ -80,6 +81,7 @@
       <nav class="monitor-tabs" role="tablist" aria-label="纸上研究主导航">
         <button id="tab-original" role="tab" aria-selected="true" aria-controls="panel-original" type="button">实时监控</button>
         <button id="tab-strategies" role="tab" aria-selected="false" aria-controls="panel-strategies" tabindex="-1" type="button">策略观察</button>
+        <button id="tab-strategy-families" role="tab" aria-selected="false" aria-controls="panel-strategy-families" tabindex="-1" type="button">策略族筛选</button>
         <button id="tab-funnel" role="tab" aria-selected="false" aria-controls="panel-funnel" tabindex="-1" type="button">策略漏斗</button>
         <button id="tab-partners" role="tab" aria-selected="false" aria-controls="panel-partners" tabindex="-1" type="button">组合研究</button>
         <button id="tab-quality" role="tab" aria-selected="false" aria-controls="panel-quality" tabindex="-1" type="button">数据校验</button>
@@ -410,6 +412,25 @@
           <p id="inventory-version"></p>
         </details>
       </section>
+      </section>
+      <section id="panel-strategy-families" class="monitor-pane" role="tabpanel" aria-labelledby="tab-strategy-families" hidden>
+        <section class="panel strategy-family-panel">
+          <div class="panel-heading compact"><div><p class="section-label">T123 · 独立研究索引</p><h2>策略族筛选</h2></div><button id="sf-refresh" type="button">刷新索引</button></div>
+          <p class="candidate-note">外层只显示策略族，筛选仍逐条子策略执行；UP/DOWN 镜像和循环旋转只归并展示，不合并真实收益，也不能直接作为下单策略。点击族名后才加载子项。</p>
+          <div class="candidate-toolbar inventory-controls strategy-family-controls">
+            <label>展示归并<select id="sf-group"><option value="mirror">UP/DOWN 镜像族</option><option value="rotation">循环旋转族</option><option value="core">核心策略</option><option value="variant">具体规则版本</option></select></label>
+            <label>搜索<input id="sf-search" type="search" placeholder="序列、参考方向、间隔或族ID"></label>
+            <label>排序<select id="sf-sort"><option value="variants">子策略数量</option><option value="winrate">最高胜率</option><option value="pnl">最高收益</option><option value="name">族ID</option></select></label>
+            <label>最低双延迟成交<input id="sf-min-trades" type="number" min="0" step="1" placeholder="默认研究门槛"></label>
+            <label>最低双延迟胜率<input id="sf-min-win" type="number" min="0" max="100" step="0.1" placeholder="不限">%</label>
+            <label class="sf-check"><input id="sf-both-delay" type="checkbox" checked> 两延迟都满足</label>
+          </div>
+          <p id="sf-status" class="candidate-note" role="status">打开后建立/读取独立索引</p>
+          <div id="sf-summary" class="strategy-family-summary"></div>
+          <div class="table-scroll"><table class="candidate-table strategy-family-table"><thead><tr><th>策略族</th><th>子项 / 核心</th><th>通过子项</th><th>间隔范围</th><th>最高胜率<br>300ms / 1秒</th><th>最高收益<br>300ms / 1秒</th><th>操作</th></tr></thead><tbody id="sf-rows"><tr><td colspan="7">等待索引</td></tr></tbody></table></div>
+          <div id="sf-pagination"></div>
+          <section id="sf-detail" class="strategy-family-detail" hidden aria-live="polite"></section>
+        </section>
       </section>
       <section id="panel-funnel" class="monitor-pane" role="tabpanel" aria-labelledby="tab-funnel" hidden>
         <section class="panel">

@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+import csv
+import time
+
+from arb_research.live.strategy_family_index import StrategyFamilyIndex, family_keys
+
+
+FIELDS = [
+    "category", "minutes", "offset", "ref", "word", "mode", "delay_pair", "n300", "n1s",
+    "pnl300", "pnl1s", "winrate300", "winrate1s", "longest300", "longest1s", "across300", "across1s",
+]
+
+
+def write_source(path):
+    rows = [
+        ["C1", 5, 0, "binance", "ABBA", 0, "300+1000", 80, 90, 2, 3, .60, .70, 4, 3, 4, 3],
+        ["C1", 5, 0, "binance", "BAAB", 0, "300+1000", 80, 90, 1, 2, .55, .65, 5, 4, 5, 4],
+        ["C2", 10, 1, "poly", "AABB", 1, "300+1000", 20, 20, -1, -2, .45, .40, 8, 8, 8, 8],
+    ]
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(FIELDS)
+        writer.writerows(rows)
+
+
+def test_family_keys_preserve_variants_but_group_rotations_and_mirrors():
+    a = family_keys({"minutes": "5", "offset": "0", "ref": "r", "word": "ABBA", "mode": "0"})
+    b = family_keys({"minutes": "5", "offset": "0", "ref": "r", "word": "BAAB", "mode": "0"})
+    assert a["variant_id"] != b["variant_id"]
+    assert a["rotation_family_id"] == b["rotation_family_id"]
+    assert a["mirror_family_id"] == b["mirror_family_id"]
+
+
+def test_index_filters_children_before_family_aggregation(tmp_path):
+    source = tmp_path / "source.csv"
+    write_source(source)
+    index = StrategyFamilyIndex(tmp_path, source)
+    index._build()
+
+    family_rows = index.families(page=1, page_size=20, group_mode="mirror", bothDelayOnly="1")
+    assert family_rows["total"] == 1  # the low-quality C2 row is removed before grouping
+    assert family_rows["rows"][0]["variant_count"] == 2
+    family_id = family_rows["rows"][0]["family_id"]
+    details = index.family(family_id, page=1, page_size=20, group_mode="mirror")
+    assert details["total"] == 2
+    assert {row["word"] for row in details["variants"]} == {"ABBA", "BAAB"}
+
+
+def test_index_reuses_metadata_and_rebuilds_after_source_change(tmp_path):
+    source = tmp_path / "source.csv"
+    write_source(source)
+    index = StrategyFamilyIndex(tmp_path, source)
+    index._build()
+    assert index.status()["status"] == "ready"
+    before = index.status()["sourceHash"]
+    assert index.ensure()["status"] == "ready"
+    time.sleep(0.001)
+    with source.open("a", encoding="utf-8") as handle:
+        handle.write("\n")
+    assert index.ensure()["status"] in {"queued", "building", "stale"}
+    if index._worker:
+        index._worker.join(timeout=5)
+    assert index.status()["status"] == "ready"
+    assert index.status()["sourceHash"] != before

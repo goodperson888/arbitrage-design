@@ -36,6 +36,13 @@
 .research-badge.warning { color: var(--color-warning); }
 .research-positive { color: var(--color-success); }
 .research-negative { color: var(--color-danger); }
+.strategy-family-controls { align-items: end; }
+.strategy-family-controls .sf-check { align-self: center; display: flex; gap: 8px; align-items: center; color: var(--color-secondary-text); }
+.strategy-family-table .strategy-family-open { color: var(--color-primary); background: transparent; border: 0; padding: 0; font: inherit; cursor: pointer; text-align: left; }
+.strategy-family-table .strategy-family-open:hover { text-decoration: underline; }
+.strategy-family-summary { margin: 8px 0 12px; color: var(--color-secondary-text); font-size: 13px; }
+.strategy-family-detail { margin-top: 20px; padding: 16px; border: 1px solid var(--color-border); border-radius: 10px; background: var(--color-surface); }
+.strategy-family-detail h3 { margin: 0; }
 .chart-legend { display: flex; flex-wrap: wrap; gap: 20px; font-size: 13px; }
 .chart-legend .leg-a { color: var(--color-primary); }
 .chart-legend .leg-b { color: var(--color-accent); }
