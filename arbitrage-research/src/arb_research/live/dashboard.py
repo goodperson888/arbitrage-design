@@ -245,7 +245,7 @@ class DashboardServer:
                     return
                 if url.path == "/api/strategy-families":
                     args = parse_qs(url.query, keep_blank_values=True, max_num_fields=24)
-                    allowed = {"page", "pageSize", "search", "sort", "groupMode", "category", "minTrades", "minWinRate", "bothDelayOnly"}
+                    allowed = {"page", "pageSize", "search", "sort", "groupMode", "category", "minTrades", "minWinRate", "bothDelayOnly", "paperSource"}
                     if set(args) - allowed or any(len(values) != 1 for values in args.values()):
                         self._send(json.dumps({"error": "策略族筛选参数无效"}, ensure_ascii=False).encode(), "application/json", 400)
                         return
@@ -260,7 +260,7 @@ class DashboardServer:
                                 page=int(value("page", "1") or 1), page_size=int(value("pageSize", "30") or 30),
                                 search=value("search"), sort=value("sort", "variants"), group_mode=value("groupMode", "mirror"),
                                 category=value("category"), minTrades=value("minTrades"), minWinRate=value("minWinRate"),
-                                bothDelayOnly=value("bothDelayOnly", "1"))
+                                bothDelayOnly=value("bothDelayOnly", "1"), paperSource=value("paperSource"))
                     except (ValueError, RuntimeError) as exc:
                         self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
                         return
@@ -269,7 +269,7 @@ class DashboardServer:
                 if url.path.startswith("/api/strategy-family/"):
                     family_id = unquote(url.path.removeprefix("/api/strategy-family/")).strip()
                     args = parse_qs(url.query, keep_blank_values=True, max_num_fields=24)
-                    allowed = {"page", "pageSize", "groupMode", "category", "minTrades", "minWinRate", "bothDelayOnly", "includeFailed"}
+                    allowed = {"page", "pageSize", "groupMode", "category", "minTrades", "minWinRate", "bothDelayOnly", "includeFailed", "paperSource"}
                     if not family_id or set(args) - allowed or any(len(values) != 1 for values in args.values()):
                         self._send(json.dumps({"error": "策略族详情参数无效"}, ensure_ascii=False).encode(), "application/json", 400)
                         return
@@ -285,7 +285,7 @@ class DashboardServer:
                                 family_id, page=int(value("page", "1") or 1), page_size=int(value("pageSize", "30") or 30),
                                 group_mode=value("groupMode", "mirror"), include_failed=value("includeFailed", "1") != "0",
                                 category=value("category"), minTrades=value("minTrades"), minWinRate=value("minWinRate"),
-                                bothDelayOnly=value("bothDelayOnly", "1"))
+                                bothDelayOnly=value("bothDelayOnly", "1"), paperSource=value("paperSource"))
                     except (ValueError, RuntimeError) as exc:
                         self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
                         return

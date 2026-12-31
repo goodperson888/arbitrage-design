@@ -30,7 +30,7 @@ GROUP_MODES = {"mirror", "rotation", "core", "variant"}
 # needlessly competes with the monitor.  A short debounce keeps the previous
 # complete index available while a refresh runs in the background.
 REBUILD_DEBOUNCE_SECONDS = 10.0
-INDEX_SCHEMA_VERSION = 3
+INDEX_SCHEMA_VERSION = 4
 
 
 def _rotation(word: str) -> str:
@@ -87,14 +87,29 @@ def _strategy_display_name(account: dict[str, Any], rule: str, source: str) -> s
     research markdown or importing local backtest output.
     """
     name = str(account.get("name") or "").strip()
-    if source.startswith("new-methods-") and rule:
-        try:
-            from .candidates.new_methods_registry import REGISTRY as new_registry
-            spec = next((item for item in new_registry.get("strategies", ()) if item.get("id") == rule), None)
-            if spec and spec.get("name"):
+    # Journals from older batches often stored only H092-01/T073_A5_NONE in
+    # ``name``.  Resolve the frozen application registries regardless of the
+    # journal source prefix; source names differ between principal/FOK/V2
+    # batches even though they point at the same strategy definition.
+    registries = []
+    try:
+        from .candidates.inventory import REGISTRY as inventory_registry
+        registries.append(inventory_registry)
+    except (ImportError, AttributeError, TypeError):
+        pass
+    try:
+        from .candidates.new_methods_registry import REGISTRY as new_registry
+        registries.append(new_registry)
+    except (ImportError, AttributeError, TypeError):
+        pass
+    for registry in registries:
+        spec = next((item for item in registry.get("strategies", ()) if item.get("id") == rule), None)
+        if spec and spec.get("name"):
+            # Keep a deliberately customized human name if the journal has
+            # one, but replace bare rule codes and stale code-only labels.
+            if not name or name == rule or name.startswith(("H092-", "H093-", "H094-", "H095-")):
                 return str(spec["name"])
-        except (ImportError, AttributeError, TypeError):
-            pass
+            break
     return name or rule
 
 
@@ -514,6 +529,14 @@ class StrategyFamilyIndex:
         if category:
             clauses.append("category = ?")
             values.append(category)
+        paper_source = str(args.get("paperSource", "")).strip()
+        if paper_source:
+            if paper_source == "new-methods":
+                clauses.append("paper_source LIKE ?")
+                values.append("%methods%")
+            else:
+                clauses.append("paper_source = ?")
+                values.append(paper_source)
         return clauses, values
 
     def _db_ready(self) -> sqlite3.Connection:
@@ -551,9 +574,17 @@ class StrategyFamilyIndex:
                        max(max_drawdown) AS drawdown_best,
                        sum(CASE WHEN n300 > 0 THEN 1 ELSE 0 END) AS passed_count
                 FROM variants WHERE {where} GROUP BY {group_col}
-                ORDER BY {order}, family_label LIMIT ? OFFSET ?""", (*values, size, (current - 1) * size)).fetchall()
+                ORDER BY CASE
+                    WHEN min(paper_source) LIKE '%methods%' THEN 0
+                    WHEN min(paper_source) = 't121-v1' THEN 1
+                    WHEN min(paper_source) = 'inventory' THEN 2
+                    WHEN min(paper_source) = 'legacy' THEN 3
+                    ELSE 4 END, {order}, family_label LIMIT ? OFFSET ?""", (*values, size, (current - 1) * size)).fetchall()
+            source_options = db.execute("""SELECT paper_source AS source, count(*) AS variants
+                                           FROM variants GROUP BY paper_source ORDER BY variants DESC, source""").fetchall()
         return {"ready": True, "rows": [dict(row) for row in rows], "total": total, "page": current,
-                "pageSize": size, "totalPages": pages, "groupMode": group_mode, "index": self.status()}
+                "pageSize": size, "totalPages": pages, "groupMode": group_mode,
+                "sources": [dict(row) for row in source_options], "index": self.status()}
 
     def family(self, family_id: str, *, page=1, page_size=30, group_mode="mirror", include_failed=True, **filters) -> dict[str, Any]:
         group_mode = group_mode if group_mode in GROUP_MODES else "mirror"

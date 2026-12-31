@@ -55,6 +55,9 @@
 .row-chevron { display: inline-block; flex: 0 0 auto; font-size: 18px; line-height: 1; transition: transform 160ms ease; }
 .row-chevron.is-open { transform: rotate(90deg); }
 .sf-source-badge { display: inline-flex; align-items: center; min-height: 24px; padding: 2px 9px; border-radius: 999px; background: color-mix(in srgb, var(--color-success) 14%, transparent); color: var(--color-success); font-size: 12px; }
+.sf-source-chip, .sf-status-chip { display: inline-flex; align-items: center; width: fit-content; min-height: 22px; padding: 2px 8px; border: 1px solid rgba(148, 163, 184, .24); border-radius: 999px; color: var(--color-secondary-text); background: rgba(15, 23, 42, .48); font-size: 11px; line-height: 1.3; }
+.sf-status-chip { color: var(--color-primary); border-color: color-mix(in srgb, var(--color-primary) 30%, transparent); }
+.strategy-family-table .sf-source-chip { margin-top: 6px; }
 .strategy-family-summary { min-height: 24px; margin: 8px 0 12px; color: var(--color-secondary-text); font-size: 13px; }
 .sf-empty { display: grid; gap: 6px; justify-items: center; min-height: 180px; padding: 28px 16px; color: var(--color-secondary-text); text-align: center; align-content: center; }
 .sf-empty strong { color: var(--color-foreground); font-size: 15px; }
@@ -67,16 +70,33 @@
 .sf-detail-loading, .sf-detail-error { padding: 16px 4px; color: var(--color-secondary-text); }
 .sf-detail-error { color: var(--color-danger); }
 .sf-no-trades { margin: 0 0 12px; padding: 10px 12px; border-left: 3px solid var(--color-warning); background: color-mix(in srgb, var(--color-warning) 8%, transparent); }
-.sf-detail-table { min-width: 1060px; }
-.sf-detail-table .sf-variant-actions { min-width: 250px; display: grid; gap: 8px; align-content: start; }
-.sf-detail-table .sf-account-detail-button { justify-self: start; }
-.sf-detail-table .strategy-export { margin: 0; padding: 0; border: 0; background: transparent; }
-.sf-detail-table .strategy-export .candidate-note { display: block; margin: 4px 0 0; font-size: 11px; }
-.sf-account-detail-row > td { padding: 0; border-bottom: 1px solid rgba(148, 163, 184, .18); }
-.sf-account-detail-inline { padding: 12px 14px 18px 24px; background: rgba(3, 8, 20, .22); }
+.sf-detail-guide { display: grid; gap: 4px; margin: 0 0 14px; padding: 11px 13px; border-left: 3px solid var(--color-accent); border-radius: 8px; background: color-mix(in srgb, var(--color-accent) 8%, transparent); color: var(--color-secondary-text); font-size: 12px; line-height: 1.55; }
+.sf-detail-guide strong { color: var(--color-foreground); }
+.sf-variant-list { display: grid; gap: 10px; }
+.sf-variant-card { overflow: hidden; border: 1px solid rgba(148, 163, 184, .2); border-radius: 12px; background: rgba(8, 13, 25, .48); box-shadow: 0 8px 24px rgba(0, 0, 0, .12); }
+.sf-variant-card:hover { border-color: color-mix(in srgb, var(--color-primary) 48%, transparent); }
+.sf-variant-head { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; padding: 13px 15px 8px; }
+.sf-variant-name { color: var(--color-primary); font-size: 15px; font-weight: 700; line-height: 1.4; overflow-wrap: anywhere; }
+.sf-variant-subtitle { margin-top: 4px; color: var(--color-secondary-text); font-size: 11px; }
+.sf-variant-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 0 15px 10px; color: var(--color-secondary-text); font-size: 11px; }
+.sf-variant-actions { display: grid; gap: 7px; justify-items: end; min-width: 190px; }
+.sf-variant-actions .strategy-export { margin: 0; padding: 0; border: 0; background: transparent; }
+.sf-variant-actions .strategy-export .candidate-note { display: block; max-width: 220px; margin: 0; font-size: 11px; text-align: right; }
+.sf-account-detail-button { display: inline-flex; gap: 6px; align-items: center; }
+.sf-variant-chevron { display: inline-block; font-size: 17px; line-height: 1; transition: transform 160ms ease; }
+.sf-variant-chevron.is-open { transform: rotate(90deg); }
+.sf-variant-metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; padding: 0 15px 14px; }
+.sf-variant-metrics > div { display: grid; gap: 3px; min-width: 0; padding: 8px 9px; border: 1px solid rgba(148, 163, 184, .14); border-radius: 8px; background: rgba(15, 23, 42, .42); }
+.sf-variant-metrics span { color: var(--color-secondary-text); font-size: 10px; }
+.sf-variant-metrics strong { color: var(--color-foreground); font-size: 13px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.sf-variant-metrics strong.is-positive { color: var(--color-success); }
+.sf-variant-metrics strong.is-negative { color: var(--color-danger); }
+.sf-account-detail-row { border-top: 1px solid rgba(148, 163, 184, .18); }
+.sf-account-detail-inline { padding: 12px 14px 18px; background: rgba(3, 8, 20, .34); }
 .sf-account-detail-inline .paper-account-detail { margin-top: 10px; }
 .sf-account-detail-inline .paper-preview { margin-bottom: 10px; }
-@media (max-width: 600px) { .sf-detail-inline { padding-left: 14px; } }
+@media (max-width: 900px) { .sf-variant-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 600px) { .sf-detail-inline { padding-left: 14px; padding-right: 14px; } .sf-variant-head { display: grid; } .sf-variant-actions { justify-items: start; min-width: 0; } .sf-variant-actions .strategy-export .candidate-note { text-align: left; } .sf-variant-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .chart-legend { display: flex; flex-wrap: wrap; gap: 20px; font-size: 13px; }
 .chart-legend .leg-a { color: var(--color-primary); }
 .chart-legend .leg-b { color: var(--color-accent); }

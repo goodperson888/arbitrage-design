@@ -416,13 +416,14 @@
       <section id="panel-strategy-families" class="monitor-pane" role="tabpanel" aria-labelledby="tab-strategy-families" hidden>
         <section class="panel strategy-family-panel">
           <div class="panel-heading compact"><div><p class="section-label">纸上交易 · 独立索引</p><h2>策略族筛选</h2><span class="sf-source-badge">纸上账本累计统计</span></div><button id="sf-refresh" type="button">刷新统计</button></div>
-          <p class="candidate-note">这里和“全部策略、早期候选、爆量与锥形”使用同一份纸上交易账本。策略族只是查看方式，不会改变子策略定义，也不会把本地回测候选自动加入纸上交易。筛选条件与其他纸上策略相同，点击一行可在原行下方展开明细。</p>
+          <p class="candidate-note">这里和“全部策略、早期候选、爆量与锥形”使用同一份纸上交易账本。策略族只是查看方式，不会改变子策略定义，也不会把本地回测候选自动加入纸上交易。来源筛选用于区分原有候选、新方法批次和爆量/锥形，不会把不同批次合并成同一个账户；点击一行可在原行下方展开明细。</p>
           <details class="paper-filters panel strategy-family-filters" open>
             <summary>筛选账户 · 所有条件同时满足 <span class="inventory-sub">策略族视图</span></summary>
             <div class="paper-filter-grid">
               <label>搜索<input id="sf-search" type="search" placeholder="策略名称、规则或金额模式"></label>
               <label>最低已结算样本<input id="sf-min-trades" type="number" min="0" step="1" placeholder="不限"></label>
               <label>最低纸上胜率<input id="sf-min-win" type="number" min="0" max="100" step="0.1" placeholder="不限">%</label>
+              <label>纸上来源<select id="sf-source"><option value="new-methods" selected>新增方法批次（当前）</option><option value="">全部纸上来源（分开显示）</option></select></label>
               <label>展示归并<select id="sf-group"><option value="mirror">同一规则（合并固定/倍投）</option><option value="core">规则核心</option><option value="variant">具体金额版本</option></select></label>
               <label>排序<select id="sf-sort"><option value="variants">金额版本数量</option><option value="winrate">最高胜率</option><option value="pnl">最高收益</option><option value="name">名称</option></select></label>
               <button id="sf-reset" type="button">清空条件 · 查看全部</button>

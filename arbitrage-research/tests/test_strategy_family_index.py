@@ -116,4 +116,24 @@ def test_paper_index_keeps_real_account_id_for_lazy_details_and_export(tmp_path)
     assert variant["paper_account_id"] == account["id"]
     assert variant["paper_source"] == "inventory"
     assert variant["paper_wins"] == 3
-    assert index._read_metadata()["schemaVersion"] == 3
+    assert index._read_metadata()["schemaVersion"] == 4
+
+
+def test_paper_index_resolves_registry_name_even_for_v2_batch_source(tmp_path):
+    journal = tmp_path / "methods.ndjson"
+    account = {
+        "id": "principal-resume-methods-v2-d300:H092-01:martin11",
+        "rule": "H092-01", "name": "H092-01", "sizing": "martin11",
+        "wins": 1, "losses": 0, "pnl": "0.25", "cash": "2047.25",
+        "maxDrawdown": "0", "startedUs": 123456789,
+    }
+    journal.write_text(json.dumps({"accountId": account["id"], "account": account}) + "\n", encoding="utf-8")
+    index = StrategyFamilyIndex(tmp_path / "data", paper_journals={"principal-resume-methods-v2-d300": journal})
+    index._build()
+
+    result = index.families(page=1, page_size=20, group_mode="mirror", paperSource="principal-resume-methods-v2-d300")
+    assert result["sources"][0]["source"] == "principal-resume-methods-v2-d300"
+    assert index.families(page=1, page_size=20, group_mode="mirror", paperSource="new-methods")["total"] == 1
+    family = result["rows"][0]["family_id"]
+    variant = index.family(family, page=1, page_size=20, group_mode="mirror")["variants"][0]
+    assert variant["display_name"] == "近3局·末局反向"

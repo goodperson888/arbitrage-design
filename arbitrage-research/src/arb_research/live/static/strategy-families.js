@@ -11,8 +11,14 @@
     const value = String(source || "");
     if (value === "inventory") return "原有81条候选";
     if (value === "legacy") return "原策略";
+    if (value === "t121-v1") return "爆量与锥形";
     const match = value.match(/^new-methods-\d{8}-d(300|1000)$/);
     if (match) return `新方法首批 · ${match[1] === "1000" ? "1秒" : "300毫秒"}`;
+    if (value.includes("methods")) {
+      const delay = value.match(/-d(300|1000)$/)?.[1];
+      const base = value.replace(/-d(?:300|1000)$/, "").replace(/-methods-v2$/, "").replaceAll("-", " · ");
+      return `新增方法 · ${base}${delay ? ` · ${delay === "1000" ? "1秒" : "300毫秒"}` : ""}`;
+    }
     return value || "未标注来源";
   }
   let page = 1, pageSize = 30, loaded = false, request = 0, detailRequest = 0, pollTimer = null;
@@ -22,6 +28,7 @@
       page, pageSize, groupMode: $("sf-group")?.value || "mirror", sort: $("sf-sort")?.value || "variants",
       search: $("sf-search")?.value.trim() || "", minTrades: $("sf-min-trades")?.value || "",
       minWinRate: $("sf-min-win")?.value ? String(Number($("sf-min-win").value) / 100) : "",
+      paperSource: $("sf-source")?.value || "",
       bothDelayOnly: "0", ...extra,
     });
   }
@@ -43,8 +50,21 @@
     return `${label}${code}${range}`;
   }
 
+  function syncSourceOptions(payload) {
+    const select = $("sf-source");
+    if (!select) return;
+    const sources = (payload.sources || []).filter((row) => row?.source);
+    const signature = sources.map((row) => `${row.source}:${row.variants}`).join("|");
+    if (select.dataset.optionsKey === signature) return;
+    const selected = select.value || "new-methods";
+    select.innerHTML = `<option value="new-methods">新增方法批次（当前）</option><option value="">全部纸上来源（分开显示）</option>${sources.map((row) => `<option value="${esc(row.source)}">${esc(sourceLabel(row.source))} · ${num(row.variants, 0)}个子项</option>`).join("")}`;
+    select.value = selected === "new-methods" || selected === "" || sources.some((row) => row.source === selected) ? selected : "new-methods";
+    select.dataset.optionsKey = signature;
+  }
+
   function render(rows, payload) {
     const body = $("sf-rows"); if (!body) return;
+    syncSourceOptions(payload);
     // A ready response may carry stale=true while a newer paper-ledger
     // snapshot is rebuilt in the background.  Keep the rows visible in that
     // case; only the first build should replace the table with a loading state.
@@ -52,7 +72,7 @@
     const emptyTitle = building ? "纸上账本索引正在更新" : "没有符合条件的纸上策略族";
     const emptyHint = building ? "只读取纸上交易账本；完成后会自动刷新，不会加载本地回测候选。" : "可放宽最低结算笔数或胜率条件。";
     body.innerHTML = rows.length ? rows.map((row) => `<tr data-family-row="${esc(row.family_id)}">
-      <th scope="row"><button type="button" class="strategy-family-open" data-family="${esc(row.family_id)}" aria-expanded="false"><span class="row-chevron">›</span><span class="family-readable-name">${esc(readable(row))}</span></button><span class="inventory-sub">纸上累计 · ${num(row.variant_count, 0)} 个金额版本 · 来源：${esc(sourceLabel(row.paper_source))}</span></th>
+      <th scope="row"><button type="button" class="strategy-family-open" data-family="${esc(row.family_id)}" aria-expanded="false"><span class="row-chevron">›</span><span class="family-readable-name">${esc(readable(row))}</span></button><span class="inventory-sub">纸上累计 · ${num(row.variant_count, 0)} 个金额版本</span><span class="sf-source-chip">${esc(sourceLabel(row.paper_source))}</span></th>
       <td>${num(row.variant_count, 0)} / ${num(row.core_count, 0)}</td>
       <td>${num(row.passed_count, 0)} / ${num(row.variant_count, 0)}</td>
       <td>${row.trades_min_300 == null ? "—" : `${num(row.trades_min_300, 0)} 笔`}<span class="inventory-sub">族内最低结算笔数</span></td>
@@ -146,32 +166,32 @@
   function variantMarkup(row) {
     const accountId = String(row.paper_account_id || "");
     const detailButton = accountId
-      ? `<button type="button" class="quality-button sf-account-detail-button" data-sf-account-detail="${esc(row.variant_id)}" aria-expanded="false">查看完整账户</button>`
+      ? `<button type="button" class="quality-button sf-account-detail-button" data-sf-account-detail="${esc(row.variant_id)}" aria-expanded="false"><span class="sf-variant-chevron">›</span>查看完整账户</button>`
       : `<span class="candidate-note">没有纸上账户 ID</span>`;
-    return `<tr data-sf-variant-row="${esc(row.variant_id)}">
-      <th scope="row"><span class="family-readable-name">${esc(row.display_name || row.word)}</span><span class="inventory-sub">规则：${esc(row.word || "—")} · 来源：${esc(sourceLabel(row.paper_source || row.ref))} · ${accountId ? "已关联纸上账户" : "未关联纸上账户"}</span></th>
-      <td>${esc(row.mode || "—")}</td><td>${esc(row.paper_status || "—")}</td><td>${num(row.settled_trades ?? row.n300, 0)} 笔</td>
-      <td>${pct(row.winrate300)}</td><td>${money(row.pnl300)}</td><td>${money(row.max_drawdown)} / ${num(row.longest300, 0)} 次</td>
-      <td class="sf-variant-actions">${detailButton}${exportMarkup(row)}</td>
-    </tr>`;
+    return `<article class="sf-variant-card" data-sf-variant-row="${esc(row.variant_id)}">
+      <div class="sf-variant-head"><div><div class="sf-variant-name">${esc(row.display_name || row.word)}</div><div class="sf-variant-subtitle">规则：${esc(row.word || "—")} · ${esc(accountId ? "已关联纸上账户" : "未关联纸上账户")}</div></div><div class="sf-variant-actions">${detailButton}${exportMarkup(row)}</div></div>
+      <div class="sf-variant-meta"><span class="sf-source-chip">${esc(sourceLabel(row.paper_source || row.ref))}</span><span class="sf-status-chip">${esc(row.paper_status || "—")}</span><span>${esc(row.mode || "—")}</span></div>
+      <div class="sf-variant-metrics"><div><span>已结算</span><strong>${num(row.settled_trades ?? row.n300, 0)} 笔</strong></div><div><span>胜率</span><strong>${pct(row.winrate300)}</strong></div><div><span>净收益</span><strong class="${Number(row.pnl300) >= 0 ? "is-positive" : "is-negative"}">${money(row.pnl300)}</strong></div><div><span>最大回撤</span><strong>${money(row.max_drawdown)}</strong></div><div><span>最大连亏</span><strong>${num(row.longest300, 0)} 次</strong></div><div><span>当前余额</span><strong>${money(row.paper_cash)}</strong></div></div>
+    </article>`;
   }
 
   function mountAccountDetail(button) {
-    const row = button.closest("tr[data-sf-variant-row]");
+    const row = button.closest(".sf-variant-card[data-sf-variant-row]");
     if (!row) return;
-    const existing = row.nextElementSibling;
-    if (existing?.classList.contains("sf-account-detail-row")) {
+    const existing = row.querySelector(":scope > .sf-account-detail-row");
+    if (existing) {
       existing.remove();
       button.setAttribute("aria-expanded", "false");
+      button.querySelector(".sf-variant-chevron")?.classList.remove("is-open");
       return;
     }
     const parent = row.closest(".sf-detail-inline");
     const variant = parent?._sfVariants?.get(button.dataset.sfAccountDetail);
     if (!variant) return;
-    const detail = document.createElement("tr");
+    const detail = document.createElement("section");
     detail.className = "sf-account-detail-row";
-    detail.innerHTML = `<td colspan="8"><div class="sf-account-detail-inline" aria-live="polite"></div></td>`;
-    row.after(detail);
+    detail.innerHTML = `<div class="sf-account-detail-inline" aria-live="polite"></div>`;
+    row.append(detail);
     const panel = detail.querySelector(".sf-account-detail-inline");
     const paper = window.PaperUI;
     if (!paper?.accountMount) {
@@ -182,6 +202,7 @@
     const ruleBlock = `<details class="sf-account-rules" data-fold="${esc(ruleKey)}"><summary>策略规则、成交口径与历史参考</summary><div data-persist-key="sf-rules:${esc(ruleKey)}" data-rule-source="${esc(variant.paper_source)}" data-rule-id="${esc(variant.word)}" data-rule-sizing="${esc(variant.mode || "fixed")}"><p role="status">展开后读取该批次冻结规则…</p></div></details>`;
     panel.innerHTML = ruleBlock + paper.accountMount(variant.paper_source, accountSnapshot(variant), []);
     button.setAttribute("aria-expanded", "true");
+    button.querySelector(".sf-variant-chevron")?.classList.add("is-open");
     paper.refreshAccounts?.(panel);
     paper.refreshRules?.(panel);
   }
@@ -215,8 +236,8 @@
       const emptyNote = variants.length && variants.every((row) => Number(row.settled_trades ?? row.n300 ?? 0) === 0)
         ? `<p class="candidate-note sf-no-trades">该来源下的纸上版本目前尚未成交，所以胜率、收益和回撤显示为“—/0”；这不是明细丢失。</p>` : "";
       panel.innerHTML = `<div class="sf-detail-heading"><div><strong>${esc(payload.variants?.[0]?.display_name || "策略族明细")}</strong><span>${num(payload.total, 0)} 个纸上版本 · 来源：${esc(sourceLabel(source))}</span></div><button type="button" class="quality-button" data-sf-close>收起</button></div>
-        <p class="candidate-note">子项只先显示轻量摘要；点击“查看完整账户”后，会复用“全部策略”的账户详情、曲线、轮次、连亏、手续费和成交诊断。导出只包含规则包，不会把纸上余额、持仓或历史回测导入实盘。</p>
-        ${emptyNote}<div class="table-scroll"><table class="candidate-table sf-detail-table"><thead><tr><th>策略版本</th><th>金额模式</th><th>纸上状态</th><th>已结算</th><th>胜率</th><th>净收益</th><th>最大回撤 / 连亏</th><th>操作</th></tr></thead><tbody>${variants.map(variantMarkup).join("") || '<tr><td colspan="8">没有纸上子项</td></tr>'}</tbody></table></div>`;
+        <div class="sf-detail-guide"><strong>先看这里</strong><span>每个卡片对应一个独立纸上账户；点击“查看完整账户”展开曲线、轮次、连亏、手续费、成交诊断和冻结规则。旧批次不会并入新批次，只会在“来源”中单独显示。</span></div>
+        ${emptyNote}<div class="sf-variant-list">${variants.map(variantMarkup).join("") || '<div class="sf-empty"><strong>没有纸上子项</strong><span>该策略族暂时没有可展示的纸上账户。</span></div>'}</div>`;
       panel._sfVariants = new Map(variants.map((row) => [String(row.variant_id), row]));
     } catch (error) {
       if (serial === detailRequest) panel.innerHTML = `<div class="sf-detail-error">详情读取失败：${esc(error.message || error)}</div>`;
@@ -225,12 +246,13 @@
 
   function bind() {
     if (!$('panel-strategy-families')) return;
-    ["sf-group", "sf-sort", "sf-min-trades", "sf-min-win"].forEach((id) => $(id)?.addEventListener("change", () => { page = 1; load(); }));
+    ["sf-group", "sf-sort", "sf-source", "sf-min-trades", "sf-min-win"].forEach((id) => $(id)?.addEventListener("change", () => { page = 1; load(); }));
     let searchTimer; $("sf-search")?.addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { page = 1; load(); }, 280); });
     $("sf-reset")?.addEventListener("click", () => {
       $("sf-search").value = "";
       $("sf-min-trades").value = "";
       $("sf-min-win").value = "";
+      $("sf-source").value = "";
       $("sf-group").value = "mirror";
       $("sf-sort").value = "variants";
       page = 1;
