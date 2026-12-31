@@ -12,6 +12,24 @@
     if (value === "inventory") return "原有81条候选";
     if (value === "legacy") return "原策略";
     if (value === "t121-v1") return "爆量与锥形";
+    const sourceNames = [
+      [/^principal-fok-methods-v2/, "本金·首次FOK"],
+      [/^principal-continuous-methods-v2/, "本金·连续重试"],
+      [/^principal-resume-methods-v2/, "本金·恢复重试"],
+      [/^principal-fok-inventory-v2/, "本金·首次FOK·原81条"],
+      [/^principal-continuous-inventory-v2/, "本金·连续重试·原81条"],
+      [/^principal-resume-inventory-v2/, "本金·恢复重试·原81条"],
+      [/^fok-continuous-methods/, "连续满足重试"],
+      [/^fok-resume-methods/, "条件恢复重试"],
+      [/^fok-continuous-inventory/, "连续满足重试·原81条"],
+      [/^fok-resume-inventory/, "条件恢复重试·原81条"],
+      [/^v2-execution-new-methods/, "V2成交对照·新63"],
+      [/^v2-execution-inventory/, "V2成交对照·原81条"],
+      [/^new-methods-\d{8}/, "新方法首批"],
+    ];
+    const delay = value.match(/-d(300|1000)$/)?.[1];
+    const named = sourceNames.find(([pattern]) => pattern.test(value));
+    if (named) return `${named[1]}${delay ? ` · ${delay === "1000" ? "1秒" : "300毫秒"}` : ""}`;
     const match = value.match(/^new-methods-\d{8}-d(300|1000)$/);
     if (match) return `新方法首批 · ${match[1] === "1000" ? "1秒" : "300毫秒"}`;
     if (value.includes("methods")) {
@@ -45,9 +63,9 @@
 
   function readable(row) {
     const label = row.family_label || "未命名策略";
-    const code = row.family_code && row.family_code !== label ? `（${row.family_code}）` : "";
+    const source = row.paper_source ? ` · ${sourceLabel(row.paper_source)}` : "";
     const range = row.min_minutes == null ? "" : ` · ${num(row.min_minutes, 0)}–${num(row.max_minutes, 0)}分钟`;
-    return `${label}${code}${range}`;
+    return `${label}${source}${range}`;
   }
 
   function syncSourceOptions(payload) {
@@ -72,7 +90,7 @@
     const emptyTitle = building ? "纸上账本索引正在更新" : "没有符合条件的纸上策略族";
     const emptyHint = building ? "只读取纸上交易账本；完成后会自动刷新，不会加载本地回测候选。" : "可放宽最低结算笔数或胜率条件。";
     body.innerHTML = rows.length ? rows.map((row) => `<tr data-family-row="${esc(row.family_id)}">
-      <th scope="row"><button type="button" class="strategy-family-open" data-family="${esc(row.family_id)}" aria-expanded="false"><span class="row-chevron">›</span><span class="family-readable-name">${esc(readable(row))}</span></button><span class="inventory-sub">纸上累计 · ${num(row.variant_count, 0)} 个金额版本</span><span class="sf-source-chip">${esc(sourceLabel(row.paper_source))}</span></th>
+      <th scope="row"><button type="button" class="strategy-family-open" data-family="${esc(row.family_id)}" aria-expanded="false"><span class="row-chevron">›</span><span class="family-readable-name">${esc(readable(row))}</span></button><span class="inventory-sub">规则 ${esc(row.family_code || "—")} · 纸上累计 · ${num(row.variant_count, 0)} 个金额版本</span></th>
       <td>${num(row.variant_count, 0)} / ${num(row.core_count, 0)}</td>
       <td>${num(row.passed_count, 0)} / ${num(row.variant_count, 0)}</td>
       <td>${row.trades_min_300 == null ? "—" : `${num(row.trades_min_300, 0)} 笔`}<span class="inventory-sub">族内最低结算笔数</span></td>
@@ -165,11 +183,12 @@
 
   function variantMarkup(row) {
     const accountId = String(row.paper_account_id || "");
+    const variantName = `${row.display_name || row.word || "未命名策略"}${row.paper_source ? ` · ${sourceLabel(row.paper_source)}` : ""}`;
     const detailButton = accountId
       ? `<button type="button" class="quality-button sf-account-detail-button" data-sf-account-detail="${esc(row.variant_id)}" aria-expanded="false"><span class="sf-variant-chevron">›</span>查看完整账户</button>`
       : `<span class="candidate-note">没有纸上账户 ID</span>`;
     return `<article class="sf-variant-card" data-sf-variant-row="${esc(row.variant_id)}">
-      <div class="sf-variant-head"><div><div class="sf-variant-name">${esc(row.display_name || row.word)}</div><div class="sf-variant-subtitle">规则：${esc(row.word || "—")} · ${esc(accountId ? "已关联纸上账户" : "未关联纸上账户")}</div></div><div class="sf-variant-actions">${detailButton}${exportMarkup(row)}</div></div>
+      <div class="sf-variant-head"><div><div class="sf-variant-name">${esc(variantName)}</div><div class="sf-variant-subtitle">规则：${esc(row.word || "—")} · ${esc(accountId ? "已关联纸上账户" : "未关联纸上账户")}</div></div><div class="sf-variant-actions">${detailButton}${exportMarkup(row)}</div></div>
       <div class="sf-variant-meta"><span class="sf-source-chip">${esc(sourceLabel(row.paper_source || row.ref))}</span><span class="sf-status-chip">${esc(row.paper_status || "—")}</span><span>${esc(row.mode || "—")}</span></div>
       <div class="sf-variant-metrics"><div><span>已结算</span><strong>${num(row.settled_trades ?? row.n300, 0)} 笔</strong></div><div><span>胜率</span><strong>${pct(row.winrate300)}</strong></div><div><span>净收益</span><strong class="${Number(row.pnl300) >= 0 ? "is-positive" : "is-negative"}">${money(row.pnl300)}</strong></div><div><span>最大回撤</span><strong>${money(row.max_drawdown)}</strong></div><div><span>最大连亏</span><strong>${num(row.longest300, 0)} 次</strong></div><div><span>当前余额</span><strong>${money(row.paper_cash)}</strong></div></div>
     </article>`;
@@ -235,7 +254,8 @@
       const variants = payload.variants || [];
       const emptyNote = variants.length && variants.every((row) => Number(row.settled_trades ?? row.n300 ?? 0) === 0)
         ? `<p class="candidate-note sf-no-trades">该来源下的纸上版本目前尚未成交，所以胜率、收益和回撤显示为“—/0”；这不是明细丢失。</p>` : "";
-      panel.innerHTML = `<div class="sf-detail-heading"><div><strong>${esc(payload.variants?.[0]?.display_name || "策略族明细")}</strong><span>${num(payload.total, 0)} 个纸上版本 · 来源：${esc(sourceLabel(source))}</span></div><button type="button" class="quality-button" data-sf-close>收起</button></div>
+      const detailName = payload.variants?.[0]?.display_name || "策略族明细";
+      panel.innerHTML = `<div class="sf-detail-heading"><div><strong>${esc(detailName)} · ${esc(sourceLabel(source))}</strong><span>${num(payload.total, 0)} 个纸上版本 · 每个版本独立统计</span></div><button type="button" class="quality-button" data-sf-close>收起</button></div>
         <div class="sf-detail-guide"><strong>先看这里</strong><span>每个卡片对应一个独立纸上账户；点击“查看完整账户”展开曲线、轮次、连亏、手续费、成交诊断和冻结规则。旧批次不会并入新批次，只会在“来源”中单独显示。</span></div>
         ${emptyNote}<div class="sf-variant-list">${variants.map(variantMarkup).join("") || '<div class="sf-empty"><strong>没有纸上子项</strong><span>该策略族暂时没有可展示的纸上账户。</span></div>'}</div>`;
       panel._sfVariants = new Map(variants.map((row) => [String(row.variant_id), row]));

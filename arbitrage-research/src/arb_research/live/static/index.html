@@ -422,7 +422,7 @@
             <div class="paper-filter-grid">
               <label>搜索<input id="sf-search" type="search" placeholder="策略名称、规则或金额模式"></label>
               <label>最低已结算样本<input id="sf-min-trades" type="number" min="0" step="1" placeholder="不限"></label>
-              <label>最低纸上胜率<input id="sf-min-win" type="number" min="0" max="100" step="0.1" placeholder="不限">%</label>
+              <label>最低纸上胜率<span class="paper-input-suffix"><input id="sf-min-win" type="number" min="0" max="100" step="0.1" placeholder="不限"><span aria-hidden="true">%</span></span></label>
               <label>纸上来源<select id="sf-source"><option value="new-methods" selected>新增方法批次（当前）</option><option value="">全部纸上来源（分开显示）</option></select></label>
               <label>展示归并<select id="sf-group"><option value="mirror">同一规则（合并固定/倍投）</option><option value="core">规则核心</option><option value="variant">具体金额版本</option></select></label>
               <label>排序<select id="sf-sort"><option value="variants">金额版本数量</option><option value="winrate">最高胜率</option><option value="pnl">最高收益</option><option value="name">名称</option></select></label>
@@ -432,7 +432,7 @@
           </details>
           <p id="sf-status" class="candidate-note" role="status">打开后读取纸上账本索引</p>
           <div id="sf-summary" class="strategy-family-summary"></div>
-          <div class="table-scroll"><table class="candidate-table strategy-family-table"><thead><tr><th>策略族</th><th>子项 / 核心</th><th>有结算子项</th><th>纸上结算笔数</th><th>纸上胜率</th><th>纸上净收益 / 最大回撤</th><th>操作</th></tr></thead><tbody id="sf-rows"><tr><td colspan="7"><div class="sf-empty"><strong>等待纸上账本索引</strong><span>首次打开会建立本地索引，完成后只加载当前页族汇总。</span></div></td></tr></tbody></table></div>
+          <div class="table-scroll"><table class="candidate-table strategy-family-table"><thead><tr><th>策略族（来源）</th><th>子项 / 核心</th><th>有结算子项</th><th>族内最低结算笔数</th><th>族内最高胜率</th><th>最佳净收益 / 最大回撤</th><th>操作</th></tr></thead><tbody id="sf-rows"><tr><td colspan="7"><div class="sf-empty"><strong>等待纸上账本索引</strong><span>首次打开会建立本地索引，完成后只加载当前页族汇总。</span></div></td></tr></tbody></table></div>
           <div id="sf-pagination"></div>
         </section>
       </section>

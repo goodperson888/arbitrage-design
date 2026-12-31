@@ -137,3 +137,24 @@ def test_paper_index_resolves_registry_name_even_for_v2_batch_source(tmp_path):
     family = result["rows"][0]["family_id"]
     variant = index.family(family, page=1, page_size=20, group_mode="mirror")["variants"][0]
     assert variant["display_name"] == "近3局·末局反向"
+
+
+def test_paper_index_keeps_same_rule_in_separate_source_families(tmp_path):
+    journals = {}
+    for source, account_id, pnl in (
+        ("principal-resume-methods-v2-d300", "a", "1.0"),
+        ("v2-execution-new-methods-20261213-d300", "b", "2.0"),
+    ):
+        journal = tmp_path / f"{account_id}.ndjson"
+        account = {
+            "id": account_id, "rule": "H093-01", "name": "H093-01", "sizing": "martin11",
+            "wins": 2, "losses": 1, "pnl": pnl, "cash": "100", "maxDrawdown": "1",
+            "maxLossStreak": 1, "initialCapital": "100", "startedUs": 123,
+        }
+        journal.write_text(json.dumps({"accountId": account_id, "account": account}) + "\n", encoding="utf-8")
+        journals[source] = journal
+    index = StrategyFamilyIndex(tmp_path / "data", paper_journals=journals)
+    index._build()
+    result = index.families(page=1, page_size=20, group_mode="mirror", paperSource="new-methods")
+    assert result["total"] == 2
+    assert {row["paper_source"] for row in result["rows"]} == set(journals)
