@@ -46,7 +46,7 @@
       <th scope="row"><button type="button" class="strategy-family-open" data-family="${esc(row.family_id)}" aria-expanded="false"><span class="row-chevron">›</span><span class="family-readable-name">${esc(readable(row))}</span></button><span class="inventory-sub">纸上累计 · ${num(row.variant_count, 0)} 个金额版本</span></th>
       <td>${num(row.variant_count, 0)} / ${num(row.core_count, 0)}</td>
       <td>${num(row.passed_count, 0)} / ${num(row.variant_count, 0)}</td>
-      <td>${row.trades_min_300 == null ? "—" : `${num(row.trades_min_300, 0)} 笔`}</td>
+      <td>${row.trades_min_300 == null ? "—" : `${num(row.trades_min_300, 0)} 笔`}<span class="inventory-sub">族内最低结算笔数</span></td>
       <td>${pct(row.winrate_best_300)}</td>
       <td>${money(row.pnl_best_300)}<span class="inventory-sub">最大回撤 ${money(row.drawdown_best)}</span></td>
       <td><button type="button" class="quality-button strategy-family-open" data-family="${esc(row.family_id)}" aria-expanded="false">展开子项</button></td>
@@ -112,7 +112,13 @@
     panel.innerHTML = `<div class="sf-detail-loading">正在加载纸上累计明细…</div>`;
     const serial = ++detailRequest;
     try {
-      const query = params({ page: 1, pageSize: 200 }); query.delete("sort"); query.set("includeFailed", "1");
+      // The detail endpoint intentionally has a smaller allow-list than the
+      // family-list endpoint.  `params()` also carries the list-page search
+      // term, which used to make every expand request fail with HTTP 400.
+      const query = params({ page: 1, pageSize: 200 });
+      query.delete("sort");
+      query.delete("search");
+      query.set("includeFailed", "1");
       const response = await fetch(`/api/strategy-family/${encodeURIComponent(familyId)}?${query}`, { cache: "no-store" });
       const payload = await response.json();
       if (serial !== detailRequest) return;
