@@ -37,9 +37,8 @@ def smoke(directory):
     small = directory / 'ArbitrageDesign-Update-x64.zip'
     assert (directory/'SHA256SUMS.txt').read_text(encoding='ascii').splitlines() == [
         f'{update.digest(p)}  {p.name}' for p in (full, small)]
-    # The full package now carries a compressed, read-only T123 family-index
-    # seed so the customer build works without the developer's outputs tree.
-    # Keep the update package bounded while allowing that fixed seed payload.
+    # The customer package does not carry local backtest candidate data.  The
+    # strategy-family view is built from the paper journal on the target PC.
     assert small.stat().st_size < full.stat().st_size * 0.15
     with tempfile.TemporaryDirectory(prefix='Arb Update 中文 ') as tmp:
         base = Path(tmp)

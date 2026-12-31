@@ -142,9 +142,11 @@ class DashboardServer:
         self.live_comparison = LiveComparisonObserver(data_dir, sources)
         self.client_comparison = ClientComparison(data_dir, sources, candle_manager=candle_manager)
         self.execution_diagnostics_path = Path(data_dir) / 'execution_diagnostics/diagnostics.sqlite3' if data_dir else None
-        # Independent derived read model for the large T123 candidate pool.
-        # It never reads or writes paper-trading journals.
-        self.strategy_family_index = StrategyFamilyIndex(data_dir, strategy_family_source)
+        # Strategy-family filtering is a read model of the same paper journals
+        # used by the strategy pages.  A historical research CSV is accepted
+        # only by explicit offline callers/tests, never by the live dashboard.
+        self.strategy_family_index = StrategyFamilyIndex(
+            data_dir, strategy_family_source, paper_journals=sources)
         from .candidates import inventory as inventory_definitions, engine as legacy_definitions
         from .partner_service import PartnerService
         partner_sources = list(combination_sources or [])

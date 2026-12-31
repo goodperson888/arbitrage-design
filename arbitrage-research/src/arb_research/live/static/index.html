@@ -415,21 +415,19 @@
       </section>
       <section id="panel-strategy-families" class="monitor-pane" role="tabpanel" aria-labelledby="tab-strategy-families" hidden>
         <section class="panel strategy-family-panel">
-          <div class="panel-heading compact"><div><p class="section-label">T123 · 独立研究索引</p><h2>策略族筛选</h2></div><button id="sf-refresh" type="button">刷新索引</button></div>
-          <p class="candidate-note">外层只显示策略族，筛选仍逐条子策略执行；UP/DOWN 镜像和循环旋转只归并展示，不合并真实收益，也不能直接作为下单策略。点击族名后才加载子项。</p>
+          <div class="panel-heading compact"><div><p class="section-label">纸上交易 · 独立索引</p><h2>策略族筛选</h2><span class="sf-source-badge">纸上账本累计统计</span></div><button id="sf-refresh" type="button">刷新统计</button></div>
+          <p class="candidate-note">这里和“全部策略、早期候选、爆量与锥形”使用同一份纸上交易账本。外层只做策略族归并和筛选，不改变任何子策略定义，也不会把本地回测候选自动加入纸上交易。点击一行可在原行下方展开明细。</p>
           <div class="candidate-toolbar inventory-controls strategy-family-controls">
-            <label>展示归并<select id="sf-group"><option value="mirror">UP/DOWN 镜像族</option><option value="rotation">循环旋转族</option><option value="core">核心策略</option><option value="variant">具体规则版本</option></select></label>
-            <label>搜索<input id="sf-search" type="search" placeholder="序列、参考方向、间隔或族ID"></label>
-            <label>排序<select id="sf-sort"><option value="variants">子策略数量</option><option value="winrate">最高胜率</option><option value="pnl">最高收益</option><option value="name">族ID</option></select></label>
-            <label>最低双延迟成交<input id="sf-min-trades" type="number" min="0" step="1" placeholder="默认研究门槛"></label>
-            <label>最低双延迟胜率<input id="sf-min-win" type="number" min="0" max="100" step="0.1" placeholder="不限">%</label>
-            <label class="sf-check"><input id="sf-both-delay" type="checkbox" checked> 两延迟都满足</label>
+            <label>展示归并<select id="sf-group"><option value="mirror">同一规则（合并固定/倍投）</option><option value="core">规则核心</option><option value="variant">具体金额版本</option></select></label>
+            <label>搜索<input id="sf-search" type="search" placeholder="策略名称、规则或金额模式"></label>
+            <label>排序<select id="sf-sort"><option value="variants">金额版本数量</option><option value="winrate">最高胜率</option><option value="pnl">最高收益</option><option value="name">名称</option></select></label>
+            <label>最低纸上结算笔数<input id="sf-min-trades" type="number" min="0" step="1" placeholder="不限"></label>
+            <label>最低纸上胜率<input id="sf-min-win" type="number" min="0" max="100" step="0.1" placeholder="不限">%</label>
           </div>
-          <p id="sf-status" class="candidate-note" role="status">打开后建立/读取独立索引</p>
+          <p id="sf-status" class="candidate-note" role="status">打开后读取纸上账本索引</p>
           <div id="sf-summary" class="strategy-family-summary"></div>
-          <div class="table-scroll"><table class="candidate-table strategy-family-table"><thead><tr><th>策略族</th><th>子项 / 核心</th><th>通过子项</th><th>间隔范围</th><th>最高胜率<br>300ms / 1秒</th><th>最高收益<br>300ms / 1秒</th><th>操作</th></tr></thead><tbody id="sf-rows"><tr><td colspan="7">等待索引</td></tr></tbody></table></div>
+          <div class="table-scroll"><table class="candidate-table strategy-family-table"><thead><tr><th>策略族</th><th>子项 / 核心</th><th>有结算子项</th><th>纸上结算笔数</th><th>纸上胜率</th><th>纸上净收益 / 最大回撤</th><th>操作</th></tr></thead><tbody id="sf-rows"><tr><td colspan="7"><div class="sf-empty"><strong>等待纸上账本索引</strong><span>首次打开会建立本地索引，完成后只加载当前页族汇总。</span></div></td></tr></tbody></table></div>
           <div id="sf-pagination"></div>
-          <section id="sf-detail" class="strategy-family-detail" hidden aria-live="polite"></section>
         </section>
       </section>
       <section id="panel-funnel" class="monitor-pane" role="tabpanel" aria-labelledby="tab-funnel" hidden>
