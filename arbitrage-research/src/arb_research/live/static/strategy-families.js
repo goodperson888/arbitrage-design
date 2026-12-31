@@ -135,6 +135,15 @@
     if (!$('panel-strategy-families')) return;
     ["sf-group", "sf-sort", "sf-min-trades", "sf-min-win"].forEach((id) => $(id)?.addEventListener("change", () => { page = 1; load(); }));
     let searchTimer; $("sf-search")?.addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { page = 1; load(); }, 280); });
+    $("sf-reset")?.addEventListener("click", () => {
+      $("sf-search").value = "";
+      $("sf-min-trades").value = "";
+      $("sf-min-win").value = "";
+      $("sf-group").value = "mirror";
+      $("sf-sort").value = "variants";
+      page = 1;
+      load();
+    });
     $("sf-refresh")?.addEventListener("click", () => { loaded = false; page = 1; load(); });
     document.addEventListener("click", (event) => {
       const open = event.target.closest?.(".strategy-family-open");

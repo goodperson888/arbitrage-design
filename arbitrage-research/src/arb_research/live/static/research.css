@@ -45,12 +45,6 @@
 .strategy-family-panel .panel-heading > button:hover,
 .strategy-family-panel .quality-button:hover { background: #1b2b49; border-color: var(--color-primary); }
 .strategy-family-panel .panel-heading > button:hover { color: #111827; background: #fbbf24; }
-.strategy-family-controls { display: grid; grid-template-columns: 220px minmax(280px, 1fr) 180px 180px 180px; width: min(100%, 1180px); gap: 12px; align-items: end; padding: 16px; margin: 18px 0 14px; border: 1px solid rgba(148, 163, 184, .2); border-radius: 12px; background: rgba(8, 13, 25, .48); }
-.strategy-family-controls > label { display: grid; gap: 7px; min-width: 0; color: var(--color-secondary-text); font-size: 12px; font-weight: 600; letter-spacing: .01em; }
-.strategy-family-controls :is(input, select) { width: 100%; min-height: 44px; box-sizing: border-box; padding: 9px 12px; color: var(--color-foreground); background: #0b1324; border: 1px solid rgba(148, 163, 184, .3); border-radius: 9px; font: inherit; outline: none; }
-.strategy-family-controls :is(input, select)::placeholder { color: #71809a; opacity: 1; }
-.strategy-family-controls :is(input, select):focus { border-color: var(--color-primary); box-shadow: 0 0 0 3px rgba(245, 158, 11, .16); }
-.strategy-family-controls select { cursor: pointer; }
 .strategy-family-table { min-width: 860px; }
 .strategy-family-table thead th { color: var(--color-muted-text); font-size: 12px; font-weight: 700; letter-spacing: .02em; background: rgba(8, 13, 25, .32); border-bottom: 1px solid rgba(148, 163, 184, .2); }
 .strategy-family-table tbody tr[data-family-row]:hover { background: rgba(129, 140, 248, .06); }
@@ -73,9 +67,7 @@
 .sf-detail-loading, .sf-detail-error { padding: 16px 4px; color: var(--color-secondary-text); }
 .sf-detail-error { color: var(--color-danger); }
 .sf-detail-table { min-width: 820px; }
-@media (max-width: 1180px) { .strategy-family-controls { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-@media (max-width: 760px) { .strategy-family-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; } }
-@media (max-width: 600px) { .strategy-family-controls { grid-template-columns: minmax(0, 1fr); } .sf-detail-inline { padding-left: 14px; } }
+@media (max-width: 600px) { .sf-detail-inline { padding-left: 14px; } }
 .chart-legend { display: flex; flex-wrap: wrap; gap: 20px; font-size: 13px; }
 .chart-legend .leg-a { color: var(--color-primary); }
 .chart-legend .leg-b { color: var(--color-accent); }
