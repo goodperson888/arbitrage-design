@@ -25,6 +25,11 @@ DEFAULT_SOURCE_NAMES = (
     "T123_分类候选_两延迟交集.csv",
 )
 GROUP_MODES = {"mirror", "rotation", "core", "variant"}
+# Paper journals are append-only and can change while the dashboard is open.
+# Rebuilding the whole read model on every poll makes the page look stuck and
+# needlessly competes with the monitor.  A short debounce keeps the previous
+# complete index available while a refresh runs in the background.
+REBUILD_DEBOUNCE_SECONDS = 10.0
 
 
 def _rotation(word: str) -> str:
@@ -135,6 +140,7 @@ class StrategyFamilyIndex:
         self.index_path = root / "derived" / ("paper_strategy_family.sqlite3" if self.paper_mode else "t123_strategy_family.sqlite3")
         self._lock = threading.RLock()
         self._worker: threading.Thread | None = None
+        self._last_build_started = 0.0
         self._status: dict[str, Any] = {"status": "unavailable", "source": "纸上账本" if self.paper_mode else str(self.source_path) if self.source_path else None}
         self._refresh_status()
 
@@ -196,6 +202,17 @@ class StrategyFamilyIndex:
                 self._status = {"status": "ready", "source": "纸上交易账本" if self.paper_mode else str(self.source_path),
                                 "builtAt": metadata.get("builtAt", 0), "rows": metadata.get("rows", 0),
                                 "families": metadata.get("families", 0), "sourceHash": fingerprint, "paperMode": self.paper_mode}
+            elif metadata:
+                # Keep serving the last complete snapshot.  Journals are
+                # expected to change continuously; a stale index is still far
+                # more useful than an empty table while the replacement is
+                # being built.
+                self._status = {"status": "ready", "stale": True,
+                                "source": "纸上交易账本" if self.paper_mode else str(self.source_path),
+                                "builtAt": metadata.get("builtAt", 0), "rows": metadata.get("rows", 0),
+                                "families": metadata.get("families", 0),
+                                "sourceHash": metadata.get("fingerprint"),
+                                "currentSourceHash": fingerprint, "paperMode": self.paper_mode}
             else:
                 self._status = {"status": "stale", "source": "纸上交易账本" if self.paper_mode else str(self.source_path),
                                 "sourceHash": fingerprint, "paperMode": self.paper_mode}
@@ -209,11 +226,25 @@ class StrategyFamilyIndex:
         with self._lock:
             status = self._status["status"]
             if status in {"ready", "unavailable"}:
-                return dict(self._status)
+                has_snapshot = self.index_path.is_file() and bool(self._read_metadata())
+                if not self._status.get("stale"):
+                    return dict(self._status)
+                if self._worker and self._worker.is_alive():
+                    self._status = {**self._status, "rebuilding": has_snapshot, "status": "ready" if has_snapshot else "building"}
+                    return dict(self._status)
+                if time.time() - self._last_build_started < REBUILD_DEBOUNCE_SECONDS:
+                    self._status = {**self._status, "rebuilding": has_snapshot}
+                    return dict(self._status)
+            else:
+                has_snapshot = self.index_path.is_file() and bool(self._read_metadata())
             if self._worker and self._worker.is_alive():
-                self._status = {**self._status, "status": "building"}
+                self._status = {**self._status, "status": "ready" if has_snapshot else "building",
+                                "rebuilding": has_snapshot}
                 return dict(self._status)
-            self._status = {**self._status, "status": "queued", "startedAt": time.time(), "rowsBuilt": 0}
+            self._last_build_started = time.time()
+            self._status = {**self._status, "status": "ready" if has_snapshot else "queued",
+                            "rebuilding": has_snapshot, "startedAt": self._last_build_started,
+                            "rowsBuilt": 0}
             self._worker = threading.Thread(target=self._build_safe, name="paper-family-index", daemon=True)
             self._worker.start()
             return dict(self._status)

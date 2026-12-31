@@ -36,7 +36,10 @@
 
   function render(rows, payload) {
     const body = $("sf-rows"); if (!body) return;
-    const building = ["building", "queued", "stale"].includes(payload?.index?.status);
+    // A ready response may carry stale=true while a newer paper-ledger
+    // snapshot is rebuilt in the background.  Keep the rows visible in that
+    // case; only the first build should replace the table with a loading state.
+    const building = !payload?.ready && ["building", "queued", "stale"].includes(payload?.index?.status);
     const emptyTitle = building ? "纸上账本索引正在更新" : "没有符合条件的纸上策略族";
     const emptyHint = building ? "只读取纸上交易账本；完成后会自动刷新，不会加载本地回测候选。" : "可放宽最低结算笔数或胜率条件。";
     body.innerHTML = rows.length ? rows.map((row) => `<tr data-family-row="${esc(row.family_id)}">
@@ -48,7 +51,8 @@
       <td>${money(row.pnl_best_300)}<span class="inventory-sub">最大回撤 ${money(row.drawdown_best)}</span></td>
       <td><button type="button" class="quality-button strategy-family-open" data-family="${esc(row.family_id)}" aria-expanded="false">展开子项</button></td>
     </tr>`).join("") : `<tr><td colspan="7"><div class="sf-empty"><strong>${emptyTitle}</strong><span>${emptyHint}</span></div></td></tr>`;
-    $("sf-summary").textContent = `数据源：${payload.index?.paperMode ? "纸上交易账本" : "离线研究文件（仅开发测试）"} · 子策略 ${num(payload.index?.rows, 0)} · 策略族 ${num(payload.total, 0)} · 仅加载当前页`;
+    const refreshHint = payload.index?.rebuilding ? " · 正在后台更新（当前仍显示最近完整统计）" : "";
+    $("sf-summary").textContent = `数据源：${payload.index?.paperMode ? "纸上交易账本" : "离线研究文件（仅开发测试）"} · 子策略 ${num(payload.index?.rows, 0)} · 策略族 ${num(payload.total, 0)} · 仅加载当前页${refreshHint}`;
     pager(payload.total || 0, payload.totalPages || 0);
   }
 
@@ -69,7 +73,13 @@
         return;
       }
       loaded = true;
-      setStatus(`已按纸上累计统计筛选 · ${num(payload.total, 0)} 个策略族`, "ready");
+      if (payload.index?.rebuilding) {
+        setStatus(`显示最近一次纸上统计 · 正在后台更新 · ${num(payload.total, 0)} 个策略族`, "updating");
+        clearTimeout(pollTimer); pollTimer = setTimeout(load, 2500);
+      } else {
+        setStatus(`已按纸上累计统计筛选 · ${num(payload.total, 0)} 个策略族`, "ready");
+        clearTimeout(pollTimer);
+      }
       render(payload.rows || [], payload);
     } catch (error) {
       if (serial !== request) return;
