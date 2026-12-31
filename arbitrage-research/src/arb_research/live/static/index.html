@@ -423,7 +423,7 @@
               <label>搜索<input id="sf-search" type="search" placeholder="策略名称、规则或金额模式"></label>
               <label>最低已结算样本<input id="sf-min-trades" type="number" min="0" step="1" placeholder="不限"></label>
               <label>最低纸上胜率<span class="paper-input-suffix"><input id="sf-min-win" type="number" min="0" max="100" step="0.1" placeholder="不限"><span aria-hidden="true">%</span></span></label>
-              <label>纸上来源<select id="sf-source"><option value="new-methods" selected>新增方法批次（当前）</option><option value="">全部纸上来源（分开显示）</option></select></label>
+              <label>纸上来源<select id="sf-source"><option value="current" selected>当前策略批次（仅当前）</option><option value="">全部纸上来源（分开显示）</option></select></label>
               <label>展示归并<select id="sf-group"><option value="mirror">同一规则（合并固定/倍投）</option><option value="core">规则核心</option><option value="variant">具体金额版本</option></select></label>
               <label>排序<select id="sf-sort"><option value="variants">金额版本数量</option><option value="winrate">最高胜率</option><option value="pnl">最高收益</option><option value="name">名称</option></select></label>
               <button id="sf-reset" type="button">清空条件 · 查看全部</button>

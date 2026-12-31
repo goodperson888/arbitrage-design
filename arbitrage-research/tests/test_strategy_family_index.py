@@ -136,7 +136,7 @@ def test_paper_index_resolves_registry_name_even_for_v2_batch_source(tmp_path):
     assert index.families(page=1, page_size=20, group_mode="mirror", paperSource="new-methods")["total"] == 1
     family = result["rows"][0]["family_id"]
     variant = index.family(family, page=1, page_size=20, group_mode="mirror")["variants"][0]
-    assert variant["display_name"] == "近3局·末局反向"
+    assert variant["display_name"] == "当前批次规则 H092-01"
 
 
 def test_paper_index_keeps_same_rule_in_separate_source_families(tmp_path):
@@ -158,3 +158,19 @@ def test_paper_index_keeps_same_rule_in_separate_source_families(tmp_path):
     result = index.families(page=1, page_size=20, group_mode="mirror", paperSource="new-methods")
     assert result["total"] == 2
     assert {row["paper_source"] for row in result["rows"]} == set(journals)
+
+
+def test_current_filter_uses_only_newest_methods_source(tmp_path):
+    journals = {}
+    for source in ("new-methods-20261206-d300", "principal-resume-methods-v2-d300"):
+        journal = tmp_path / (source + ".ndjson")
+        account = {"id": source, "rule": "H093-01", "name": "H093-01", "sizing": "fixed",
+                   "wins": 1, "losses": 0, "pnl": "1", "cash": "100", "maxDrawdown": "0",
+                   "maxLossStreak": 0, "initialCapital": "100", "startedUs": 1}
+        journal.write_text(json.dumps({"accountId": source, "account": account}) + "\n", encoding="utf-8")
+        journals[source] = journal
+    index = StrategyFamilyIndex(tmp_path / "data", paper_journals=journals)
+    index._build()
+    result = index.families(page=1, page_size=20, paperSource="current")
+    assert result["total"] == 1
+    assert result["rows"][0]["paper_source"] == "principal-resume-methods-v2-d300"

@@ -9,6 +9,7 @@
   const money = (v) => v == null ? "—" : `${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(2)}U`;
   function sourceLabel(source) {
     const value = String(source || "");
+    if (value === "current") return "当前策略批次";
     if (value === "inventory") return "原有81条候选";
     if (value === "legacy") return "原策略";
     if (value === "t121-v1") return "爆量与锥形";
@@ -74,9 +75,9 @@
     const sources = (payload.sources || []).filter((row) => row?.source);
     const signature = sources.map((row) => `${row.source}:${row.variants}`).join("|");
     if (select.dataset.optionsKey === signature) return;
-    const selected = select.value || "new-methods";
-    select.innerHTML = `<option value="new-methods">新增方法批次（当前）</option><option value="">全部纸上来源（分开显示）</option>${sources.map((row) => `<option value="${esc(row.source)}">${esc(sourceLabel(row.source))} · ${num(row.variants, 0)}个子项</option>`).join("")}`;
-    select.value = selected === "new-methods" || selected === "" || sources.some((row) => row.source === selected) ? selected : "new-methods";
+    const selected = select.value || "current";
+    select.innerHTML = `<option value="current">当前策略批次（仅当前）</option><option value="">全部纸上来源（分开显示）</option>${sources.map((row) => `<option value="${esc(row.source)}">${esc(sourceLabel(row.source))} · ${num(row.variants, 0)}个子项</option>`).join("")}`;
+    select.value = selected === "current" || selected === "" || sources.some((row) => row.source === selected) ? selected : "current";
     select.dataset.optionsKey = signature;
   }
 
@@ -272,7 +273,7 @@
       $("sf-search").value = "";
       $("sf-min-trades").value = "";
       $("sf-min-win").value = "";
-      $("sf-source").value = "";
+      $("sf-source").value = "current";
       $("sf-group").value = "mirror";
       $("sf-sort").value = "variants";
       page = 1;

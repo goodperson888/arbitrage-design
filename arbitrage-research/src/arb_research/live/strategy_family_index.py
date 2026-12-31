@@ -87,10 +87,15 @@ def _strategy_display_name(account: dict[str, Any], rule: str, source: str) -> s
     research markdown or importing local backtest output.
     """
     name = str(account.get("name") or "").strip()
-    # Journals from older batches often stored only H092-01/T073_A5_NONE in
-    # ``name``.  Resolve the frozen application registries regardless of the
-    # journal source prefix; source names differ between principal/FOK/V2
-    # batches even though they point at the same strategy definition.
+    # Do not resolve a bare H-code from a methods batch against the historical
+    # registry.  H093-01, for example, was an older distance-probability rule;
+    # applying that name to a newer paper batch makes unrelated strategies look
+    # identical.  A current batch must use the name frozen in its own journal.
+    if "methods" in source:
+        return name if name and name != rule else f"当前批次规则 {rule}"
+
+    # The original inventory batches can still use their frozen application
+    # registry names for legacy code-only accounts.
     registries = []
     try:
         from .candidates.inventory import REGISTRY as inventory_registry
@@ -544,10 +549,28 @@ class StrategyFamilyIndex:
             raise RuntimeError("策略族索引尚未就绪")
         return self._connect()
 
+    def _current_paper_source(self) -> str:
+        """Return the newest configured methods journal for the current view.
+
+        Journal order follows the enabled paper-batch configuration.  Keeping
+        this resolution server-side gives the UI a stable ``current`` filter
+        without exposing every historical methods batch by default.
+        """
+        for source in reversed(tuple(self.paper_journals)):
+            if "methods" in str(source):
+                return str(source)
+        return next(reversed(tuple(self.paper_journals)), "") if self.paper_journals else ""
+
+    def _resolve_filters(self, filters: dict[str, Any]) -> dict[str, Any]:
+        resolved = dict(filters)
+        if str(resolved.get("paperSource", "")).strip() == "current":
+            resolved["paperSource"] = self._current_paper_source()
+        return resolved
+
     def families(self, *, page=1, page_size=30, search="", sort="variants", group_mode="mirror", **filters) -> dict[str, Any]:
         group_mode = group_mode if group_mode in GROUP_MODES else "mirror"
         group_col = {"mirror": "mirror_family_id", "rotation": "rotation_family_id", "core": "core_id", "variant": "variant_id"}[group_mode]
-        clauses, values = self._numeric_filter_sql(filters)
+        clauses, values = self._numeric_filter_sql(self._resolve_filters(filters))
         if not self.paper_mode and filters.get("bothDelayOnly", "1") != "0":
             clauses.append("both_delay_pass = 1")
         search = str(search or "").strip()
@@ -589,7 +612,7 @@ class StrategyFamilyIndex:
     def family(self, family_id: str, *, page=1, page_size=30, group_mode="mirror", include_failed=True, **filters) -> dict[str, Any]:
         group_mode = group_mode if group_mode in GROUP_MODES else "mirror"
         group_col = {"mirror": "mirror_family_id", "rotation": "rotation_family_id", "core": "core_id", "variant": "variant_id"}[group_mode]
-        clauses, values = self._numeric_filter_sql(filters)
+        clauses, values = self._numeric_filter_sql(self._resolve_filters(filters))
         if not self.paper_mode and filters.get("bothDelayOnly", "1") != "0":
             clauses.append("both_delay_pass = 1")
         clauses.insert(0, f"{group_col} = ?")
