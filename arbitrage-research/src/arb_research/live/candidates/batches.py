@@ -67,9 +67,9 @@ def load_definitions(path: Path | None) -> list[dict]:
             if (profile != venue_fok.PROFILE or batch['bookPolicy'] != POLICY or version != POLICY or batch.get('catalog') != REGISTRY['version']
                     or key != 'rest-fok-inventory-v1' or batch.get('retryPolicy') is not None):
                 raise ValueError('REST备用只支持独立的原81首次FOK对照')
-        if batch.get('catalog') == 't121-v1':
-            if key != 't121-v1' or version != key or set(batch)-{'id','label','enabled','definitionVersion','catalog'}:
-                raise ValueError('T121 仅支持冻结的独立批次')
+        if batch.get('catalog') in ('t121-v1', 't123-v1') or key == 't123-v1':
+            if key != batch.get('catalog') or version != key or set(batch)-{'id','label','enabled','definitionVersion','catalog'}:
+                raise ValueError('策略族仅支持冻结的独立批次')
             result.append(dict(batchId=key,label=label,catalog=key,definitionVersion=version))
             continue
         if profile not in (None, venue_fok.PROFILE, principal_fok.PROFILE):
@@ -200,6 +200,7 @@ class PaperBatchManager:
     def __init__(self, directory: Path, config_path: Path | None, started_us: int):
         self.engines, self.errors, self.definitions = {}, {}, []
         self.candle = None
+        self.clock = None
         self._writes = ThreadPoolExecutor(max_workers=3, thread_name_prefix='paper-journal')
         self._tick_lock = threading.Lock()
         self.last_timing = {}
@@ -210,10 +211,23 @@ class PaperBatchManager:
         self.retry_signals = SignalCache()
         try:
             definitions = load_definitions(config_path)
-            self.definitions = [d for d in definitions if d.get('catalog')!='t121-v1']
+            self.definitions = [d for d in definitions if d.get('catalog') not in ('t121-v1','t123-v1')]
             # Keep large grouped accounts outside the generic rankings, snapshots
             # and quadratic pairing pipeline. They have their own indexed view.
-            if len(self.definitions)!=len(definitions):
+            for definition in definitions:
+                if definition.get('catalog') != 't123-v1':
+                    continue
+                try:
+                    from .clock_engine import ClockEngine
+                    path = directory/'t123-v1'
+                    if path.is_symlink():
+                        raise ValueError('T123 目录不能是符号链接')
+                    path.mkdir(parents=True,exist_ok=True)
+                    self._manifest(path, definition, started_us)
+                    self.clock = ClockEngine(path, started_us)
+                except Exception as exc:
+                    self.errors['t123-v1'] = f'{type(exc).__name__}: {exc}'
+            if any(d.get('catalog') == 't121-v1' for d in definitions):
                 try:
                     from .candle_engine import CandleEngine
                     path = directory/'t121-v1'
@@ -281,6 +295,8 @@ class PaperBatchManager:
                           ensure_ascii=False, indent=2, allow_nan=False)
 
     def accept_bar(self, bar, received_us):
+        if self.clock:
+            self.clock.candles.accept(bar, received_us)
         if self.candle and 't121-v1' not in self.errors:
             try:
                 self.candle.candles.accept(bar,received_us)
@@ -304,6 +320,11 @@ class PaperBatchManager:
 
     def _tick(self, market, books, feed, data, labels, now, full_books, reserve_books, stack):
         timing, updates, submitted = {}, {}, set()
+        if self.clock and 't123-v1' not in self.errors:
+            try:
+                self.clock.tick(market, books, feed, labels, now)
+            except Exception as exc:
+                self.errors['t123-v1'] = f'{type(exc).__name__}: {exc}'
         started = perf_counter()
         if self.candle and 't121-v1' not in self.errors:
             try:
@@ -400,7 +421,7 @@ class PaperBatchManager:
 
     def open_markets(self):
         markets = [market for engine in self.engines.values() for market in engine.open_markets()]
-        return markets + (self.candle.open_markets() if self.candle else [])
+        return markets + (self.candle.open_markets() if self.candle else []) + (self.clock.open_markets() if self.clock else [])
 
     def journal_sources(self):
         return {key: engine.journal for key, engine in self.engines.items()}
@@ -458,7 +479,7 @@ class PaperBatchManager:
 
     def _close(self):
         errors = []
-        for engine in [*self.engines.values(), *([self.candle] if self.candle else [])]:
+        for engine in [*self.engines.values(), *filter(None, (self.candle, self.clock))]:
             try:
                 engine.close()
             except Exception as exc:

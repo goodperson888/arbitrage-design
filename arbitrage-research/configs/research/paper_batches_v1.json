@@ -2,6 +2,13 @@
   "schemaVersion": 1,
   "batches": [
     {
+      "id": "t123-v1",
+      "label": "间隔循环 · 双延迟",
+      "enabled": true,
+      "definitionVersion": "t123-v1",
+      "catalog": "t123-v1"
+    },
+    {
       "id": "t121-v1",
       "label": "爆量与锥形 · 392组",
       "enabled": true,

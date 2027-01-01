@@ -371,7 +371,9 @@ class StrategyFamilyIndex:
         with self._lock:
             status = self._status["status"]
             if status in {"ready", "unavailable"}:
-                has_snapshot = self.index_path.is_file() and bool(self._read_metadata())
+                # Only a changing paper journal may continue to serve its last
+                # snapshot. A replacement offline CSV can be a different cohort.
+                has_snapshot = self.paper_mode and self.index_path.is_file() and bool(self._read_metadata())
                 if not self._status.get("stale"):
                     return dict(self._status)
                 if self._worker and self._worker.is_alive():

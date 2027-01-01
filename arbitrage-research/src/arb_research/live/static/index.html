@@ -307,10 +307,10 @@
 
       </div>
       <section id="panel-strategies" class="monitor-pane" role="tabpanel" aria-labelledby="tab-strategies" hidden>
-        <div class="paper-source-intro panel"><h2>纸上策略观察</h2><p>原81条和新方法63条共用下方排行榜。<a href="#partners" data-partner-rank>查看包含爆量与锥形的全局排名</a></p></div>
+        <div class="paper-source-intro panel"><h2>纸上策略观察</h2><p>间隔循环使用独立账本。<a href="#partners" data-partner-rank>查看原候选、新方法及爆量与锥形的排名</a></p></div>
         <nav class="monitor-tabs paper-source-tabs" role="tablist" aria-label="策略账本来源">
           <button id="tab-inventory" role="tab" aria-selected="true" aria-controls="panel-inventory" type="button">全部策略</button>
-          <button id="tab-strategy-families" role="tab" aria-selected="false" aria-controls="panel-strategy-families" tabindex="-1" type="button">策略族筛选</button>
+          <button id="tab-strategy-families" role="tab" aria-selected="false" aria-controls="panel-strategy-families" tabindex="-1" type="button">间隔循环 · 策略族筛选</button>
           <button id="tab-candidates" role="tab" aria-selected="false" aria-controls="panel-candidates" tabindex="-1" type="button">6个早期候选</button>
           <button id="tab-t121" role="tab" aria-selected="false" aria-controls="panel-t121" tabindex="-1" type="button">爆量与锥形 · 392组</button>
         </nav>
@@ -415,24 +415,27 @@
       </section>
       <section id="panel-strategy-families" class="monitor-pane" role="tabpanel" aria-labelledby="tab-strategy-families" hidden>
         <section class="panel strategy-family-panel">
-          <div class="panel-heading compact"><div><p class="section-label">纸上交易 · 独立索引</p><h2>策略族筛选</h2><span class="sf-source-badge">纸上账本累计统计</span></div><button id="sf-refresh" type="button">刷新统计</button></div>
-          <p class="candidate-note">这里和“全部策略、早期候选、爆量与锥形”使用同一份纸上交易账本。策略族只是查看方式，不会改变子策略定义，也不会把本地回测候选自动加入纸上交易。来源筛选用于区分原有候选、新方法批次和爆量/锥形，不会把不同批次合并成同一个账户；点击一行可在原行下方展开明细。</p>
+          <div class="panel-heading compact"><div><p class="section-label">T123 · 独立纸上账本</p><h2>间隔循环</h2></div><button id="sf-refresh" type="button">刷新统计</button></div>
+          <p class="candidate-note">每个族合并展示循环起点和镜像方向。涨 / 跌是固定方向，顺 / 反是跟随或反买参考结果。每个子项独立记账，只统计本机启用后的纸上交易。</p>
           <details class="paper-filters panel strategy-family-filters" open>
-            <summary>筛选账户 · 所有条件同时满足 <span class="inventory-sub">策略族视图</span></summary>
-            <div class="paper-filter-grid">
-              <label>搜索<input id="sf-search" type="search" placeholder="策略名称、规则或金额模式"></label>
-              <label>最低已结算样本<input id="sf-min-trades" type="number" min="0" step="1" placeholder="不限"></label>
-              <label>最低纸上胜率<span class="paper-input-suffix"><input id="sf-min-win" type="number" min="0" max="100" step="0.1" placeholder="不限"><span aria-hidden="true">%</span></span></label>
-              <label>纸上来源<select id="sf-source" disabled><option value="current" selected>当前策略批次（仅当前）</option></select></label>
-              <label>展示归并<select id="sf-group"><option value="mirror">同一规则（合并固定/倍投）</option><option value="core">规则核心</option><option value="variant">具体金额版本</option></select></label>
-              <label>排序<select id="sf-sort"><option value="variants">金额版本数量</option><option value="winrate">最高胜率</option><option value="pnl">最高收益</option><option value="name">名称</option></select></label>
-              <button id="sf-reset" type="button">清空条件 · 查看全部</button>
-            </div>
-            <p class="candidate-note">以上条件采用 AND 逻辑；“展示归并”和“排序”只改变查看方式，不会合并或修改纸上账户。</p>
+            <summary>筛选账户 · 所有条件同时满足</summary>
+            <form class="paper-filter-grid" id="sf-form">
+              <label>搜索<input id="sf-search" name="search" type="search" placeholder="币安、涨涨跌、AAB"></label>
+              <label>金额与延迟<select name="track"><option value="martin300">11 档倍投 · 300ms</option><option value="martin1000">11 档倍投 · 1秒</option><option value="fixed300">固定 1U · 300ms</option><option value="fixed1000">固定 1U · 1秒</option></select></label>
+              <label>参与间隔<select id="sf-interval" name="interval"><option value="">全部间隔</option></select></label>
+              <label>账户状态<select name="state"><option value="">全部状态</option><option value="active">未停单</option><option value="stopped">已停单</option></select></label>
+              <label>排序<select id="sf-sort" name="sort"><option value="variants">子项最多</option><option value="winrate">胜率最高</option><option value="pnl">净收益最高</option><option value="drawdown">回撤最低</option><option value="name">名称</option></select></label>
+              <label>最低已结算笔数<input name="minTrades" type="number" min="0" placeholder="不限"></label>
+              <label>最低胜率（%）<input name="minWinRate" type="number" min="0" max="100" step="any" placeholder="不限"></label>
+              <label>最低净收益（U）<input name="minPnl" type="number" step="any" placeholder="不限"></label>
+              <label>最大回撤上限（U）<input name="maxDrawdown" type="number" min="0" step="any" placeholder="不限"></label>
+              <label>最多连亏（跨断档）<input name="maxLoss" type="number" min="0" placeholder="不限"></label>
+              <button type="reset">清空条件</button>
+            </form>
           </details>
-          <p id="sf-status" class="candidate-note" role="status">打开后读取纸上账本索引</p>
+          <p id="sf-status" class="candidate-note" role="status">等待读取 T123 纸上账本</p>
           <div id="sf-summary" class="strategy-family-summary"></div>
-          <div class="table-scroll"><table class="candidate-table strategy-family-table"><thead><tr><th>策略族（来源）</th><th>子项 / 核心</th><th>有结算子项</th><th>族内最低结算笔数</th><th>族内最高胜率</th><th>最佳净收益 / 最大回撤</th><th>操作</th></tr></thead><tbody id="sf-rows"><tr><td colspan="7"><div class="sf-empty"><strong>等待纸上账本索引</strong><span>首次打开会建立本地索引，完成后只加载当前页族汇总。</span></div></td></tr></tbody></table></div>
+          <div class="table-scroll"><table class="candidate-table strategy-family-table"><thead><tr><th>策略族 / 代表子项</th><th>已结算子项 / 匹配</th><th>笔数</th><th>胜率</th><th>净收益 / 收益率</th><th>回撤 / 连亏</th><th>操作</th></tr></thead><tbody id="sf-rows"></tbody></table></div>
           <div id="sf-pagination"></div>
         </section>
       </section>

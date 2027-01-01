@@ -71,6 +71,7 @@ jobs:
           arbitrage-research/tests/test_clock_sync_diagnostics.py
           arbitrage-research/tests/test_paper_analytics.py
           arbitrage-research/tests/test_paper_governance_batches.py
+          arbitrage-research/tests/test_t123_paper.py
           arbitrage-research/tests/test_venue_fok.py
           arbitrage-research/tests/test_venue_paper.py
           arbitrage-research/tests/test_execution_telemetry.py

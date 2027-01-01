@@ -23,7 +23,7 @@ from .reconciliation import client_http
 from .reconciliation.client_view import ClientComparison
 from .data_hub.service import DataHub
 from .data_hub import http as data_hub_http
-from .strategy_family_index import StrategyFamilyIndex
+from .candidates.clock_view import ClockView
 
 
 class LocalHTTPServer(ThreadingHTTPServer):
@@ -103,7 +103,6 @@ class DashboardServer:
         isolate_analysis=False,
         candle_manager=None,
         inventory_engine=None,
-        strategy_family_source: Path | None = None,
     ) -> None:
         self.state_provider = state_provider
         self.candle_manager = candle_manager
@@ -145,8 +144,7 @@ class DashboardServer:
         # Strategy-family filtering is a read model of the same paper journals
         # used by the strategy pages.  A historical research CSV is accepted
         # only by explicit offline callers/tests, never by the live dashboard.
-        self.strategy_family_index = StrategyFamilyIndex(
-            data_dir, strategy_family_source, paper_journals=sources)
+        self.clock_view = ClockView(candle_manager)
         from .candidates import inventory as inventory_definitions, engine as legacy_definitions
         from .partner_service import PartnerService
         partner_sources = list(combination_sources or [])
@@ -227,69 +225,25 @@ class DashboardServer:
                     except (ValueError,TypeError) as exc:
                         self._send(json.dumps(dict(error=str(exc)),ensure_ascii=False).encode(),'application/json',400)
                     return
-                if url.path == '/api/t121':
+                if url.path in ('/api/t121', '/api/strategy-families'):
                     if not self._local_request():
                         return
                     try:
                         from .candidates.candle_view import query
-                        args = parse_qs(url.query,max_num_fields=12)
+                        args = parse_qs(url.query,max_num_fields=20)
                         if any(len(v)!=1 for v in args.values()):
                             raise ValueError('参数重复')
-                        payload, filename = query(dashboard.candle_manager,{k:v[0] for k,v in args.items()})
+                        params = {k:v[0] for k,v in args.items()}
+                        if url.path == '/api/strategy-families':
+                            payload, filename = dashboard.clock_view.query(params)
+                        else:
+                            payload, filename = query(dashboard.candle_manager,params)
                     except (ValueError,TypeError,KeyError) as exc:
                         self._send(json.dumps(dict(error=str(exc)),ensure_ascii=False).encode(),'application/json',400)
                         return
                     headers = {'Content-Disposition':f'attachment; filename="{filename}"'} if filename else {}
                     self._send(json.dumps(payload,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode(),
                                'application/json; charset=utf-8',headers=headers)
-                    return
-                if url.path == "/api/strategy-families":
-                    args = parse_qs(url.query, keep_blank_values=True, max_num_fields=24)
-                    allowed = {"page", "pageSize", "search", "sort", "groupMode", "category", "minTrades", "minWinRate", "bothDelayOnly", "paperSource"}
-                    if set(args) - allowed or any(len(values) != 1 for values in args.values()):
-                        self._send(json.dumps({"error": "策略族筛选参数无效"}, ensure_ascii=False).encode(), "application/json", 400)
-                        return
-                    value = lambda key, default="": args.get(key, [default])[0]
-                    try:
-                        dashboard.strategy_family_index.ensure()
-                        if dashboard.strategy_family_index.status().get("status") != "ready":
-                            payload = {"ready": False, "rows": [], "total": 0, "page": 1, "pageSize": int(value("pageSize", "30") or 30),
-                                       "totalPages": 0, "index": dashboard.strategy_family_index.status()}
-                        else:
-                            payload = dashboard.strategy_family_index.families(
-                                page=int(value("page", "1") or 1), page_size=int(value("pageSize", "30") or 30),
-                                search=value("search"), sort=value("sort", "variants"), group_mode=value("groupMode", "mirror"),
-                                category=value("category"), minTrades=value("minTrades"), minWinRate=value("minWinRate"),
-                                bothDelayOnly=value("bothDelayOnly", "1"), paperSource=value("paperSource"))
-                    except (ValueError, RuntimeError) as exc:
-                        self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
-                        return
-                    self._send(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(), "application/json")
-                    return
-                if url.path.startswith("/api/strategy-family/"):
-                    family_id = unquote(url.path.removeprefix("/api/strategy-family/")).strip()
-                    args = parse_qs(url.query, keep_blank_values=True, max_num_fields=24)
-                    allowed = {"page", "pageSize", "groupMode", "category", "minTrades", "minWinRate", "bothDelayOnly", "includeFailed", "paperSource"}
-                    if not family_id or set(args) - allowed or any(len(values) != 1 for values in args.values()):
-                        self._send(json.dumps({"error": "策略族详情参数无效"}, ensure_ascii=False).encode(), "application/json", 400)
-                        return
-                    value = lambda key, default="": args.get(key, [default])[0]
-                    try:
-                        dashboard.strategy_family_index.ensure()
-                        if dashboard.strategy_family_index.status().get("status") != "ready":
-                            payload = {"ready": False, "familyId": family_id, "variants": [],
-                                       "total": 0, "page": 1, "pageSize": int(value("pageSize", "30") or 30),
-                                       "totalPages": 0, "index": dashboard.strategy_family_index.status()}
-                        else:
-                            payload = dashboard.strategy_family_index.family(
-                                family_id, page=int(value("page", "1") or 1), page_size=int(value("pageSize", "30") or 30),
-                                group_mode=value("groupMode", "mirror"), include_failed=value("includeFailed", "1") != "0",
-                                category=value("category"), minTrades=value("minTrades"), minWinRate=value("minWinRate"),
-                                bothDelayOnly=value("bothDelayOnly", "1"), paperSource=value("paperSource"))
-                    except (ValueError, RuntimeError) as exc:
-                        self._send(json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json", 400)
-                        return
-                    self._send(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(), "application/json")
                     return
                 if url.path == '/api/paper-entries':
                     if not self._local_request():

@@ -25,6 +25,7 @@ FILES = {
         "arbitrage-research/configs/research/paper_batches_v1.json",
         "arbitrage-research/src/arb_research/live/candidates/inventory_registry.json",
         "arbitrage-research/src/arb_research/live/candidates/t121.json",
+        "arbitrage-research/src/arb_research/live/candidates/t123.json",
         "arbitrage-research/src/arb_research/live/candidates/new_methods_registry.py",
         "arbitrage-research/src/arb_research/live/static/vendor/echarts-5.6.0.min.js",
         "arbitrage-research/src/arb_research/live/static/vendor/echarts-LICENSE.txt",
