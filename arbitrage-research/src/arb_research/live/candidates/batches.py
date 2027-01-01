@@ -385,7 +385,7 @@ class PaperBatchManager:
                         if "new-method-features" in self.errors:
                             message = self.errors["new-method-features"]
                             with engine.lock:
-                                for account in engine.accounts.values():
+                                for account in engine._paths():
                                     if account['pending']:
                                         engine._no_fill(account, now, '特征模块异常，取消待执行模拟订单')
                             engine.tick(market, full_books if full_books is not None else books,

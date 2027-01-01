@@ -19,6 +19,8 @@ from .inventory_signals import ROUND, direction, ema_allows, trigger
 from ...portable_strategy.liquidity import book_allowed, price_cap
 from ...portable_strategy.runtime import probe as portable_probe, decide as portable_decide
 from .governance import failure_stop, metadata, public_account
+from . import gap_paths
+from itertools import chain
 from ..execution_quality import execution_evidence
 from ..journal_resume import JournalResume
 
@@ -56,6 +58,7 @@ class InventoryEngine:
             self.fingerprint = hashlib.sha256(json.dumps(dict(strategies=list(self.specs.values()),
                 execution=execution_identity), sort_keys=True).encode()).hexdigest()
         self.accounts, self.recent, self.buffer = {}, deque(maxlen=80), []
+        self.controls = {}
         self.last_flush_ms = 0
         self.defer_flush = None
         self.last_rejections = {}
@@ -81,6 +84,12 @@ class InventoryEngine:
                 for row in self._resume.rows():
                     if row['fingerprint'] != self.fingerprint:
                         raise ValueError('新增候选规则指纹不匹配，保留原账本并暂停')
+                    if row['type'] == 'GAP_CONTROL':
+                        b = row['control']
+                        if b['id'] != row['parent']+'|keep' or row['parent'] not in self.accounts:
+                            raise ValueError('断档对照账户不匹配')
+                        self.controls[row['parent']] = b
+                        continue
                     if 'account' in row:
                         a = row['account']
                         if a['id'] not in self.accounts:
@@ -98,7 +107,7 @@ class InventoryEngine:
                         if 'accountId' in row:
                             self._remember_rejection(row['type'], row['atUs'], row['accountId'], row)
                         self.recent.append({k: v for k, v in row.items() if k != 'account'})
-            for a in self.accounts.values():
+            for a in self._paths():
                 if not a['registered']:
                     a['registered'] = True
                     self._event('ACCOUNT_STARTED', started_us, a)
@@ -110,6 +119,9 @@ class InventoryEngine:
         except BaseException:
             self.writer_lock.close()
             raise
+
+    def _paths(self):
+        return chain(self.accounts.values(), getattr(self,'controls',{}).values())
 
     def _new_account(self, spec, sizing, at):
         return dict(id=f'{self.account_namespace}:{spec["id"]}:{sizing}', rule=spec['id'],
@@ -138,6 +150,10 @@ class InventoryEngine:
         if account is not None:
             row.update(accountId=account['id'], account=deepcopy(account))
         self.buffer.append(row)
+        if account and 'forkUs' in account:
+            # Execution subclasses still enrich the buffered event. Strip the
+            # normal account keys at flush so analytics never double count it.
+            return
         diagnostics = getattr(self, 'execution_diagnostics', None)
         if diagnostics is not None:
             diagnostics.event(self, row)
@@ -157,6 +173,9 @@ class InventoryEngine:
         started = perf_counter()
         with self.journal.open('ab') as stream:
             for row in self.buffer:
+                if 'forkUs' in (row.get('account') or {}):
+                    row = dict(type='GAP_CONTROL', atUs=row['atUs'], fingerprint=self.fingerprint,
+                               parent=row['accountId'].removesuffix('|keep'), control=row['account'], metadata=row['metadata'])
                 encoded = (json.dumps(row, ensure_ascii=False, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
                 offset = stream.tell()
                 stream.write(encoded)
@@ -193,7 +212,13 @@ class InventoryEngine:
 
     def _gap(self, now):
         self.coverage['gaps'] += 1
-        for a in self.accounts.values():
+        if hasattr(self, 'controls'):
+            for a in self.accounts.values():
+                if self.specs[a['rule']]['gapReset'] and a['id'] not in self.controls:
+                    b = gap_paths.fork(a,now)
+                    if b:
+                        self.controls[a['id']] = b
+        for a in self._paths():
             # A pre-gap holding still belongs to the previous segment. Count
             # its eventual loss there, then start the next segment at zero.
             if a['position']:
@@ -202,10 +227,11 @@ class InventoryEngine:
                 a['segmentLossStreak'] = 0
             if self.specs[a['rule']]['gapReset']:
                 a['window'] = None
-                if a['position']:
-                    a['gapPending'] = True
-                else:
-                    self._finish_chain(a, 'gap')
+                if 'forkUs' not in a:
+                    if a['position']:
+                        a['gapPending'] = True
+                    else:
+                        self._finish_chain(a, 'gap')
             if a['pending']:
                 self._no_fill(a, now, '数据断档，待执行单不补成交')
             self._event('DATA_GAP', now, a)
@@ -343,14 +369,14 @@ class InventoryEngine:
                 gap = now - self.last_tick > 10 * SECOND or bool(changed and self.last_market and market['startUs'] != self.last_market['endUs'])
                 if gap:
                     self._gap(now)
-                for a in self.accounts.values():
+                for a in self._paths():
                     self._settle(a, now)
                 self.last_tick = now
                 if changed:
                     self.last_market, self.probes = dict(market), {}
-                    for a in self.accounts.values():
+                    for a in self._paths():
                         a['attempted'] = []
-                for a in self.accounts.values():
+                for a in self._paths():
                     if a['pending']:
                         self._execute(a, market, books, feed, now)
                 grid = now // SECOND
@@ -373,12 +399,12 @@ class InventoryEngine:
                     diagnostics = getattr(self, 'execution_diagnostics', None)
                     if market and diagnostics is not None and getattr(self, 'diagnostic_source', '') == 'inventory':
                         diagnostics.stages(self, market, books, feed, data, now)
-                    for a in self.accounts.values():
+                    for a in self._paths():
                         spec = self.specs[a['rule']]
                         reason = self._decision(a, spec, market, books, feed, data, now)
                         self.reasons[a['id']] = self._explain_probe(reason, spec, market, books, feed, data, now)
                         diagnostics = getattr(self, 'execution_diagnostics', None)
-                        if diagnostics is not None:
+                        if diagnostics is not None and 'forkUs' not in a:
                             diagnostics.check(self, a, now, self.reasons[a['id']])
                     # At most one shared compressed snapshot per second, never
                     # one copy per account. Account journals reference atUs.
@@ -406,7 +432,7 @@ class InventoryEngine:
                         self.observation.write(json.dumps(observation, separators=(',', ':')) + '\n')
                         self.observation.flush()
                     # Labels for held positions must never be evicted by age.
-                    held = {a['position']['market']['marketId'] for a in self.accounts.values() if a['position']}
+                    held = {a['position']['market']['marketId'] for a in self._paths() if a['position']}
                     self.labels = {k: v for k, v in self.labels.items() if k in held or v['receivedUs'] >= now - ROUND}
                 periodic = new_grid and grid % 60 == 0
                 if self.buffer or periodic:
@@ -426,7 +452,7 @@ class InventoryEngine:
                 raise
 
     def open_markets(self):
-        return [deepcopy(p['market']) for a in self.accounts.values() for p in (a['pending'], a['position']) if p]
+        return [deepcopy(p['market']) for a in self._paths() for p in (a['pending'], a['position']) if p]
 
     def state(self):
         rows = []
@@ -447,6 +473,8 @@ class InventoryEngine:
                      winRate=a['wins'] / n if n else None,
                      nextBudget=str(D(2) ** a['step'] if a['sizing'] == 'martin11' else D(1)),
                      reason=self.reasons.get(a['id'], '等待行情'), unfinishedPnl=a['cyclePnl'])
+            if a['sizing']=='martin11' and self.specs[a['rule']]['gapReset']:
+                r['gapPair'] = gap_paths.projection(a,self.controls.get(a['id']))
             rows.append(r)
         return dict(enabled=True, version=REGISTRY['version'], fingerprint=self.fingerprint,
                     batchId=self.batch_id, label=self.batch_label,

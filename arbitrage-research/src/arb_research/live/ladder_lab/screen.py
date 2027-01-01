@@ -36,8 +36,11 @@ def project(a, source, name, group, start, now, error=None, *, method=False):
                 started=start, days=round(days, 2), fullDays=int(days), trades=n, wins=a['wins'],
                 pnl=pnl, completed=float(a['completedPnl']), rounds=a['completedRounds'],
                 negative=a['negativeWinCycles'], gaps=a['gapRounds'], drawdown=drawdown,
+                priorGaps=a.get('gapPair',{}).get('prior',a['gapRounds']),
+                gapState=a.get('gapPair',{}).get('state'),
                 streak=a['maxLossStreak'], segment=a['maxSegmentLossStreak'],
                 broken=a['capLossCycles'], stopped=a['stopped'], error=error,
+                failedAt=a.get('failureStoppedAtUs'),
                 level=1+int(math.log2(max(1, peak))) if peak else 0, high=a.get('highFills'),
                 noFills=a['noFills'], fills=a['fills'], per100=100*pnl/n if n else None,
                 daily=pnl/days if days >= 1 else None, score=pnl/(1+drawdown),
@@ -45,6 +48,17 @@ def project(a, source, name, group, start, now, error=None, *, method=False):
 
 
 def classify(r, rules):
+    pair = r.get('gapState')
+    if pair and r['error']:
+        return 'error', '数据异常，待核对'
+    if pair=='keep_only':
+        return 'single', '原账已停 · 连续组仍在观察'
+    if pair=='reset_only':
+        return 'single', '连续组已停 · 仅重置组运行'
+    if pair=='both_stop':
+        return 'archived', '两组均已停单，保留原始记录'
+    if pair=='pending' and r['stopped']:
+        return 'pending', '原账已停，缺少独立保档结果'
     if r['broken']:
         return 'failed', '实际打穿11档'
     if r['error']:

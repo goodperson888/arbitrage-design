@@ -22,6 +22,74 @@ def inventory():
     return SimpleNamespace(public_state=dict(accounts=[a,dict(a,sizing='fixed')],observedAtUs=NOW+86400*SECOND))
 
 
+def test_legacy_observation_is_separate_persistent_and_stops_once(tmp_path,monkeypatch):
+    inv=inventory()
+    a=inv.public_state['accounts'][0]
+    a.update(stopped=True,capLossCycles=1,gapRounds=1,gapPair=dict(state='pending',prior=1))
+    before=deepcopy(a)
+    rows=list(trades([True]+[False]*13))
+    collect(tmp_path,rows[:3])
+    monkeypatch.setattr(market_clock,'now_us',lambda:NOW+ROUND+61*SECOND)
+    key='inventory:'+a['rule']
+    f=Funnel(Lab(tmp_path),inv)
+    with pytest.raises(ValueError):
+        f.change(dict(key=key,renew=True))  # Not yet reviewed is not insufficient evidence.
+    f.lab.rechecks[key]=dict(done=1,total=1,missed=1,paths=[{},{}])
+    f.change(dict(key=key,renew=True))
+    with pytest.raises(ValueError):
+        f.change(dict(key=key,renew=True))
+    collect(tmp_path,rows[3:])
+    f=Funnel(Lab(tmp_path),inv)
+    f.tick()
+    f.lab.thread.join(3)
+    assert not f.lab.errors
+    f.tick()
+    status=f.listing(dict(pool='renew'))['rows'][0][0]['renewal']
+    assert status['manual'] and status['n']==11 and status['stopped'] and status['first']>NOW+ROUND
+    assert status['status']=='再次停止 · 已归档'
+    assert f.listing({})['counts']['passed']==0
+    assert a==before
+    f.lab.stop()
+    restored=Funnel(Lab(tmp_path),inv)
+    restored.tick()
+    assert restored.lab.thread is None
+    assert restored.listing(dict(detail=key))['renewal']['stopped']
+    assert len(restored.renewals)==1
+
+
+def test_matched_reset_enrolls_once_without_overwriting_other_observers(tmp_path,monkeypatch):
+    inv=inventory()
+    a=inv.public_state['accounts'][0]
+    a.update(rule='T086_N5H5_60',stopped=True,gapRounds=2,gapPair=dict(state='pending',prior=2))
+    key='inventory:'+a['rule']
+    collect(tmp_path,list(trades([True])))
+    f=Funnel(Lab(tmp_path),inv)
+    _,total,_=f.lab.checkpoints()
+    reset=dict(wins=50,losses=50,gapRounds=2,pnl='-2',capLossCycles=0,stopReason='余额不足',noFills=0,maxDrawdown='0',open=False)
+    report=dict(done=total,total=total,missed=0,interrupted=False,first=NOW,paths=[reset,dict(reset,stopReason=None)])
+    f.lab.rechecks[key]=report
+    monkeypatch.setattr(f.lab,'checkpoints',lambda:({},total,None))
+    f.tick()
+    assert not f.renewals[key]['manual'] and not f.watches
+    watch=f.renewals[key]
+    f.tick()
+    assert watch==f.renewals[key] and f.listing(dict(pool='renew'))['groups']==1
+    assert not f.lab.thread
+    f.change(dict(rules=dict(DEFAULTS,automatic=False)))
+    assert f.listing(dict(detail=key))['renewal']['status']=='后台已暂停'
+
+
+def test_no_manual_retry_on_ordinary_loss_or_double_failure(tmp_path):
+    inv=inventory()
+    f=Funnel(Lab(tmp_path),inv)
+    a=inv.public_state['accounts'][0]
+    for pair in (dict(state='pending',prior=0),dict(state='both_stop',prior=1),dict(state='keep_only',prior=1)):
+        a.update(stopped=True,gapPair=pair)
+        with pytest.raises(ValueError):
+            f.change(dict(key='inventory:'+a['rule'],renew=True))
+    assert not f.renewals
+
+
 def test_gates_keep_unfinished_and_gap_failures_separate(tmp_path):
     inv = inventory()
     a = inv.public_state['accounts'][0]

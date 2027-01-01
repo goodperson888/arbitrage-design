@@ -5,8 +5,8 @@
   const el = key => document.getElementById(`fn-${key}`);
   const steps = {all:'全部版本',survived:'生存通过',sample:'样本达标',passed:'质量通过',
     research:'已有对照',forward:'前向记录',review:'待复核'};
-  const pools = {focus:'重点监控',growing:'积累中',queue:'优先队列',risk:'连亏超限',quality:'质量待改善',
-    failed:'失败池',stopped:'资金暂停',error:'待核对',rescue:'挽救池'};
+  const pools = {focus:'重点监控',renew:'重新观察池',growing:'积累中',queue:'优先队列',risk:'连亏超限',quality:'质量待改善',
+    failed:'失败池',stopped:'资金暂停',error:'待核对',rescue:'挽救池',single:'单组停止',archived:'双组归档',pending:'旧账待核对',recheck:'断档复验',reconsider:'重新入选待复核'};
   let pool='all', page=1, data, requestId=0, timer, initialized=false, saving=false;
   const views=new Map();
   const visible = () => !panel.hidden && !document.hidden;
@@ -72,6 +72,7 @@
     return Object.entries(labels).map(([id,title])=>`<button data-pool="${id}" aria-pressed="${pool===id}">${title} <b>${data.counts[id]||0}</b></button>`).join('');
   }
   function status(r) {
+    if(pool==='recheck'||pool==='reconsider')return esc(r.recheckStatus)+(r.recheck?`<br>${r.recheck.done} / ${r.recheck.total} 块`:'');
     if (r.focus) {
       const progress=r.problem?esc(r.problem):data.active===r.rule?'计算中':r.total?`${r.done} / ${r.total} 块`:'等待调度';
       return `${esc(r.focus)} · ${esc(r.reason)}<br>${r.error?'数据异常，暂缓':!data.focus.enabled?'重点调度暂停':progress}`;
@@ -85,6 +86,12 @@
     return r.results ? '已有对照 · 暂不更新' : '等待优先位';
   }
   function row(r,index,count) {
+    if(pool==='renew') {
+      const w=r.renewal;
+      return `<tr><td><button class="fn-title" data-group="${index}" aria-expanded="false">${esc(r.name)}</button></td>
+        <td>${esc(w.status)}<br>${w.manual?'手动':'复验通过'} · ${stamp(w.at)}</td><td>${w.n||0} · ${percent(w.wins,w.n)}</td>
+        <td>${w.loss??'—'}</td><td>${w.stopped?'已停':(w.step??0)+1}</td><td>${amount(w.completed)}</td><td>${amount(w.pnl)}</td><td>${amount(w.dd)}</td><td>${amount(r.pnl)}</td></tr>`;
+    }
     const m=r.motion;
     return `<tr><td><button class="fn-title" data-group="${index}" aria-expanded="false">${esc(r.name)}${count>1?` <small>${count} 个匹配版本</small>`:''}</button></td>
       <td>${status(r)}</td><td>${r.trades} · ${percent(r.wins,r.trades)}</td><td>${r.streak} / ${r.segment}</td>
@@ -120,13 +127,15 @@
       d.lastFlush?`最近采样 ${stamp(d.lastFlush)}`:'',archive?`采集暂停：${archive}`:'',
       d.errors.length?`批次异常：${d.errors.join('、')}`:''].filter(Boolean).join('　');
     el('total').textContent=`${steps[pool]||pools[pool]} · ${d.groups} 组`;
-    const note={rescue:'与失败、风险及质量池重叠。可手动对照或加入重点监控，不重启原账户。',
+    const note={renew:'按重新观察的新样本排序，末列保留原账净额。新场次从 1U 起，满 100 笔仅供复核。间隔循环另见「保留档位 → 历史待复验」。',
+      recheck:'仅原候选、新方法 300ms 基准及爆量锥形的历史中断轮。表内是原账，展开看复验；关闭自动研究将暂停派发。',
+      reconsider:'原账停止，复验重置组汇总与其一致且保档组未停。需人工核对，不解封、不自动晋级。',rescue:'与失败、风险及质量池重叠。可手动对照或加入重点监控，不重启原账户。',
       focus:'每行一个版本。左侧为原纸上账户，动量列为独立回放。点击名称可改标签、移出或查看连亏。',
       research:'仅表示已有回放结果，含部分进度，不代表动量有效。',
       forward:'独立模拟记录，含已结束观察；不随筛选条件删除。',
       review:'前向样本达到冻结门槛、截至净额为正且未超风险线，仅供复核。'}[pool];
     markup('table',(note?`<p class="candidate-note">${note}</p>`:'')+(d.rows.length?
-      `<table class="candidate-table"><thead><tr><th>策略 / 展开</th><th>当前进度</th><th>已结 · 胜率</th><th>连亏 / 连续段</th><th>最高档</th><th>重置净额</th><th>截至净额</th><th>最大回撤</th><th>5秒动量净额差</th></tr></thead>
+      `<table class="candidate-table"><thead><tr><th>策略 / 展开</th><th>当前进度</th><th>已结 · 胜率</th><th>${pool==='renew'?'最大连亏':'连亏 / 连续段'}</th><th>${pool==='renew'?'当前档':'最高档'}</th><th>重置净额</th><th>截至净额</th><th>最大回撤</th><th>${pool==='renew'?'原账净额':'5秒动量净额差'}</th></tr></thead>
       <tbody>${d.rows.map((g,i)=>row(g[0],i,g.length)).join('')}</tbody></table>`:
       `<p>${d.counts.all?'当前条件没有匹配版本。':'暂无可用的 11 档账户，请核对纸上策略是否启用。'}</p>`));
     page=d.page;
@@ -151,6 +160,14 @@
       }
     } catch (e) {if(id===requestId) el('status').textContent='摘要可能过期：'+e.message;}
     finally {if(id===requestId) el('refresh').disabled=false;}
+  }
+  function renewal(r) {
+    const w=r.renewal;
+    if(w) return `<h4>独立重新观察 · ${esc(w.status)}</h4><p>${stamp(w.at)} 后的新场次 · ${w.manual?'手动加入，历史证据不足':'断档复验通过'} · 1U 起投，断档保留档位 · 第 1 次观察</p>
+      <p>新样本 ${w.n||0} 笔 · 胜率 ${percent(w.wins,w.n)} · 净收益 ${amount(w.pnl)} · 最大回撤 ${num(w.dd)}U · 最大连亏 ${w.loss??'—'} · ${esc(w.stopped||'未停止')}</p>
+      <p>原账停单时间 ${stamp(r.failedAt)} · 新样本采样截至 ${stamp(w.last)} · ${esc(w.problem||'不覆盖原账，不自动进入实盘')}</p>`;
+    if(r.canRenew) return `<p>历史断档证据待核对。可从下一场另起 1U 保档观察，限一次，不覆盖旧失败。</p><button data-renew ${data.rules.automatic?'':'disabled'}>加入重新观察池</button>`;
+    return '';
   }
   function observation(r) {
     const w=r.watch, f=r.forward;
@@ -193,7 +210,9 @@
         <p>重置 ${r.rounds} 轮 ${amount(r.completed)}（赢后整轮仍亏 ${r.negative} 次） · 截至 ${amount(r.pnl)} · 每百笔 ${amount(r.per100)} · 日均 ${amount(r.daily)}</p>
         <p>回撤 ${num(r.drawdown)}U · 最大连亏 ${r.streak} / 连续段 ${r.segment} · 打穿 ${r.broken} 次 · 断档轮 ${r.gaps} · 最高成交档 ${r.level||'—'} · 8档以上成交 ${r.high??'未记录'} · 未成交率 ${percent(r.noFills,r.fills+r.noFills)}</p>
         ${before&&after?`<p>5秒动量对照 · 已结 ${before.n} → ${after.n} 笔 · 净额 ${amount(before.pnl)} → ${amount(after.pnl)} · 回撤 ${num(before.dd)} → ${num(after.dd)}U · 最大连亏 ${before.loss} → ${after.loss}</p>`:''}
-        ${r.supported?window.LadderLab.mount(r.source,r.rule,r.key)+observation(r):''}`;
+        ${r.recheckStatus?`<p>历史断档复验 · ${esc(r.recheckStatus)} ${r.recheck?`${stamp(r.recheck.first)} 至 ${stamp(r.recheck.last)} · ${r.recheck.done} / ${r.recheck.total} 块`:''}</p>`:''}
+        ${(r.recheck?.paths||[]).map((p,i)=>`<p>${i?'保留档位':'重置至 1U'} · 已结 ${p.wins+p.losses} 笔 · ${amount(+p.pnl)} · 回撤 ${num(+p.maxDrawdown)}U · 最大连亏 ${p.maxLossStreak} · ${esc(p.stopReason||'未停止')}</p>`).join('')}
+        ${renewal(r)}${r.supported?window.LadderLab.mount(r.source,r.rule,r.key)+observation(r):''}`;
     } catch (e) { box.textContent=e.message; }
   }
   async function save(body) {
@@ -221,6 +240,7 @@
       expand(title,data.rows[title.dataset.group][version].key);
     }
     const box=b.closest('.fn-details');
+    if(b.hasAttribute('data-renew') && confirm('从下一场独立观察一次，保留原失败记录，确认加入？')) save({key:box.dataset.key,renew:true});
     if (b.hasAttribute('data-freeze') && confirm('每个版本限冻结一次，确认使用所选方案独立观察？'))
       save({key:box.dataset.key,freeze:Number(box.querySelector('[data-plan]').value)});
     if (end && confirm('结束后不再更新，本次记录保留且不可重开。确认结束？')) save({key:box.dataset.key,end});

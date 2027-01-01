@@ -12,6 +12,7 @@
     <script src="/vendor/echarts-5.6.0.min.js" defer></script>
     <script src="/analysis-ui.js" defer></script>
     <script src="/paper-ui.js" defer></script>
+    <script src="/gap-paths.js" defer></script>
     <script src="/ladder-lab.js" defer></script>
     <script src="/data-quality.js" defer></script>
     <script src="/execution-diagnostics.js" defer></script>
@@ -28,6 +29,7 @@
     <script src="/comparison-clients.js" defer></script>
     <script src="/live-comparison.js" defer></script>
     <script src="/data-hub.js" defer></script>
+    <script src="/clock-detail.js" defer></script>
     <script src="/strategy-families.js" defer></script>
   </head>
   <body>
@@ -325,6 +327,7 @@
             <label>最多跟随<select id="t121-h"><option value="">全部局数</option><option value="1">1局</option><option value="2">2局</option><option value="3">3局</option><option value="4">4局</option><option value="5">5局</option><option value="0">至首次获胜</option></select></label>
             <label>排序<select id="t121-sort"><option value="signal">信号编号</option><option value="pnl">收益从高到低</option><option value="fills">成交从多到少</option><option value="maxDrawdown">回撤从低到高</option><option value="maxLossStreak">连亏从少到多</option></select></label>
           </div>
+          <div id="t121-gap" class="candidate-toolbar inventory-controls"></div>
           <div id="t121-filters"></div>
           <p class="candidate-note">每行展示当前排序下第一个命中版本的纸上数据。展开可对比同组全部版本，收益不可相加。历史分组仅供识别，账户从启用起计算。实盘兼容指规则可导出，需配套 T121 核心，不代表已接入或下单。</p>
           <div class="table-scroll"><table class="candidate-table"><thead><tr><th>开仓条件</th><th>命中 / 全部</th><th>展示版本</th><th>成交 / 胜率</th><th>已结算收益</th><th>本金收益率</th><th>最大回撤</th><th>最长连亏</th><th>状态</th></tr></thead><tbody id="t121-rows"></tbody></table></div>
@@ -391,6 +394,7 @@
             <label>搜索策略<input id="inventory-search" type="search" placeholder="例如 N4H2、D1、EMA"></label>
             <label>排序<select id="inventory-sort"><option value="default">策略顺序</option><option value="pnl">已结算收益</option><option value="fills">成交次数</option><option value="streak">连续段最长连亏</option></select></label>
           </div>
+          <div id="inventory-gap" class="candidate-toolbar inventory-controls"></div>
           <div id="inventory-filters"></div>
           <article class="panel">
             <h2 id="inventory-count">全部候选</h2>
@@ -424,6 +428,8 @@
               <label>金额与延迟<select name="track"><option value="martin300">11 档倍投 · 300ms</option><option value="martin1000">11 档倍投 · 1秒</option><option value="fixed300">固定 1U · 300ms</option><option value="fixed1000">固定 1U · 1秒</option></select></label>
               <label>参与间隔<select id="sf-interval" name="interval"><option value="">全部间隔</option></select></label>
               <label>账户状态<select name="state"><option value="">全部状态</option><option value="active">未停单</option><option value="stopped">已停单</option></select></label>
+              <label>断档资金<select name="funds"><option value="keep">保留档位</option><option value="reset">重置至 1U</option></select></label>
+              <label>双组状态<select name="pair"><option value="">全部</option><option value="both">双方未停</option><option value="keep_only">仅连续组未停</option><option value="reset_only">仅重置组未停</option><option value="both_stop">双组停止</option><option value="pending">历史待复验</option></select></label>
               <label>排序<select id="sf-sort" name="sort"><option value="variants">子项最多</option><option value="winrate">胜率最高</option><option value="pnl">净收益最高</option><option value="drawdown">回撤最低</option><option value="name">名称</option></select></label>
               <label>最低已结算笔数<input name="minTrades" type="number" min="0" placeholder="不限"></label>
               <label>最低胜率（%）<input name="minWinRate" type="number" min="0" max="100" step="any" placeholder="不限"></label>

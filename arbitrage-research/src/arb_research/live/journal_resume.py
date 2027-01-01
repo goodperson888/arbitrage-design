@@ -83,6 +83,8 @@ class JournalResume:
         self.offset += len(raw)
         if row.get("account") is not None:
             self.accounts[row["account"]["id"]] = ref
+        if row.get('type') == 'GAP_CONTROL':
+            self.special['keep:'+row['parent']] = ref
         if row.get("type") == "CHECKPOINT":
             self.special["checkpoint"] = ref
         if "coverage" in row:

@@ -6,7 +6,6 @@
   const count = v => v.toLocaleString('zh-CN');
   const money = n => `${Number(n).toFixed(2)} U`;
   const date = us => new Date(us / 1000).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai', hour12:false});
-  const side = v => v === 'UP' ? '涨' : '跌';
   const label = a => `${a.minutes} 分钟 · 偏移 ${a.offset} 分钟 · ${a.word}`;
   const url = params => `/api/strategy-families?${new URLSearchParams(params)}`;
   let page = 1, timer, request, params, active = false;
@@ -38,7 +37,7 @@
     }
     $('sf-status').textContent = `北京时间 · 启用 ${date(d.started)} · 最近采样 ${d.anchor ? date(d.last) : '等待首局'} · ${count(d.total)} 个策略族 · ${count(d.matched)} 个匹配子项 · ${count(d.settled)} 个有结算`;
     const by = {winrate:'胜率最高',drawdown:'回撤最低'}[params.sort] || '净收益最高';
-    $('sf-summary').textContent = `族内取${by}的已结算子项展示整行指标。金额单位 U，收益率按初始本金 2,047 U 计算。`;
+    $('sf-summary').textContent = `族内取${by}的已结算子项展示整行指标。金额单位 U，收益率按初始本金 2,047 U 计算。保档对照从 ${date(d.keepSince)} 开始，之前的断档不追补。${params.funds==='keep'?(params.pair==='pending'?'仅显示旧停单后的独立新样本，非历史复算。':'旧停单的新样本不参加保档排名，选择「历史待复验」单独查看。'):''}`;
     body.innerHTML = d.rows.map(g => `<tr data-family-row="${g.id}">
       <th scope="row"><button type="button" class="strategy-family-open" data-family="${g.id}" aria-expanded="false">${esc(g.name)}</button>
       <span class="inventory-sub">${g.settled ? label(g.best) : '暂无已结算子项'}</span></th>
@@ -50,7 +49,10 @@
     clearTimeout(timer);
     if (panel.closest('[hidden]') || !form.reportValidity()) return;
     request?.abort();
+    ClockDetail.close(body);
     request = new AbortController();
+    const fixed=form.elements.track.value.startsWith('fixed');
+    form.elements.funds.disabled=form.elements.pair.disabled=fixed;
     params = Object.fromEntries(new FormData(form));
     $('sf-status').textContent = '正在筛选 T123 子项…';
     body.inert = true;
@@ -67,31 +69,29 @@
       if (current === request) {panel.removeAttribute('aria-busy'); body.inert = false;}
     }
   }
-  function history(d) {
-    const {spec:s,account:a,history:h} = d;
-    const advance = ['按计划时隙推进，跳过的局也计入','仅成交后推进，未成交保持原位','亏损后推进，赢或断档后回首位'][s.mode];
+  function guide(d) {
+    const {spec:s,account:a} = d;
+    const advance = ['按计划时隙推进，跳过的局也计入','仅成交后推进，未成交保持原位',params.funds==='keep'?'亏损后推进，赢后回首位，断档保留档位':'亏损后推进，赢或断档后回首位'][s.mode];
+    const pair=d.pair ? [d.pair.keep,d.pair.reset].map((x,i)=>`<span>${i?'断档重置':'保留档位'} · 已结 ${x.n} 笔 · 净收益 ${money(x.net)} · 最大回撤 ${money(x.dd)} · 最长连亏 ${x.longest} · ${x.stopped||'第 '+(x.step+1)+' 档'}</span>`).join(''):'';
     return `<div class="sf-detail-guide"><strong>${esc(s.name)} · ${label(a)}</strong>
+      ${d.pair?.fresh?`<strong>历史待复验 · ${d.pair.keep.observation} · 原账仍停止，保档组从 ${date(d.pair.since)} 后的新场次另起 1U；两组起点不同，不能直接比较收益。</strong>`:''}${pair}
+      <details><summary>开仓规则和导出说明</summary>
       <span>${advance}。北京时间每 ${s.minutes} 分钟参与，偏移 ${s.offset} 分钟。${s.ref?'顺反分别表示跟随或反买对应参考方向。':''}</span>
       <span>余时 &gt; 60 秒，全部成交价 &lt; 0.50，盘口 ≤ 2 秒。${s.delayMs}ms 后复核整单深度，含费预算，不足跳过。Poly 官方结果且收盘满 60 秒后结算。</span>
       <span>${s.sizing==='fixed'?'固定 1 U':'1 U 起，输后翻倍，赢后重置，11 连亏停止'} · 胜 ${a.wins} / 负 ${a.n-a.wins} · 当前连续亏损 ${a.across} · ${a.stopped || (s.sizing==='fixed'?'固定金额':'结算后第 '+(a.step+1)+' 档')}</span>
-      <span>导出仅含本子项纸上规则，不含资金记录，不可直接用于 V2 实盘。</span></div>
-      <div class="t121-events">${h.rows.map(r => {
-        const when = date(r.start), signal = r.side ? `${side(r.side)} · ${r.budget} U` : '';
-        const status = r.reason || (r.fill ? (r.settled ? `结算${side(r.winner)} · ${money(r.pnl)}`:'等待结算') : r.due?'待执行':'等待盘口');
-        const fill = r.fill ? ` · 成交 ${date(r.execution)} · 延迟 ${Math.round((r.execution-r.decision)/1000)}ms · 均价 ${Number(r.fill.vwap).toFixed(4)} · ${Number(r.fill.quantity)} 份 · 费用 ${Number(r.fill.fee).toFixed(4)} U` : '';
-        return `<div>${when}　${signal}${fill}　<strong>${esc(status)}</strong></div>`;
-      }).join('') || '暂无参与记录，等待计划时隙。'}</div>${h.pages>1?pager(h,'history','个时隙'):''}`;
+      <span>导出仅含本子项纸上规则，不含资金记录，不可直接用于 V2 实盘。</span></details></div>`;
   }
   function variants(d) {
     return `<div class="sf-detail-heading"><strong>匹配子项 · ${count(d.total)}</strong><span>各自独立记账 · 北京时间</span></div>
       <table class="candidate-table"><thead><tr><th>实际方向 / 间隔 / 偏移</th><th>笔数</th><th>胜率</th><th>净收益 / 收益率</th><th>回撤 / 连亏</th><th>查看与导出</th></tr></thead><tbody>
       ${d.rows.map(a=>`<tr><th scope="row">${esc(a.name)}<span class="inventory-sub">${label(a)}</span></th>${metrics(a)}
       <td><button class="quality-button" data-account="${a.id}" aria-expanded="false">详情</button>
-      <a href="${esc(url({id:a.id,track:params.track,export:1}))}" download>导出规则</a></td></tr>`).join('')}</tbody></table>${pager(d,'family','个子项')}`;
+      <a href="${esc(url({id:a.id,track:params.track,funds:params.funds||'reset',export:1}))}" download>导出规则</a></td></tr>`).join('')}</tbody></table>${pager(d,'family','个子项')}`;
   }
   async function expand(tr, id, type, p) {
     let detail = tr.nextElementSibling;
     const opened = detail?.classList.contains('sf-detail-row');
+    if (opened) ClockDetail.close(detail);
     tr.querySelectorAll('button').forEach(b=>b.setAttribute('aria-expanded', String(!opened || !!p)));
     if (type==='family') tr.lastElementChild.firstElementChild.textContent = opened&&!p?'展开子项':'收起子项';
     if (opened && !p) {detail.remove(); return;}
@@ -103,8 +103,13 @@
     detail.replaceChildren();
     const td = detail.insertCell(); td.colSpan = tr.cells.length; td.append(target);
     try {
-      const d = await get({...params,[type==='family'?'family':'id']:id,page:p||1},request.signal);
-      if (target.isConnected) target.innerHTML = type==='family'?variants(d):history(d);
+      if (type==='family') {
+        const d = await get({...params,family:id,page:p||1},request.signal);
+        if (target.isConnected) target.innerHTML = variants(d);
+      } else {
+        const args={id,track:params.track,funds:params.funds||'reset'};
+        await ClockDetail.open(target,args,get,guide);
+      }
     } catch (e) {target.textContent = e.message;}
   }
   panel.addEventListener('click', event => {
@@ -126,6 +131,7 @@
   function onTab() {
     const visible = !panel.closest('[hidden]');
     if (visible && !active) load(page);
+    if (!visible && active) ClockDetail.close(body);
     active = visible;
   }
   window.addEventListener('monitor-tab-change',onTab);

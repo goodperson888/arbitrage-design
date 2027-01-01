@@ -11,11 +11,12 @@
   let page=1, size=30, latest, expanded='', id='', tab='summary', detailPage=1, req, pending, timer, version=0;
   let detailRevision;
   const recent = new Map();
+  const gaps=window.GapPaths.bind('t121',()=>reset());
   const groupRevision=()=>latest?.rows.find(g=>g.id===expanded)?.revision ?? latest?.revision;
   el('pagination').innerHTML=ui.pagerMarkup('t121');
   const pager=ui.bindPager('t121',(next,n)=>{page=next;size=n;reset(false);});
   ui.bindFilters('t121',event=>{
-    if(event==='reset') for(const k of ['q','pool','action','h']) el(k).value='';
+    if(event==='reset'){gaps.reset(); for(const k of ['q','pool','action','h']) el(k).value='';}
     reset();
   });
   el('batch').parentElement.hidden=true;
@@ -40,7 +41,7 @@
       const a=group.best, open=expanded===group.id;
       return `<tr data-group="${group.id}"><td><button type="button" aria-expanded="${open}">${open?'▾':'▸'} ${esc(group.name)}</button></td>
         <td>${group.matched.length} / ${group.total}</td><td>${label(a)} · ${a.pool}<br><small>${compatibility(a)}</small></td><td>${a.fills} / ${rate(a)}</td>
-        <td>${money(a.pnl)}</td><td>${pct(a.roiPct)}</td><td>${num(a.maxDrawdown)}U</td><td>${a.maxLossStreak}</td><td>${esc(a.status)}</td></tr>
+        <td>${money(a.pnl)}</td><td>${pct(a.roiPct)}</td><td>${num(a.maxDrawdown)}U</td><td>${a.maxLossStreak}</td><td>${esc(a.status)}<span class="inventory-sub">${window.GapPaths.names[a.gapPair.state]}</span></td></tr>
         ${open?`<tr><td class="t121-expanded" colspan="9"><div id="t121-detail" data-persist-key="t121-${group.id}"></div></td></tr>`:''}`;
     }).join('') || '<tr><td colspan="9">没有符合条件的版本</td></tr>');
   }
@@ -49,7 +50,7 @@
     if(!visible()) return;
     const current=req=new AbortController();
     try{
-      const data=await get({page,size,filters:JSON.stringify(ui.readFilters('t121')),
+      const data=await get({page,size,...gaps.read(),filters:JSON.stringify(ui.readFilters('t121')),
         ...Object.fromEntries(['q','pool','action','h','sort'].map(k=>[k,el(k).value]))},current);
       if(current!==req || !visible())return;
       if(latest && (latest.start!==data.start || latest.session!==data.session)) {detailRevision=undefined;recent.clear();}
@@ -109,6 +110,7 @@
         ${buttons(windows.map(x=>[x.id,(x.horizon?x.horizon+'局':'至首次获胜')+(matched.includes(x.id)?' ✓':'')]),id,'version')}
         <a href="/api/t121?id=${encodeURIComponent(id)}&amp;export=1" download>纸上规则备份 (.paper.json)</a> <a href="#partners" data-find-partner="t121-v1/${esc(id)}">寻找搭档</a></div>
         <p><strong>${esc(id)} · ${esc(data.name)} · ${label(v)} · ${v.pool}组</strong>　${compatibility(v)}　${matched.includes(id)?'✓ 符合筛选':'当前版本未命中筛选'}　${v.historicalGapStreak>9?`历史跨缺口拼接 ${v.historicalGapStreak} 连亏，缺口胜负未知`:''}</p>
+        ${window.GapPaths.render({...v,...a})}
         ${download}
         ${window.LadderLab?.mount('t121-v1',id,id)||''}
         <p class="candidate-note">对照批次：爆量与锥形（${esc(data.comparisonBatch || 't121-v1')}）→ ${esc(id)} → 11档倍投。按同场、方向和实际档位核对本页成交记录，不用原81的 FOK / REST 账本。未成交或无逐秒证据时不能推断两端一致。</p>

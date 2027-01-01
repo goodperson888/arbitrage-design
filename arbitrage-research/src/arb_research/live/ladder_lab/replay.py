@@ -154,6 +154,8 @@ class Path(InventoryEngine):
         if a['stopped']:
             return
         if gap:
+            if self.method:
+                a.pop('methodSignal', None)
             if self.keep_level:
                 # Retain losses and step, never a pre-gap signal or pending order.
                 # _gap still cancels pending intents and marks held positions for
@@ -319,7 +321,7 @@ class Path(InventoryEngine):
 
 
 class Replay:
-    def __init__(self, spec, source, fingerprint, saved=None, *, forward=None):
+    def __init__(self, spec, source, fingerprint, saved=None, *, forward=None, gap_only=False):
         self.spec, self.source, self.fingerprint = spec, source, fingerprint
         self.window = spec.get('mode') in ('window', 'engulfing')
         self.state = saved or dict(market=None, labels={}, first=None, last=None, gaps=0,
@@ -329,15 +331,19 @@ class Replay:
         if source == 'methods' and spec['family'] == 'T094':
             policies += [(BASE,0,1,i) for i in range(len(RESPONSES))]
         self.forward = forward
+        if gap_only:
+            policies = [(BASE,0,1)]
         if forward:
             # Freeze one path against a fresh standard account; never inherit a ladder.
             policies = [policies[i] for i in dict.fromkeys((0, forward['policy']))]
-        self.paths = [Path(spec,*p,saved=self.state['accounts'][i] if saved else None)
+        renew = forward and forward.get('renew')
+        self.paths = [Path(spec,*p,saved=self.state['accounts'][i] if saved else None,
+                           gap_mode='keep' if renew else None)
                       for i,p in enumerate(policies)]
         self.state['accounts'] = [p.a for p in self.paths]
         self.runners = self.paths
         self.pair = None
-        if not forward and spec.get('gapReset') and (self.window or source == 'candle'):
+        if not forward and spec.get('gapReset') and (self.window or source in ('candle','methods')):
             # Keep the frozen policy indices and v1 checkpoints intact. A new
             # replay shares its baseline; old caches start two matched fresh paths.
             pair = self.state.setdefault('gapTest',dict(after=self.state['last'],first=None,gaps=0,accounts=[]))
@@ -353,12 +359,14 @@ class Replay:
         # A fixed checkpoint cannot re-enter. Only outstanding fills and T092
         # waiting for enough depth need subsequent ticks between signal events.
         return any(a['pending'] or (self.spec['family']=='T092' and a.get('methodSignal')
-                   and not a['attempted'] and not a['stopped']) for a in self.state['accounts'])
+                   and not a['attempted'] and not a['stopped']) for a in (p.a for p in self.runners))
 
     def block(self, rows):
         five = {}
         state = self.state
         for r in rows:
+            if self.forward and self.forward.get('renew') and self.paths[0].a['stopped']:
+                break
             five = r.get('five', five)
             if self.forward and state['first'] is None:
                 # The first block can include buffered pre-freeze observations.
@@ -371,8 +379,9 @@ class Replay:
                     continue
                 first_missing = not state.get('interrupted')
                 state['interrupted'] = True
+                state['missingMethods'] = True
                 if first_missing:
-                    for path in self.paths:
+                    for path in self.runners:
                         path.a.pop('methodSignal', None)
                 r = dict(r, grid=False, gap=first_missing, synced=False)
             elif r.get(self.source) != self.fingerprint:

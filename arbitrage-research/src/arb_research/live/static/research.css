@@ -147,6 +147,13 @@
 #sf-rows .inventory-sub { display:block; font-size:12px; margin-top:5px; }
 #sf-rows [aria-expanded=true] { color:var(--color-primary); }
 #sf-rows .sf-detail-guide { font-size:13px; }
+#sf-rows .sf-detail-guide details span { display:block; margin-top:5px; }
+#sf-rows .sf-scope { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:12px 0; color:var(--color-secondary-text); font-size:13px; }
+#sf-rows .sf-scope span { flex:1 1 270px; }
+#sf-rows .sf-scope [hidden] { display:none; }
+#sf-rows .sf-report summary, #sf-rows .sf-detail-guide summary { cursor:pointer; padding:6px 0; }
+#sf-rows .sf-report .paper-chart { height:400px; }
+#sf-rows .sf-report .t121-events { line-height:1.75; font-variant-numeric:tabular-nums; }
 #sf-rows .t121-events { overflow-wrap:anywhere; }
 #sf-rows .t121-events > div { padding:6px; border-bottom:1px solid var(--color-border); }
 .strategy-family-filters .paper-filter-grid > label { min-width: 0; }
@@ -373,9 +380,9 @@
 #t121-detail { width:min(100%, calc(100vw - 110px)); position:sticky; left:12px; line-height:1.75; overflow-wrap:anywhere; }
 .t121-tabs,.t121-comparison,.t121-levels { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:12px 0; }
 .t121-tabs a { margin-left:auto; color:var(--color-primary); }
-#t121-detail button,.t121-levels span { font:inherit; padding:7px 12px; min-height:38px; border-radius:8px; border:1px solid var(--color-border); background:var(--color-surface); color:inherit; white-space:normal; }
-#t121-detail button { cursor:pointer; }
-#t121-detail button[aria-pressed=true], #t121-detail button:hover { color:var(--color-primary); border-color:currentColor; background:color-mix(in srgb,var(--color-primary) 8%,transparent); }
+#t121-detail button,.t121-levels span, #sf-rows :is(.t121-tabs,.sf-scope) button { font:inherit; padding:7px 12px; min-height:38px; border-radius:8px; border:1px solid var(--color-border); background:var(--color-surface); color:inherit; white-space:normal; }
+#t121-detail button, #sf-rows :is(.t121-tabs,.sf-scope) button { cursor:pointer; }
+#t121-detail button[aria-pressed=true], #t121-detail button:hover, #sf-rows :is(.t121-tabs,.sf-scope) button:is([aria-pressed=true],:hover) { color:var(--color-primary); border-color:currentColor; background:color-mix(in srgb,var(--color-primary) 8%,transparent); }
 .t121-events { line-height:2; max-height:340px; overflow:auto; margin:12px 0; font-variant-numeric:tabular-nums; }
 .traffic-table :is(th, td) { font-size: 12px; }
 .traffic-table tbody th { color: var(--color-foreground); }

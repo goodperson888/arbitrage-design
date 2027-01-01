@@ -191,7 +191,7 @@ class RetryExecution:
 
     def _gap(self, now):
         super()._gap(now)
-        for a in self.accounts.values():
+        for a in self._paths():
             self._interrupt(a, now, '数据断档，连续性无法确认')
 
     def _settle(self, a, now):
@@ -234,12 +234,12 @@ class RetryExecution:
             self.retry_dirty.discard(account['id'])
 
     def _checkpoint_extra(self):
-        return dict(retryProgress={key: {field: deepcopy(self.accounts[key][field])
+        return dict(retryProgress={key: {field: deepcopy((self.accounts.get(key) or self.controls[key.removesuffix('|keep')])[field])
             for field in ('retry', 'retryStats')} for key in sorted(self.retry_dirty)})
 
     def _restore_checkpoint(self, row):
         for key, fields in row.get('retryProgress', {}).items():
-            self.accounts[key].update(fields)
+            (self.accounts.get(key) or self.controls[key.removesuffix('|keep')]).update(fields)
             self.retry_dirty.add(key)
 
     def state(self):

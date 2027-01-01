@@ -76,12 +76,41 @@ def gate(r, pool):
     if pool == 'focus':
         return bool(r.get('focus'))
     if pool == 'rescue':
-        return r['supported'] and r['stage'] in ('risk','failed','quality','stopped')
+        return r['supported'] and r['stage'] in ('risk','failed','quality','stopped','single','archived','pending')
+    if pool == 'recheck':
+        return bool(r.get('priorGaps'))
+    if pool == 'reconsider':
+        return r.get('recheckStatus') == '重新入选待复核'
+    if pool == 'renew':
+        return bool(r.get('renewal'))
     if pool == 'queue':
         return r.get('slot') is not None
     if pool == 'review':
         return r.get('review', False)
     return r['stage'] == pool
+
+
+def recheck_status(r, report):
+    if r['error']:
+        return '账户异常，待核对'
+    if not report:
+        return '等待证据或调度'
+    if report['done'] < report['total']:
+        return '复验中'
+    reset,keep = report['paths']
+    if (report['missed'] or report['interrupted'] or not report['first'] or
+            abs(report['first']-r['started'])>10_000_000 or not reset['gapRounds']):
+        return '证据不足，仅作区间观察'
+    if (reset['wins']!=r['wins'] or reset['wins']+reset['losses']!=r['trades'] or
+            reset['gapRounds']!=r['gaps'] or abs(float(reset['pnl'])-r['pnl'])>1e-6 or
+            reset['capLossCycles']!=r['broken'] or bool(reset['stopReason'])!=r['stopped'] or
+            reset['noFills']!=r['noFills'] or abs(float(reset['maxDrawdown'])-r['drawdown'])>1e-6):
+        return '原账未对齐，待核对'
+    if keep['stopReason']:
+        return '连续组也已停止' if r['stopped'] else '连续组风险'
+    if keep['open'] or reset['open']:
+        return '等待结算'
+    return '重新入选待复核' if r['stopped'] else '区间对照完成'
 
 
 class Funnel:
@@ -90,6 +119,7 @@ class Funnel:
         self.accounts = Accounts(inventory, lab.manager)
         self.file = lab.folder/'funnel.sqlite3' if lab.folder else None
         self.rules, self.watches = dict(DEFAULTS), {}
+        self.renewals, self.renew_errors = {}, {}
         self.focus, self.options = {}, dict(enabled=True, limit=10)
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
@@ -97,6 +127,9 @@ class Funnel:
         self.results = {}
         self.cursors, self.total = {}, 0
         self.turn, self.offsets = 0, [0, 0, 0]
+        self.recheck_turn = 0
+        self.recheck_errors = {}
+        self.recheck_last = {}
         self.notice = '等待首次调度'
         self.error = None
         self.loaded = False
@@ -121,6 +154,8 @@ class Funnel:
                            (json.dumps([self.rules,self.watches],allow_nan=False),))
                 db.execute('INSERT OR REPLACE INTO config VALUES(2,?)',
                            (json.dumps([self.options,self.focus],allow_nan=False),))
+                db.execute('INSERT OR REPLACE INTO config VALUES(3,?)',
+                           (json.dumps(self.renewals,allow_nan=False),))
             else:
                 saved = db.execute('SELECT body FROM config WHERE id=1').fetchone()
                 if saved:
@@ -130,6 +165,9 @@ class Funnel:
                 if saved:
                     options, focus = json.loads(saved[0])
                     self.options, self.focus = focus_settings(options, len(focus)), focus
+                saved = db.execute('SELECT body FROM config WHERE id=3').fetchone()
+                if saved:
+                    self.renewals = json.loads(saved[0])
 
     def _load(self):
         if not self.loaded:
@@ -150,9 +188,37 @@ class Funnel:
             rows[key] = r
             if key in self.focus:
                 r['focus'] = self.focus[key]
+            if r.get('priorGaps'):
+                result = getattr(self.lab,'rechecks',{}).get(key)
+                r['recheck'] = result
+                r['recheckStatus'] = self.error or self._archive_error() or self.recheck_errors.get(key) or recheck_status(r,result)
+                if r.get('gapState')=='pending' and r['stopped'] and r['recheckStatus']=='连续组也已停止':
+                    r['stage'], r['reason'] = 'archived', '原账与连续复验均已停止'
             if key in self.cursors:
                 skip = self.lab.method_skip if self.lab.methods and r['source']==self.lab.methods.batch_id else 0
                 r['lab'] = dict(done=self.cursors[key],total=self.total,skipped=skip or 0)
+            if key in self.renewals:
+                w = self.renewals[key]
+                result = self.lab.renewed.get(w['origin']+':watch:'+w['id'], {})
+                problem = self.error or self._archive_error() or self.renew_errors.get(key) or r['error']
+                if result.get('stopped'):
+                    label = '再次停止 · 已归档'
+                elif problem or result.get('incomplete'):
+                    label = '证据异常 · 待核对'
+                elif not self.rules['automatic']:
+                    label = '后台已暂停'
+                elif not result.get('first'):
+                    label = '等待新样本'
+                elif result['done'] < self.total:
+                    label = '追赶采样中'
+                elif result['n'] >= 100 and not result['open']:
+                    label = '满100笔待复核'
+                else:
+                    label = '重新积累中'
+                r['renewal'] = dict(at=w['at'],manual=w['manual'],status=label,problem=problem,**result)
+            elif (r.get('gapState')=='pending' and r['stopped'] and r.get('priorGaps') and
+                    not r['error'] and r['supported'] and not self.error and not self._archive_error()):
+                r['canRenew'] = r.get('recheckStatus')=='证据不足，仅作区间观察'
             if key in self.results:
                 r['lab'] = self.results[key]
             if key in self.watches:
@@ -207,6 +273,10 @@ class Funnel:
                 continue
             if self.rules['automatic'] and r.get('watch') and not r['watch'].get('ended'):
                 lanes[2].append((r, r['watch']))
+            renewal = r.get('renewal')
+            if (self.rules['automatic'] and renewal and not renewal.get('stopped') and
+                    renewal.get('done',self.renewals[r['key']]['block']) < self.total):
+                lanes[2].append((r,self.renewals[r['key']]))
             if r.get('focus') and self.options['enabled']:
                 lanes[0 if r['focus']=='实盘中' else 1].append((r, None))
             elif r.get('slot'):
@@ -229,6 +299,51 @@ class Funnel:
                 self.offsets[lane] = index+1
                 self.turn = (turn+1) % len(cycle)
                 yield jobs[index]
+
+    def _renew(self, r, *, manual):
+        key = r['key']
+        if (key in self.renewals or not self.rules['automatic'] or not r['stopped'] or
+                not r.get('priorGaps') or r.get('gapState')!='pending' or r['error'] or
+                self._archive_error() or self.error or not r['supported']):
+            raise ValueError('仅允许未重新观察过、原账已停且缺少独立保档记录的断档版本')
+        if manual and not r.get('canRenew'):
+            raise ValueError('仅历史证据不足的版本可以手动加入')
+        if not manual and r.get('recheckStatus')!='重新入选待复核':
+            raise ValueError('历史复验尚未通过')
+        info = self.lab.request(self._args(r))
+        if info.get('message'):
+            raise ValueError(info['message'])
+        if not manual and info['total']!=r['recheck']['done']:
+            return False
+        watch = dict(id=uuid4().hex, origin=info['origin'], block=info['total'], policy=0,
+                     at=market_clock.now_us(), renew=True, manual=manual)
+        self.renewals[key] = watch
+        try:
+            self._store(True)
+        except Exception:
+            del self.renewals[key]
+            raise
+        self.updated = 0
+        return True
+
+    def _recheck(self):
+        # Same single worker as the lab; never scan trade logs on startup.
+        candidates = [r for r in self.rows.values() if r.get('priorGaps') and not r['error'] and not r.get('renewal') and
+                      (not r.get('recheck') or r['recheck']['done']<self.total)]
+        if not candidates:
+            return False
+        def priority(r):
+            return (self.recheck_last.get(r['key'],0),not bool(r.get('focus')),
+                    not r['stopped'],bool(r['broken']),-r['completed'],r['key'])
+        r = min(candidates,key=priority)
+        self.recheck_last[r['key']] = self.recheck_turn
+        info = self.lab.request(self._args(r),run=True,background=True,recheck=True)
+        if info.get('message'):
+            self.recheck_errors[r['key']] = info['message']
+            return False
+        self.recheck_errors.pop(r['key'],None)
+        self.notice = '断档复验 · '+r['rule']
+        return True
 
     def tick(self):
         with self.lock:
@@ -256,6 +371,17 @@ class Funnel:
             self._refresh(True)
             if self.error:
                 return
+            can_recheck = self.rules['automatic'] and self.total and not self._archive_error()
+            if can_recheck:
+                for r in self.rows.values():
+                    if (r.get('recheckStatus')=='重新入选待复核' and r.get('gapState')=='pending'
+                            and not r.get('renewal')):
+                        if self._renew(r,manual=False):
+                            self._refresh(True)
+                        break  # bounded enrollment; never start a second worker
+            self.recheck_turn += 1
+            if can_recheck and self.recheck_turn%4==0 and self._recheck():
+                return
             notice = None
             for r, w in self._jobs():
                 if not self.total:
@@ -264,6 +390,17 @@ class Funnel:
                 notice = notice or '已追至最新采样'
                 if not w and r['key'] in self.results and self.total and self.cursors.get(r['key'])==self.total:
                     continue
+                if w and w.get('renew'):
+                    try:
+                        info = self.lab.request(self._args(r),run=True,background=True,forward=w)
+                        if info.get('message'):
+                            raise ValueError(info['message'])
+                        self.renew_errors.pop(r['key'],None)
+                        notice = '重新观察 · '+r['rule']
+                        break
+                    except ValueError as exc:
+                        self.renew_errors[r['key']] = str(exc)
+                        continue
                 info = self._read_job(r,w)
                 self.updated = 0
                 if not info or info.get('message'):
@@ -274,6 +411,8 @@ class Funnel:
                     label = '重点监控' if r.get('focus') and self.options['enabled'] else '动量与资金对照'
                     notice = ('前向观察' if w else label)+' · '+r['rule']
                     break
+            if can_recheck and not self.lab.active and self._recheck():
+                return
             self.notice = notice or '没有可调度的版本'
 
     def start(self):
@@ -301,6 +440,11 @@ class Funnel:
             old = self.rules, self.watches, self.options, self.focus
             if set(body)=={'rules'}:
                 self.rules = settings(body['rules'])
+            elif set(body)=={'key','renew'} and body['renew'] is True and isinstance(body['key'],str):
+                if body['key'] not in self.rows:
+                    raise ValueError('版本不存在')
+                self._renew(self.rows[body['key']],manual=True)
+                return dict(ok=True,focus=self._focus_info())
             elif set(body)=={'focusSettings'}:
                 self.options = focus_settings(body['focusSettings'],len(self.focus))
             elif set(body)=={'key','focus'} and isinstance(body['key'],str):
@@ -373,13 +517,19 @@ class Funnel:
             counts = Counter()
             groups = {}
             for r in self.rows.values():
-                for k in ('all','survived','sample','passed','research','forward','review','rescue','queue','focus',r['stage']):
+                for k in ('all','survived','sample','passed','research','forward','review','rescue','queue','focus','recheck','reconsider','renew',r['stage']):
                     counts[k] += int(gate(r,k))
                 if not gate(r,pool) or query not in (r['name']+' '+r['key']).casefold():
                     continue
-                groups.setdefault(r['key'] if pool=='focus' else r['group'],[]).append(r)
+                groups.setdefault(r['key'] if pool in ('focus','renew') else r['group'],[]).append(r)
             def sort_key(r):
                 v = r[order]
+                if pool=='renew':
+                    w = r['renewal']
+                    n = w.get('n',0)
+                    v = None if not n else dict(trades=n,completed=w['completed'],pnl=w['pnl'],
+                        drawdown=w['dd'],streak=w['loss'],level=w.get('maxBudget'),
+                        score=w['pnl']/(1+w['dd']),per100=100*w['pnl']/n)[order]
                 return (v is None, v if order in ('drawdown','streak','level') else -(v or 0), r['key'])
             for group in groups.values():
                 group.sort(key=sort_key)

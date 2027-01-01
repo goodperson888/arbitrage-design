@@ -127,6 +127,76 @@ def test_causal_reference_and_no_fill_phase(tmp_path,small):
         e.close()
 
 
+def test_gap_split_separate_side_stake_history_and_resume(tmp_path,small):
+    uid = identity((5,0),small[2])
+    e = clock.ClockEngine(tmp_path,T)
+    try:
+        for sec in (0,.3,1):
+            tick(e,sec)
+        assert not e.keep and not e.keep_plans
+        tick(e,360,labels={str(T):dict(winner='DOWN',receivedUs=T+ROUND)})
+        tick(e,360.3)
+        tick(e,361)
+        for track in ('martin300','martin1000'):
+            for funds,side,size in [('keep','DOWN',2),('reset','UP',1)]:
+                result = view(e).query(dict(id=uid,track=track,funds=funds))[0]
+                latest = result['history']['rows'][0]
+                assert (latest['side'],latest['budget']) == (side,size)
+                assert result['account']['step']==size-1
+        e.close()
+        e = clock.ClockEngine(tmp_path,T+362*SECOND)
+        tick(e,660,labels={str(T+ROUND):dict(winner='UP',receivedUs=T+2*ROUND)})
+        pair = view(e).query(dict(id=uid))[0]['pair']
+        assert pair['reset']['wins']==1 and pair['keep']['wins']==0
+        assert pair['reset']['n']==pair['keep']['n']==2
+        assert pair['keep']['step']==2
+        e.close()
+        e = clock.ClockEngine(tmp_path,T+661*SECOND)
+        assert view(e).query(dict(id=uid))[0]['pair']==pair
+        assert view(e).query(dict(id=uid,track='fixed300'))[0]['pair'] is None
+    finally:
+        e.close()
+
+
+def test_legacy_stop_stays_stopped_and_new_observation_is_separate(tmp_path,small):
+    import sqlite3
+    import zlib
+    rule=small[0]
+    uid=identity((5,0),rule)
+    e=clock.ClockEngine(tmp_path,T)
+    e.close()
+    # Pre-dual ledger: one exhausted martingale, another unaffected delay.
+    raw=bytearray(len(small)*4*clock.ACCOUNT.size)
+    clock.ACCOUNT.pack_into(raw,0,11,0,-2047.,0.,2047.,11,11,11,1,1)
+    with sqlite3.connect(e.path) as db:
+        s=json.loads(db.execute('SELECT body FROM meta').fetchone()[0])
+        for k in ('keepSince','keepFrom','keepBlocks'):
+            s.pop(k)
+        s.update(blocks=1,generation=1)
+        db.execute('UPDATE meta SET body=?',(clock.encode(s),))
+        db.execute('INSERT INTO balances VALUES(5,0,?)',(zlib.compress(raw),))
+    db.close()
+    e=clock.ClockEngine(tmp_path,T+10*SECOND)
+    try:
+        tick(e,11)
+        assert e.keep_plans[T][5,0][0]==0
+        tick(e,300)
+        tick(e,300.3)
+        assert e.plans[T+ROUND][5,0][0]==0 and e.keep_plans[T+ROUND][5,0][0]>1
+        tick(e,660,labels={str(T+ROUND):dict(winner='DOWN',receivedUs=T+2*ROUND)})
+        e.close()
+        e=clock.ClockEngine(tmp_path,T+661*SECOND)
+        v=view(e)
+        assert v.query(dict(funds='keep',pair='pending'))[0]['matched']==1
+        assert v.query(dict(funds='keep'))[0]['matched']==len(small)-1
+        detail=v.query(dict(funds='keep',id=uid))[0]
+        assert detail['pair']['fresh'] and detail['account']['n']==1
+        assert detail['pair']['reset']['net']==-2047 and detail['pair']['reset']['stopped']
+        assert min(r['start'] for r in detail['history']['rows'])==T+ROUND
+    finally:
+        e.close()
+
+
 def test_stops_are_per_account_and_gaps_do_not_erase_losses():
     quotes = [{},{},dict(side='UP',fill=dict(cost='1',quantity='2'))]
     block = None
@@ -136,3 +206,39 @@ def test_stops_are_per_account_and_gaps_do_not_erase_losses():
     block = clock.settle(block,[0,1,2,0],quotes,'DOWN',1)
     assert clock.account(block,1)[-1]==2
     assert clock.account(block,2)[5:8]==(1,12,12)
+
+
+def test_keep_tracks_for_every_rule_stop_at_11():
+    quotes=[{},{},dict(side='UP',fill=dict(cost='1',quantity='2'))]
+    block=None
+    for generation in range(11):
+        block=clock.settle(block,[2]*8,quotes,'DOWN',generation,keep_from=0)
+    assert all(clock.account(block,i)[9]==1 for i in range(8))
+
+
+def test_summary_avoids_history_and_cursor_has_no_overlap(tmp_path,small,monkeypatch):
+    e=clock.ClockEngine(tmp_path,T)
+    v=view(e)
+    args=dict(id=identity((5,0),small[0]),funds='keep')
+    try:
+        for i in range(102):
+            tick(e,i*300)
+            tick(e,i*300+.3)
+            if i:
+                tick(e,i*300+60,labels={str(T+(i-1)*ROUND):dict(winner='UP',receivedUs=T+i*ROUND)})
+        h=v.query(dict(args,scan='1'))[0]['history']
+        assert h['more'] and len(h['rows'])==96
+        older=v.query(dict(args,scan='1',before=str(h['rows'][-1]['start'])))[0]['history']
+        assert not older['more'] and len(older['rows'])==6
+        full=h['rows']+older['rows']
+        assert [r['start'] for r in full]==[T+i*ROUND for i in reversed(range(102))]
+        assert not full[0]['closed'] and full[-1]['closed']
+        assert v.query(dict(args,scan='1',after=str(full[3]['start'])))[0]['history']['rows']==full[:3]
+        with pytest.raises(ValueError):
+            v.query(dict(args,scan='1',before='-1'))
+        monkeypatch.setattr('arb_research.live.candidates.clock_view.history',lambda *a:pytest.fail('历史不应读取'))
+        d=v.query(dict(args,brief='1'))[0]
+        assert d['history'] is None
+        assert sum(r.get('pnl',0) for r in full)==pytest.approx(d['account']['net'])
+    finally:
+        e.close()

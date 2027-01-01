@@ -46,7 +46,7 @@ def _ranking(batch, method, sizing, expanded):
                 'capLossCycles', 'cash', 'stopped', 'failureStopped', 'fills', 'wins', 'losses', 'winRate',
                 'pnl', 'completedPnl', 'completedRounds', 'gapPnl', 'unfinishedPnl', 'maxDrawdown',
                 'maxSegmentLossStreak', 'maxLossStreak', 'lossStreak', 'gapRounds', 'negativeWinCycles',
-                'cycleTrades', 'nextBudget', 'maxBudget', 'noFills', 'reason',
+                'cycleTrades', 'nextBudget', 'maxBudget', 'noFills', 'reason', 'gapPair',
                 'rejectionCounts', 'conditionalFills', 'lastExecutionRejection', 'retryStats') if k in a}
             row['pending'] = bool(a.get('pending'))
             if a.get('position'):

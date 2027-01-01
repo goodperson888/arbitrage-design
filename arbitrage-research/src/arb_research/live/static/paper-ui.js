@@ -213,6 +213,10 @@
   }
 
   const charts = new Map();
+  function releaseChart(key) {
+    charts.get(key)?.chart.dispose();
+    charts.delete(key);
+  }
   function renderChart(node, key, points, options = {}) {
     if (!node) return;
     if (!root.echarts) {
@@ -244,7 +248,7 @@
       tooltip: { trigger: "axis", confine: true, axisPointer: { type: "cross" }, formatter: (items) => `${esc(axisLabel(items[0]?.value?.[0]))} 北京时间<br>${items.map((item) => `${item.marker}${esc(item.seriesName)}：${num(item.value[1], 3)}U`).join("<br>")}` },
       axisPointer: { link: [{ xAxisIndex: "all" }] }, toolbox: { right: 12, top: 24, feature: { restore: { title: "重置视图" }, saveAsImage: { title: "保存曲线", name: "纸上账户曲线" } }, iconStyle: { borderColor: text } },
       grid: [{ left: 72, right: 26, top: 58, height: "47%" }, { left: 72, right: 26, top: "67%", height: "16%" }],
-      xAxis: [0, 1].map((gridIndex) => ({ type: "time", gridIndex, axisLine: { lineStyle: { color: border } }, axisLabel: { color: text, formatter: axisLabel, hideOverlap: true }, splitLine: { show: false } })),
+      xAxis: [0, 1].map((gridIndex) => ({ type: "time", gridIndex, axisLine: { lineStyle: { color: border } }, axisLabel: { show: gridIndex===1, color: text, formatter: axisLabel, hideOverlap: true }, splitLine: { show: false } })),
       yAxis: [{ type: "value", name: pair ? "累计收益 U" : "已结算净值 U", scale: true, nameTextStyle: { color: text }, axisLabel: { color: text }, splitLine: { lineStyle: { color: border } } }, { type: "value", name: "回撤 U", gridIndex: 1, inverse: true, min: 0, nameTextStyle: { color: text }, axisLabel: { color: text }, splitLine: { lineStyle: { color: border } } }],
       dataZoom: [{ type: "inside", xAxisIndex: [0, 1], start: zoom.start ?? 0, end: zoom.end ?? 100, filterMode: "none" }, { type: "slider", xAxisIndex: [0, 1], bottom: 0, height: 22, start: zoom.start ?? 0, end: zoom.end ?? 100, borderColor: border, textStyle: { color: text }, filterMode: "none" }], series
     }, { notMerge: false, lazyUpdate: true });
@@ -553,6 +557,7 @@
     root.addEventListener("monitor-tab-change", () => { charts.forEach(({ chart }) => chart.resize()); refreshAccounts(); });
   }
   const api = { esc, num, money, stamp, pct, accountMetrics, matchesFilters, paginate, filterMarkup, readFilters, bindFilters, batchDisplayLabel, updateFilterContext, pagerMarkup, bindPager, patch, keepReadingPosition, renderChart, summaryMarkup, accountMount, accountProgress, refreshAccounts, refreshRules };
+  api.releaseChart = releaseChart;
   root.PaperUI = api;
   root.document?.getElementById?.('paper-ui-check')?.setAttribute('hidden', '');
   if (typeof module !== "undefined" && module.exports) module.exports = api;

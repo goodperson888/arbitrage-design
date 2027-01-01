@@ -145,6 +145,7 @@
   const UI = window.PaperUI;
   let latest, group = "all", sizing = "martin11", cohortId = "all", method = "base", page = 1, pageSize = 30, renderedGroups = "", renderedRows = "";
   const expanded = new Set();
+  const gaps=window.GapPaths?.bind('inventory',()=>{page=1;if(latest)render(latest);});
   const methods = { base: '原模拟 · 300毫秒', slow: '原模拟 · 1秒（新方法）',
     'principal-fok': '新版 · 本金首次FOK', 'principal-continuous': '新版 · 本金连续满足重试', 'principal-resume': '新版 · 本金恢复后重试',
     fok: '旧版严格 · V2首次FOK', continuous: '旧版严格 · 连续满足重试', resume: '旧版严格 · 恢复后重试' };
@@ -202,7 +203,7 @@
     page = 1; expanded.clear(); refresh(); if (latest) render(latest);
   });
   UI.bindFilters("inventory", (action) => {
-    if (action === 'reset') { group = 'all'; renderedGroups = ''; }
+    if (action === 'reset') { group = 'all'; renderedGroups = ''; gaps?.reset(); }
     page = 1; if (latest) render(latest);
   });
   $("inventory-pagination").innerHTML = UI.pagerMarkup("inventory");
@@ -290,6 +291,7 @@
     const events = (c.recentEvents || []).filter((e) => e.accountId === a.id).reverse().slice(0, 12);
     const historical = h.n != null ? `${num(h.n, 0)}笔 · 历史净收益${money(h.netPnl)} · 连续段最长连亏${num(h.maxSegmentLosses, 0)} / 跨断档${num(h.maxLosses, 0)}。仅为历史参数筛选，未计入上表新统计。` : "历史筛选依据保留在本批次冻结规则中；回测结果未写入本页账户。";
     return `${section}<h3>${esc(d.name)} · ${sizing === "fixed" ? "固定1U" : "11级倍投"}</h3>
+      ${window.GapPaths?.render(a)||''}
       ${c.executionProfile ? `<p class="candidate-note">${esc(c.exportDisabledReason)} 不发送真实订单，执行结果仍是盘口快照模拟。</p>` : isNewMethods(c, d) ? '<p class="candidate-note">新方法候选目前用于纸上验证；接入实盘前仍需独立适配并验证执行，暂不提供实盘策略包导出。</p>' : exportMount(source, d.id, sizing)}
       ${comparisonTable(c, selected)}
       ${UI.accountMount(source, a, c.recentEvents)}
@@ -348,13 +350,17 @@
       renderedRows = ''; return;
     }
     const groups = { all: '全部' }, specs = new Map(), owners = new Map(), allAccounts = [];
+    gaps?.fixed(sizing==='fixed');
+    const funding=gaps?.read()||{};
     const coverage = [];
     for (const b of selected) {
       const source = b.batchId, name = familyOf(b) === 'inventory' ? '原81条' : isNewMethods(b) ? '新方法63条' : batchLabel(b);
       if (b.accounts?.length) Object.assign(groups, b.groups);
       for (const d of b.definitions || []) { specs.set(d.id, d); owners.set(d.id, b); }
       for (const a of b.accounts || []) if (a.sizing === sizing) {
-        allAccounts.push(UI.accountMetrics({...a, source, batchId: source, batchLabel: name}, b.observedAtUs || state.generatedAtUs));
+        const account=window.GapPaths?.select(a,funding.funds)||a;
+        const tag=a.gapPair && gaps ? ' · '+window.GapPaths.names[a.gapPair.state] : '';
+        allAccounts.push(UI.accountMetrics({...account, source, batchId: source, batchLabel: name+tag}, b.observedAtUs || state.generatedAtUs));
       }
       const v = b.coverage || {};
       if (b.bookPolicy && b.accounts?.length) coverage.push(`REST 备用被选作盘口样本：UP ${num(v.reserveUPSeconds || 0,0)} 秒 · DOWN ${num(v.reserveDOWNSeconds || 0,0)} 秒（不代表下单或成交）`);
@@ -404,7 +410,7 @@
     const query = $("inventory-search").value.trim().toLowerCase();
     UI.updateFilterContext("inventory", allAccounts, sizing === "fixed", principal);
     const filters = UI.readFilters("inventory", sizing === "fixed");
-    let shown = allAccounts.filter((a) => (group === "all" || a.group === group) && `${a.rule} ${a.name}`.toLowerCase().includes(query) && UI.matchesFilters(a, filters));
+    let shown = allAccounts.filter((a) => (sizing==='fixed'||!funding.pair||a.gapPair?.state===funding.pair) && (group === "all" || a.group === group) && `${a.rule} ${a.name}`.toLowerCase().includes(query) && UI.matchesFilters(a, filters));
     const order = $("inventory-sort").value;
     if (order === "pnl") shown.sort((a, b) => Number(b.pnl) - Number(a.pnl));
     if (order === "fills") shown.sort((a, b) => b.fills - a.fills);

@@ -9,6 +9,7 @@ from ...platform_io import exclusive_lock
 from ...portable_strategy import t121
 from ...portable_strategy.liquidity import buy_budget
 from .inventory import InventoryEngine
+from . import gap_paths
 from ..entry_motion import AskTrail
 from .candle_signals import BATCH, SECOND, CandleBuffer, catalogue, match
 
@@ -54,6 +55,7 @@ class CandleEngine(InventoryEngine):
             self.db.executescript('''
                 CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY, body TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS balances(rule TEXT PRIMARY KEY, body TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS gap_keep(rule TEXT PRIMARY KEY, body TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, rule TEXT, kind TEXT, at_us INTEGER, body TEXT);
                 CREATE INDEX IF NOT EXISTS by_rule ON events(rule,kind,seq);
             ''')
@@ -78,12 +80,18 @@ class CandleEngine(InventoryEngine):
                     a.update(registered=True, levels=[0]*11, bestRound='0', lastAttempt=None)
                     self.accounts[k] = a
                 self.dirty.update(self.accounts)
+            self.paths = dict(self.accounts)
+            for key, body in self.db.execute('SELECT rule,body FROM gap_keep'):
+                b = json.loads(body)
+                if key != b['rule']+'|keep' or b['rule'] not in self.accounts or 'forkUs' not in b:
+                    raise ValueError('T121 断档对照不完整')
+                self.paths[key] = b
             self.summary = {}
             self._commit()
             self.summary = {k:self._summary(a) for k,a in self.accounts.items()}
-            self.active = {k for k,a in self.accounts.items() if a['window'] or a['position'] or a['pending']}
-            self.pending = {k for k,a in self.accounts.items() if a['pending']}
-            self.held = {k for k,a in self.accounts.items() if a['position']}
+            self.active = {k for k,a in self.paths.items() if a['window'] or a['position'] or a['pending']}
+            self.pending = {k for k,a in self.paths.items() if a['pending']}
+            self.held = {k for k,a in self.paths.items() if a['position']}
         except BaseException:
             if self.db is not None:
                 self.db.close()
@@ -94,6 +102,8 @@ class CandleEngine(InventoryEngine):
         row = {k:a[k] for k in ('wins','losses','pnl','maxDrawdown','maxLossStreak','maxSegmentLossStreak',
                               'step','noFills','stopped','fills','capLossCycles')}
         row['detailRevision'] = self.revision
+        row['failureStoppedAtUs'] = a.get('failureStoppedAtUs')
+        row['gapPair'] = gap_paths.projection(a,self.paths.get(a['rule']+'|keep'))
         n = a['wins']+a['losses']
         row.update(pnl=float(a['pnl']),maxDrawdown=float(a['maxDrawdown']),settledTrades=n,
                    completedPnl=a['completedPnl'], completedRounds=a['completedRounds'],
@@ -111,17 +121,25 @@ class CandleEngine(InventoryEngine):
                           processed=self.processed,labels=self.labels,digest=self.fingerprint)
         with self.db:
             self.db.executemany('INSERT OR REPLACE INTO balances VALUES (?,?)',
-                                ((k,encode(self.accounts[k])) for k in self.dirty))
+                                ((k,encode(self.accounts[k])) for k in self.dirty if k in self.accounts))
+            self.db.executemany('INSERT OR REPLACE INTO gap_keep VALUES (?,?)',
+                                ((k,encode(self.paths[k])) for k in self.dirty if k not in self.accounts))
             self.db.executemany('INSERT INTO events(rule,kind,at_us,body) VALUES (?,?,?,?)',self.events)
             self.db.execute('INSERT OR REPLACE INTO checkpoint VALUES (1,?)',(encode(checkpoint),))
         if self.dirty:
             self.revision += 1
-            self.summary = {**self.summary, **{k:self._summary(self.accounts[k]) for k in self.dirty}}
+            changed = {self.paths[k]['rule'] for k in self.dirty}
+            self.summary = {**self.summary, **{k:self._summary(self.accounts[k]) for k in changed}}
         self.dirty.clear()
         self.events.clear()
 
     def _event(self,kind,now,account,**details):
         k = account['rule']
+        if 'forkUs' in account:
+            self.dirty.add(k+'|keep')
+            if kind=='FILLED':
+                account['levels'][account['step']] += 1
+            return
         self.dirty.add(k)
         if kind == 'FILLED':
             account['levels'][account['step']] += 1
@@ -163,7 +181,24 @@ class CandleEngine(InventoryEngine):
         # InventoryEngine publishes SETTLED before applying the 11-loss stop.
 
     def _interrupt(self,now):
-        for a in self.accounts.values():
+        for key,a in self.accounts.items():
+            uid = key+'|keep'
+            b = self.paths.get(uid)
+            if not b:
+                b = gap_paths.fork(a,now)
+                if b:
+                    self.paths[uid] = b
+                    if b['position']:
+                        self.held.add(uid)
+            if b and not b['stopped']:
+                b['window'] = None
+                if b['pending']:
+                    self._no_fill(b,now,'数据中断，取消待执行单')
+                if b['position']:
+                    b['segmentResetPending'] = True
+                else:
+                    b['segmentLossStreak'] = 0
+                self.dirty.add(uid)
             if t121.reset_gap(a, cancel_pending=lambda a=a: self._no_fill(a,now,'数据中断，取消待执行单'),
                               finish_chain=lambda kind, a=a: self._finish_chain(a,kind)):
                 self._event('DATA_GAP',now,a)
@@ -186,17 +221,21 @@ class CandleEngine(InventoryEngine):
                 if t121.open_window(a, side, spec['horizon'], start):
                     self.active.add(k)
                     self.dirty.add(k)
+                uid = k+'|keep'
+                if uid in getattr(self,'paths',{}) and t121.open_window(self.paths[uid],side,spec['horizon'],start):
+                    self.active.add(uid)
+                    self.dirty.add(uid)
 
     def _decide(self,market,books,now):
         for k in self.active.copy():
-            a = self.accounts[k]
+            a = getattr(self,'paths',self.accounts)[k]
             kind, _ = t121.try_entry(a, market, books, now, cached_book_quote=self._execution_quote)
             if kind == 'BANKROLL_STOP':
                 self._finish_chain(a, 'stop')
                 self._event(kind, now, a)
                 self.active.discard(k)
             elif kind == 'ATTEMPT':
-                if getattr(self, 'moves', None):
+                if getattr(self, 'moves', None) and k in self.accounts:
                     self.intent_moves[k] = self.moves.get(a['pending']['side'])
                 self.pending.add(k)
                 self.dirty.add(k)
@@ -223,20 +262,20 @@ class CandleEngine(InventoryEngine):
             self.ready_bars = 0
         self.quotes.clear()
         if labels:
-            held_ids = {self.accounts[k]['position']['market']['marketId'] for k in self.held}
+            held_ids = {self.paths[k]['position']['market']['marketId'] for k in self.held}
             self.labels.update({s:v for s,v in labels.items() if s in held_ids})
         if self.labels:
             for k in self.held.copy():
-                a = self.accounts[k]
+                a = self.paths[k]
                 self._settle(a,now)
                 if not a['position']:
                     self.held.remove(k)
                     if not a['window']:
                         self.active.discard(k)
-            held_ids = {self.accounts[k]['position']['market']['marketId'] for k in self.held}
+            held_ids = {self.paths[k]['position']['market']['marketId'] for k in self.held}
             self.labels = {s:v for s,v in self.labels.items() if s in held_ids}
         for k in self.pending.copy():
-            a = self.accounts[k]
+            a = self.paths[k]
             if market and now >= market['endUs']-60*SECOND:
                 self._no_fill(a,now,'已到末60秒')
             else:
@@ -254,7 +293,7 @@ class CandleEngine(InventoryEngine):
             except (ValueError, KeyError, TypeError, ArithmeticError, IndexError):
                 self.moves = {}
             for k in self.active.copy():
-                a = self.accounts[k]
+                a = self.paths[k]
                 if t121.expire_window(a, now):
                     self.active.remove(k)
                     self.dirty.add(k)
@@ -267,7 +306,7 @@ class CandleEngine(InventoryEngine):
             self._commit()
 
     def open_markets(self):
-        return [self.accounts[k][field]['market'] for keys,field in ((self.pending,'pending'),(self.held,'position')) for k in keys]
+        return [self.paths[k][field]['market'] for keys,field in ((self.pending,'pending'),(self.held,'position')) for k in keys]
 
     def close(self):
         with self.lock:

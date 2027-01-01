@@ -24,6 +24,8 @@ class Lab:
         self.active = None
         self.progress = {}
         self.errors = {}
+        self.rechecks = {}
+        self.renewed = {}
         self.specs = {s['id']:s for s in REGISTRY['strategies']}
 
     def _rule(self, args):
@@ -56,6 +58,8 @@ class Lab:
 
     def checkpoints(self):
         """Restore the cross-page counters without decoding any evidence or result blobs."""
+        self.rechecks = {}
+        self.renewed = {}
         if not self.folder or not (self.folder/DB).is_file():
             return {}, 0, None
         with closing(self._read()) as db:
@@ -76,13 +80,23 @@ class Lab:
         cursors = {}
         with closing(sqlite3.connect(cache.resolve().as_uri()+'?mode=ro', uri=True,timeout=.25)) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='result'").fetchone():
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='renew_summary'").fetchone():
+                    for key,n,body in db.execute('SELECT k,n,body FROM renew_summary'):
+                        if key.startswith(tuple(prefixes)) and n<=total:
+                            self.renewed[key] = dict(decode(body),done=n,total=total)
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gap_summary'").fetchone():
+                    for key,n,body in db.execute('SELECT k,n,body FROM gap_summary'):
+                        for prefix,source in prefixes.items():
+                            if key.startswith(prefix) and key.endswith(':gap-v1') and 0<n<=total:
+                                uid = source+key[len(prefix):-7]
+                                self.rechecks[uid] = dict(decode(body),done=n,total=total)
                 for key, n in db.execute('SELECT k,n FROM result'):
                     for prefix, source in prefixes.items():
-                        if key.startswith(prefix) and ':watch:' not in key and 0<n<=total:
+                        if key.startswith(prefix) and ':watch:' not in key and not key.endswith(':gap-v1') and 0<n<=total:
                             cursors[source+key[len(prefix):]] = n
         return cursors, total, None
 
-    def request(self, args, *, run=False, incremental=False, background=False, forward=None):
+    def request(self, args, *, run=False, incremental=False, background=False, forward=None, recheck=False):
         source, spec, digest = self._rule(args)
         archive = getattr(self.manager,'ladder_archive',None)
         info = dict(dropped=getattr(archive,'dropped',0), archiveError=getattr(archive,'error',None),
@@ -103,6 +117,10 @@ class Lab:
             if start is None or start >= total:
                 return dict(info, total=0, message='等待新版新方法采样，旧账本不反推信号。')
             key = ':'.join([VERSION, uid, source, digest, spec['id']])
+            if recheck:
+                if forward or not spec.get('gapReset'):
+                    raise ValueError('本策略不适用断档复验')
+                key += ':gap-v1'
             if forward:
                 if forward['origin'] != key or not start <= forward['block'] <= total:
                     raise ValueError('采样库或策略版本变化，原前向记录已隔离')
@@ -145,7 +163,13 @@ class Lab:
                 record = out.execute('SELECT state FROM result WHERE k=? AND n=?',(key,done)).fetchone()
                 if done != start and not record:
                     raise ValueError('检查点发生变化，请重新打开详情')
-                runner = Replay(spec,source,digest,decode(record[0]) if record else None,forward=forward)
+                recheck = key.endswith(':gap-v1')
+                renew = forward and forward.get('renew')
+                if renew:
+                    out.execute('CREATE TABLE IF NOT EXISTS renew_summary(k TEXT PRIMARY KEY,n INTEGER,body BLOB)')
+                if recheck:
+                    out.execute('CREATE TABLE IF NOT EXISTS gap_summary(k TEXT PRIMARY KEY,n INTEGER,body BLOB)')
+                runner = Replay(spec,source,digest,decode(record[0]) if record else None,forward=forward,gap_only=recheck)
                 while done < target and not self.stop_event.is_set():
                     uid, correction = db.execute('SELECT uid,correction FROM info WHERE id=1').fetchone()
                     if correction or not key.startswith(f'{VERSION}:{uid}:'):
@@ -162,6 +186,23 @@ class Lab:
                     self.progress = dict(done=done,target=target,background=background,forward=bool(forward),skipped=start)
                     if done == target or self.stop_event.is_set() or (target-done)%64 < 8:
                         with out:
+                            if renew:
+                                a = runner.paths[0].a
+                                summary = dict(n=a['wins']+a['losses'], wins=a['wins'], pnl=float(a['pnl']),
+                                    dd=float(a['maxDrawdown']), loss=a['maxLossStreak'], step=a['step'],
+                                    maxBudget=float(a['maxBudget']),
+                                    completed=float(a['completedPnl']), stopped=a.get('stopReason'),
+                                    first=runner.state['first'], last=runner.state['last'],
+                                    open=bool(a['pending'] or a['position']),
+                                    incomplete=bool(runner.state['missed'] or runner.state.get('missingMethods')))
+                                out.execute('INSERT OR REPLACE INTO renew_summary VALUES(?,?,?)',(key,done,encode(summary)))
+                            if recheck:
+                                paths = runner.result()['gapTest']['paths']
+                                summary = dict(first=runner.state['first'],last=runner.state['last'],
+                                    missed=runner.state['missed'],interrupted=runner.state.get('missingMethods',False),
+                                    paths=[{k:p[k] for k in ('wins','losses','pnl','maxDrawdown','maxLossStreak',
+                                        'gapRounds','capLossCycles','stopReason','open','noFills')} for p in paths])
+                                out.execute('INSERT OR REPLACE INTO gap_summary VALUES(?,?,?)',(key,done,encode(summary)))
                             out.execute('INSERT OR REPLACE INTO result VALUES(?,?,?,?)',
                                         (key,done,encode(runner.state),encode(runner.result())))
                     self.stop_event.wait(.06 if background else .01)

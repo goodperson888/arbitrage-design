@@ -52,7 +52,19 @@ def listing(engine, args):
             continue
         if args.get('h') and args['h']!=str(s['horizon']):
             continue
-        rows.append(dict(s,**snapshot[k],observationDays=(engine.last_tick-engine.started)/86400000000))
+        account = snapshot[k]
+        pair = account.get('gapPair',{})
+        if args.get('pair') and pair.get('state') != args['pair']:
+            continue
+        if args.get('funds')=='keep' and pair.get('keep'):
+            b = pair['keep']
+            account = dict(account,**b)
+            account.update(pnl=float(b['pnl']),maxDrawdown=float(b['maxDrawdown']),
+                roiPct=float(b['pnl'])/20.47,maxDrawdownPct=float(b['maxDrawdown'])/20.47,
+                settledTrades=b['wins']+b['losses'],failures=b['capLossCycles'],
+                balanceStatus='failure_stopped' if b['capLossCycles'] else 'insufficient_balance' if b['stopped'] else 'active',
+                status=b['stopReason'] or ('等待结算' if b['position'] else '待执行' if b['pending'] else '等待信号'))
+        rows.append(dict(s,**account,observationDays=(engine.last_tick-engine.started)/86400000000))
     rows = filter_rows(rows,args.get('filters','[]'))
     rows.sort(key=lambda r:r[order],reverse=order in ('pnl','fills'))
     groups = {}

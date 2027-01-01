@@ -69,7 +69,7 @@ class NewMethodEngine(InventoryEngine):
             side, reason, evidence = evaluate_signal(spec, market, decision_books, feed, data, checkpoint)
         from .new_methods import reason_text
         reason = reason_text(reason)
-        eligible = [a['id'] for a in self.accounts.values() if a['rule'] == key
+        eligible = [a['id'] for a in self._paths() if a['rule'] == key
                     and not a['stopped'] and not a['position'] and not a['pending']
                     and a['availableUs'] <= checkpoint]
         self.probes[key] = dict(side=side, reason=reason, features=evidence or {},
