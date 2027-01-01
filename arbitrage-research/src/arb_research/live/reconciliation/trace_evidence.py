@@ -49,8 +49,23 @@ def describe(trace):
     return result
 
 
+def enrich(old, new):
+    """Optional evidence can be absent in an older projection or shorter package."""
+    merged = dict(old)
+    for key, value in new.items():
+        if key in old and isinstance(value,dict) and isinstance(old[key],dict):
+            value = enrich(old[key],value)
+        elif key in old and old[key] != value:
+            raise ValueError('同一决策附加证据冲突，未保存此包')
+        merged[key] = value
+    return merged
+
+
 def merge_trace(old, new):
-    """Older projections dropped these two codes. Only fill absent evidence."""
+    """Only fill absent optional evidence; require identical identity and observations."""
+    if 'follow' in old or 'follow' in new:
+        info = enrich(old.get('follow',{}),new.get('follow',{}))
+        old, new = dict(old,follow=info), dict(new,follow=info)
     for key in old.keys() | new.keys():
         if key in TRACE_CODES and (key not in old or key not in new):
             continue

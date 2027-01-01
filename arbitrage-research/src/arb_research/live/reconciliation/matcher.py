@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 
+from .follow import TIMES, context, reason_evidence, valid
 from .order_evidence import LOCAL, VENUE, event_reasons, project
 
 
@@ -107,7 +108,7 @@ def paper_records(sources):
                 item["market"].update({k: v for k, v in m.items() if v not in (None, "")})
             if item["initialCapital"] is None:
                 item["initialCapital"] = numeric(event.get("initialCapital", event.get("_initialCapital")))
-            for name in ('amountMode', 'cap', 'contentHash', 'configHash', 'comparisonContext',
+            for name in ('move1', 'move3', 'move5', 'amountMode', 'cap', 'contentHash', 'configHash', 'comparisonContext',
                          'reasonEvidence', 'decisionTrace', 'bookSummary', 'riskReasons',
                          'wouldSend', 'blockReason'):
                 value = event.get(name) or evidence.get(name)
@@ -241,6 +242,8 @@ def live_records(snapshot):
                     if key in detail.get('audit', {}):
                         audit.setdefault(key, detail['audit'][key])
                 audit.update(rejectStage=event['type'], rejectedUs=stamp(event.get('atUs')))
+                if proof := reason_evidence(detail.get('reasonEvidence')):
+                    audit['reasonEvidence'] = proof
                 if labels := event_reasons(detail):
                     audit.setdefault('rejectionReason', labels[0])
                     audit['_blockReasons'] = labels
@@ -256,6 +259,15 @@ def live_records(snapshot):
             decisionId=str(order.get("decisionId") or evidence.get("decisionId") or ""),
             quantity=None, vwap=None, fee=None, cost=None, pnl=None, status="unknown", **audit,
             fok=order_type == 'FOK' if order_type else None, _ambiguous=False)
+        ctx = order.get('comparisonContext') or evidence.get('comparisonContext')
+        if not ctx and record['decisionId'] and pending.get('decisionId') == record['decisionId']:
+            ctx = pending.get('comparisonContext')
+        if clean := context(ctx,m.get('startUs'),record['decisionUs']):
+            record['comparisonContext'] = clean
+            runtime = clean.get('runtime',{})
+            for k in ('step','budget','initialCapital','amountMode','cap'):
+                if record.get(k) is None and k in runtime:
+                    record[k] = runtime[k]
         # Current instance allocation may have changed; never infer historical capital from current config.
         if record["initialCapital"] is None:
             record["_missingCapital"] = True
@@ -276,6 +288,7 @@ def live_records(snapshot):
             record["_ambiguous"] = True
         elif len(positions) == 1:
             position = positions[0]
+            record.update({k:position[k] for k in TIMES if valid(position.get(k))})
             if raw_status not in PENDING and position.get("status") == "RESOLVED":
                 record["status"] = "settled"
                 record["pnl"] = numeric(position.get("pnl"))
@@ -308,6 +321,7 @@ def live_records(snapshot):
             record['rejectOrigin'] = 'local'
             record['blocking'] = dict(stage=LOCAL[stage], rejectStage=stage, atUs=record.get('rejectedUs'),
                                       reasons=record.get('_blockReasons', []),
+                                      reasonEvidence=record.get('reasonEvidence', {}),
                                       reason=record.get('rejectionReason') or '未记录可公开原因')
         elif risk:
             record.update(blocking=block, rejectOrigin='local')
@@ -358,6 +372,8 @@ def _rejections(snapshot):
         reason = reasons[0] if reasons else '未记录可公开原因'
         result.append(dict(instanceId=key[0], decisionId=key[1], market=m, side=side, rejectStage='RISK_REJECTED',
                            reasons=reasons, reason=reason, stage=stage,
+                           **{k:rejection[k] for k in ('reasonEvidence','riskStatus') if k in rejection},
+                           **{k:attempt[k] for k in ('comparisonContext','decisionUs') if k in attempt},
                            atUs=rejection.get('atUs')))
     return result
 
@@ -371,7 +387,7 @@ def _in_window(record, instance):
 def _public_record(record):
     if record is None:
         return None
-    extra = ("rejectStage", "rejectionCode", "rejectOrigin", "rejectionReason", "rejectedUs", "typeConflict",
+    extra = (*TIMES, "move1", "move3", "move5", "rejectStage", "rejectionCode", "rejectOrigin", "rejectionReason", "rejectedUs", "typeConflict",
             "localDepth", "sendLiquidity", "rejectionDepth", "decisionBook", "submissionBook", "entryMotion",
             "executionTiming", "metadataReview", "transportCallStartedUs", "transportReturnedUs", "dueUs", "amountMode", "cap",
             "contentHash", "sourceHash", "configHash", "comparisonContext", "reasonEvidence", "decisionTrace",

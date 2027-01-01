@@ -11,7 +11,8 @@ VENUE = {'fok_not_filled': '平台明确拒绝：FOK 未整单成交',
          'post_only_mode': '平台暂时只允许挂单和撤单', 'market_not_ready': '平台市场未就绪',
          'invalid_nonce': '平台拒绝：序号无效', 'invalid_expiration': '平台拒绝：过期时间无效',
          'post_only_would_cross': '平台拒绝：仅挂单将立即成交', 'fak_not_filled': '平台拒绝：FAK 未成交'}
-RISK_REASONS = ('可用余额尚未核对或已过期', '自动分档等待重新核对', '超过实例可分配资金', '全局分配资金投影',
+ADDED_RISK = ('存在未决订单，先对账', '账户存在未纳入V2的外部订单', '官方结算查询失败')
+RISK_REASONS = (*ADDED_RISK, '可用余额尚未核对或已过期', '自动分档等待重新核对', '超过实例可分配资金', '全局分配资金投影',
                 '单笔预算投影', '总风险敞口投影', 'UTC当日净亏损投影', '已实现高点回撤投影')
 MAX_REASONS = 32  # v0.3.4 can project 22 distinct labels from up to 16 checks.
 REASONS = ('盘口超过2秒', '盘口陈旧', '盘口缺失', '限价内完整预算深度不足', '盘口余量不足', '深度不足',

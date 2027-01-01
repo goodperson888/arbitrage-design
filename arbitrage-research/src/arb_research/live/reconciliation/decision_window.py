@@ -249,7 +249,7 @@ def _trace(t, anchor, side, fields):
     return dict(describe(projected), relation=relation)
 
 
-def _candle_second(row, sec):
+def _candle_second(row, sec, samples=None):
     p = row.get('paper') or {}
     result = dict(source='missing', issue='T121 未保存该秒的纸上盘口和阶段')
     at = p.get('decisionUs')
@@ -257,6 +257,23 @@ def _candle_second(row, sec):
         result.update(source='candle_ledger',atUs=at,side=row['side'],decisionDerived=bool(p.get('decisionDerived')))
     if p.get('executionUs') and p['executionUs']//SECOND == sec:
         result.update(source='candle_ledger',executionUs=p['executionUs'],side=row['side'])
+    sample = samples.rows.get(sec) if getattr(samples,'candle',False) else None
+    if sample:
+        frame = sample[0]
+        if frame['market']['marketId'] == row.get('slug'):
+            from ...portable_strategy import t121, t121_bundle
+            spec = t121_bundle.definition(row['strategyId'])
+            hits = frame.get('hits')
+            sign = hits.get(spec['group']) if isinstance(hits,dict) else None
+            if type(sign) is int and sign in (-1,1):
+                result['gridSignalSide'] = t121.signal_side(sign,spec['action'])
+            book = (frame.get('books') or {}).get(row['side'])
+            result.update(source='candle_ledger',side=row['side'],gridUs=frame['atUs'],
+                          gridSynced=frame['synced'],gridGap=frame['gap'],
+                          gridBook=_prices(book,frame['atUs'],spec),
+                          issue='共享研究帧不证明账户已开窗、下单或成交')
+    elif getattr(samples,'candle',False) and sec in samples.issues:
+        result['issue'] = samples.issues[sec]
     return result
 
 
@@ -278,7 +295,7 @@ def window(row, raw, spec, samples, traces, fields, reasons, *, blocks=()):
         offset = sec - anchor//SECOND
         try:
             if row.get('source') == 't121-v1':
-                paper = _candle_second(row,sec)
+                paper = _candle_second(row,sec,samples)
             else:
                 paper = (_paper(raw, spec, sec, side, samples, reasons, fields) if spec else
                          dict(source='missing', issue='非原81或规则身份无法核对'))

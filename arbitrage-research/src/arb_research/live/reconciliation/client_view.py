@@ -9,7 +9,8 @@ import time
 import zlib
 
 from .client_contract import anonymous
-from .client_store import Library, read_traces, supported
+from .market_analysis import analyze, LIMIT
+from .client_store import market_checks, Library, read_traces, supported
 from .decision_window import _stage
 from .diagnostic_export import build, _BLOCKS
 from .history import diagnostics_path
@@ -247,12 +248,20 @@ class ClientComparison:
                     cache[start] = {}
             return cache[start]
         stats = _stats(selected,lookup)
+        wanted = {r['startUs'] for r in selected if r.get('startUs')}
+        checks = {s:values.values() for (_,s),values in traces.items() if s in wanted}
+        if len(wanted) <= LIMIT and wanted-starts:
+            more, limited = market_checks(db, device, iid, wanted-starts)
+            checks.update(more)
+            if limited:
+                warnings.append('历史判断达到分析限额；未读等待证据按缺测处理，可缩小日期范围。')
+        analysis = analyze(rows,context['spans'],active,starts=wanted,traces=checks,trusted=not context['warning'])
         if export:
             records = build(None,self.directory,selected,[] if context['warning'] else instances,
                             evidence=(groups,traces),paper_lookup=lookup)
             payload, name = report_file(selected,records,time.time_ns()//1000,**filters)
-            payload.update(summary=_summary(selected),differences=stats)
-            payload['offline'] = dict(version=context['version'], spans=context['spans'], warnings=warnings,
+            payload.update(summary=_summary(selected),differences=stats,marketAnalysis=analysis)
+            payload['offline'] = dict(comparisonPolicy=context['comparisonPolicy'],version=context['version'], spans=context['spans'], warnings=warnings,
                                       exportedAtUs=context['exportedAtUs'],activeIntervals=active,
                                       configChanged=context['configChanged'], source='clientComparison')
             if candle:
@@ -279,4 +288,4 @@ class ClientComparison:
             meta=meta, filters=dict(instanceId=iid,status=status,**{'from':date_from,'to':date_to}),
             page=page,pageSize=page_size,total=total,totalPages=pages,rounds=rounds,roundCount=len(rounds),
             rows=_page_evidence(selected[(page-1)*page_size:page*page_size],rounds),summary=_summary(selected),
-            differences=stats)
+            differences=stats,marketAnalysis=analysis)

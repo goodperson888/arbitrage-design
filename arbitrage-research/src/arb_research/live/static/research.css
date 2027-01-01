@@ -401,3 +401,9 @@
 }
 .traffic-panel .candidate-note { margin: 12px 0; }
 .traffic-panel .candidate-note:last-child { margin-bottom: 0; }
+
+#lc-offline-summary .lc-slices { grid-template-columns: repeat(auto-fit,minmax(min(150px,100%),1fr)); margin-block: 12px; }
+#lc-offline-summary .lc-path { max-height: 60vh; }
+#lc-offline-summary .lc-path :is(td,th) { min-width: 140px; max-width: 245px; white-space: normal; vertical-align: top; }
+#lc-offline-summary .lc-path td:nth-child(6) { min-width: 205px; }
+#lc-offline-summary [data-market-view] summary { cursor: pointer; margin-block: 10px; color: var(--color-primary); }

@@ -10,9 +10,10 @@ import threading
 
 from .client_contract import IDENTITY, anonymous, decode, encoded
 from .decision_window import inventory_spec
-from .order_evidence import LOCAL, RISK_REASONS
+from .order_evidence import ADDED_RISK, LOCAL, RISK_REASONS
 from .replay import ROUND, add_trace, new_slot
-from .trace_evidence import merge_trace
+from .follow import TIMES, context
+from .trace_evidence import merge_trace, enrich
 
 _SCHEMA = '''
 CREATE TABLE IF NOT EXISTS clients(device TEXT PRIMARY KEY, alias TEXT NOT NULL, revision INTEGER NOT NULL);
@@ -64,6 +65,12 @@ def supported(info):
     return ''
 
 
+def _combine_context(left, right):
+    if 'comparisonContext' in left or 'comparisonContext' in right:
+        info = enrich(context(left.get('comparisonContext')),context(right.get('comparisonContext')))
+        left['comparisonContext'] = right['comparisonContext'] = info
+
+
 def _save_order(db, device, key, item, exported):
     order = item['order']
     iid, at = order['instanceId'], order['comparisonEvidence'].get('decisionUs')
@@ -71,13 +78,32 @@ def _save_order(db, device, key, item, exported):
     old = db.execute('SELECT iid,stamp,exported,body FROM orders WHERE device=? AND oid=?', (device,key)).fetchone()
     body = encoded(item)
     if old:
-        prev = json.loads(old[3])['order']
+        previous = json.loads(old[3])
+        prev = previous['order']
+        if old[2] < exported:
+            # Later settlement packages may start after the previous market.
+            # Keep the immutable decision context from the broader export.
+            before = prev.get('comparisonContext',{}).get('follow')
+            if before:
+                ctx = order.setdefault('comparisonContext',{})
+                ctx['follow'] = enrich(before,ctx.get('follow',{}))
+                body = encoded(item)
+        if old[2] == exported and old[3] != body:
+            _combine_context(prev,order)
+            _combine_context(prev['comparisonEvidence'], order['comparisonEvidence'])
+            for pid in previous['positions'].keys() & item['positions'].keys():
+                left, right = previous['positions'][pid], item['positions'][pid]
+                for name in TIMES:
+                    if name in left or name in right:
+                        left.setdefault(name,right.get(name))
+                        right.setdefault(name,left[name])
+            body = encoded(item)
         old_id = prev.get('decisionId') or prev['comparisonEvidence'].get('decisionId')
         new_id = order.get('decisionId') or order['comparisonEvidence'].get('decisionId')
         if (old_id and new_id and old_id != new_id) or (old[:2] != (iid,stamp) or prev['side'] != order['side'] or prev['market'] != order['market'] or
-                old[2] == exported and old[3] != body):
+                old[2] == exported and encoded(previous) != body):
             raise ValueError(IDENTITY)
-        if old[2] >= exported:
+        if old[2] > exported or (old[2] == exported and old[3] == body):
             return 'unchanged'
     # A masked fill/position may recur in later snapshots, never under a different
     # order, even when the conflicting order is outside the current query date.
@@ -93,14 +119,25 @@ def _save_order(db, device, key, item, exported):
 
 
 def _merge_event(old, new):
+    if old['type'] == new['type'] == 'ATTEMPT':
+        _combine_context(old['details']['account']['pending'],new['details']['account']['pending'])
+        if encoded(old) == encoded(new):
+            return encoded(old)
     # A previous importer may have discarded v0.3.4 risk labels. Never
     # replace a different event, change an existing reason, or undo enrichment.
     if old['type'] in (*LOCAL, 'RISK_REJECTED'):
+        for key in ('reasonEvidence','riskStatus'):
+            for original, other in ((old,new),(new,old)):
+                if key in original['details']:
+                    other['details'].setdefault(key,original['details'][key])
         left, right = old['details'].pop('reasons', []), new['details'].pop('reasons', [])
         if encoded(old) == encoded(new):
+            if left == right:
+                old['details']['reasons'] = left
+                return encoded(old)
             for short, full in ((left, right), (right, left)):
                 previous = [s for s in full if s not in RISK_REASONS]
-                if short == previous or short == previous[:5]:
+                if short == previous or short == previous[:5] or short == [r for r in full if r not in ADDED_RISK]:
                     old['details']['reasons'] = full
                     return encoded(old)
     raise ValueError('同一设备事件序号冲突，未保存此包')
@@ -251,3 +288,20 @@ def read_traces(db, device, iid, starts):
                 raise ValueError('单场轨迹过多，无法导出')
             values[at,t['stage'],t.get('side')] = t
     return groups,traces
+
+
+def market_checks(db, device, iid, starts):
+    """Older markets outside the replay cards: bounded indexed reads, no books retained."""
+    remaining = 8*1024**2
+    checks = {}
+    for start in sorted(starts,reverse=True):
+        samples = []
+        for (body,) in db.execute("""SELECT body FROM traces WHERE device=? AND iid=? AND stamp>=? AND stamp<?
+                                    AND mode='live' ORDER BY stamp LIMIT 901""",(device,iid,start,start+ROUND)):
+            remaining -= len(body)
+            if remaining < 0 or len(samples) >= 900:
+                return checks, True
+            t = json.loads(body)
+            samples.append({k:t[k] for k in ('mode','side','atUs','reasonCode','follow') if k in t})
+        checks[start] = samples
+    return checks, False

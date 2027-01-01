@@ -11,7 +11,9 @@ import time
 from ...portable_strategy import t121_bundle
 from ..candidates.candle_signals import BATCH, RULES, ROUND, SECOND
 from ..candidates.candle_view import live_compatible
+from .follow import valid
 from .matcher import number
+from .order_evidence import MOVES
 
 
 @lru_cache(maxsize=937)
@@ -109,9 +111,25 @@ class CandleRead:
         acct['position' if filled else 'pending'] = position
         base = dict(accountId=account['id'],fingerprint=t121_bundle.FINGERPRINT,account=acct,
                     _initialCapital=RULES['capital'],marketId=market['slug'],side=p['side'])
+        # Pending snapshots may still have the actual window. Old compact
+        # settlements do not; do not infer it from level, losses or H suffix.
+        features = p.get('features')
+        window = features.get('window') if isinstance(features,dict) else None
+        if isinstance(window,dict) and window.get('side') == p['side']:
+            first, end, start = window.get('targetStartUs'), window.get('expiresUs'), market['startUs']
+            if valid(first) and first <= start and (start-first)%ROUND == 0:
+                info = dict(version=1,windowStartUs=first,roundIndex=1+(start-first)//ROUND)
+                if end == 2**63-1:
+                    info['horizon'] = 0
+                elif valid(end) and end > start and (end-first)%ROUND == 0:
+                    info.update(windowEndUs=end,horizon=(end-first)//ROUND)
+                if 'horizon' in info:
+                    base['comparisonContext'] = dict(follow=info)
         self.events.append(dict(base,type='FILLED' if filled else 'ATTEMPT'))
         if settlement:
-            self.events.append(dict(base,type='SETTLED',pnl=settlement.get('pnl')))
+            moves = settlement.get('moves') or {}
+            selected = {k:moves[k] for k in ('move1','move3','move5') if isinstance(moves,dict) and moves.get(k) in MOVES}
+            self.events.append(dict(base,type='SETTLED',pnl=settlement.get('pnl'),**selected))
 
     def _read_db(self, db, uid):
         db.execute('BEGIN')

@@ -3,6 +3,7 @@ from collections import defaultdict
 import json
 import re
 
+from .follow import context, follow, reason_evidence as _reason_evidence
 from .diagnostic_export import _fields
 from .matcher import live_records
 from .order_evidence import LOCAL, event_reasons, project
@@ -144,6 +145,16 @@ def _orders(data, profiles, start, end):
         _identity(raw, profiles, iid)
         evidence = raw.get('comparisonEvidence') or {}
         _identity(evidence, profiles, iid)
+        ctx = raw.get('comparisonContext') or evidence.get('comparisonContext')
+        if isinstance(ctx,dict):
+            if isinstance(ctx.get('strategyBundle'),dict):
+                _identity(ctx['strategyBundle'],profiles,iid)
+            if isinstance(ctx.get('runtime'),dict):
+                runtime = ctx['runtime']
+                _same(runtime.get('mode'),'live')
+                _same(runtime.get('sizing'),profiles[iid]['bundle']['sizing']['mode'])
+                if evidence.get('step') is not None:
+                    _same(runtime.get('step'),evidence['step'])
         side = raw['side']
         if side not in SIDES or evidence.get('mode', 'live') != 'live':
             raise ValueError('订单方向或模式无效')
@@ -183,6 +194,9 @@ def _orders(data, profiles, start, end):
             _same(ev.get('decisionId'), obj['decisionId'])
         if ev.get('step') is not None and (type(ev['step']) is not int or not 0 <= ev['step'] <= 999):
             raise ValueError('档位无效')
+        for part in (obj,ev):
+            if 'comparisonContext' in part:
+                part['comparisonContext'] = context(part['comparisonContext'], market['startUs'], at, start)
         result[key] = dict(order=obj, fills={}, positions={})
     for kind in ('fills', 'positions'):
         for key, raw in data[kind].items():
@@ -200,19 +214,7 @@ def _orders(data, profiles, start, end):
     return result
 
 
-def _reason_evidence(value):
-    if not isinstance(value, dict):
-        return {}
-    clean = {}
-    for key in ('available', 'matched'):
-        if type(value.get(key)) is bool:
-            clean[key] = value[key]
-    if type(value.get('inputCount')) is int and 0 <= value['inputCount'] <= 100000:
-        clean['inputCount'] = value['inputCount']
-    return clean
-
-
-def _event(kind, details):
+def _event(kind, details, lower=None):
     clean = {}
     for key in ('instanceId', 'decisionId', 'orderId'):
         if details.get(key):
@@ -227,6 +229,8 @@ def _event(kind, details):
         pending = _fields({k: original.get(k) for k in ('side', 'decisionUs', 'budget')})
         if original.get('market'):
             pending['market'] = _market(original['market'])
+            if ctx := context(original.get('comparisonContext'),pending['market']['startUs'],pending.get('decisionUs'),lower):
+                pending['comparisonContext'] = ctx
         decision_id = original.get('decisionId') or (original.get('comparisonEvidence') or {}).get('decisionId')
         if decision_id:
             pending['decisionId'] = anonymous(decision_id)
@@ -301,6 +305,10 @@ def normalize(data):
         if isinstance(levels,list):
             checked['book']['levels'] = levels[:32]
         trace = _fields(checked)
+        if 'follow' in trace:
+            trace['follow'] = follow(trace['follow'], at//ROUND*ROUND, at, start)
+            if not trace['follow']:
+                del trace['follow']
         # The diagnostic exporter normally accepts live/paper only. Keep the
         # validated observe mode for replay, never as live order evidence.
         trace['mode'] = checked['mode']
@@ -325,7 +333,7 @@ def normalize(data):
         elif kind in EVENT_KINDS and (at >= start or kind in BOUNDS) and at < end:
             if iid and (iid in profiles or kind not in BOUNDS):
                 _identity(details, profiles, iid)
-            event = dict(atUs=at, seq=seq, type=kind, details=_event(kind, details))
+            event = dict(atUs=at, seq=seq, type=kind, details=_event(kind, details, start))
             if kind in BOUNDS:
                 switches.append(event)
             elif iid:

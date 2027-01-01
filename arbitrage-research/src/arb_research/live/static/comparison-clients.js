@@ -31,6 +31,8 @@
     return `<h3>差异概览 · ${esc(o.alias || '未命名客户')} · ${esc(instanceLabel(inst))}</h3>
       <p>当前筛选：${esc(scope)} · ${esc(String(data.total ?? 0))} 条。导出不限当前页，最多 288 条。</p>
       ${issue ? `<p class="lc-caution">${esc(issue)}</p>` : ''}
+      ${root.ComparisonMarkets?.markup(data.marketAnalysis) || ''}
+      <h3>逐单记录（按行计数）</h3>
       ${grid(cards)}
       ${d.liveOrders ? `<p>客户订单：成交或部分成交 ${d.liveFilled} 笔，未成交或拒绝 ${d.liveUnfilled} 笔，未确认或证据冲突 ${d.liveUnclear} 笔。</p>` : ''}
       ${d.localUnsent ? `<p>另有本地拦截 ${esc(String(d.localUnsent))} 条，未发送。保留逐条记录，不计入客户订单或平台零成交。</p>` : ''}

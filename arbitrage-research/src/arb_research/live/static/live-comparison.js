@@ -127,7 +127,10 @@
   function paperCell(p) {
     if (p.source === 'candle_ledger') return lineList([
       p.atUs && `${p.side} 决策 · ${wall(p.atUs)}（${p.decisionDerived ? '按成交时间减延迟还原' : '账户记录'}）`,
-      p.executionUs && `${p.side} 模拟成交 · ${wall(p.executionUs)}`, p.issue]);
+      p.executionUs && `${p.side} 模拟成交 · ${wall(p.executionUs)}`,
+      p.gridUs && `T121 研究帧 · ${wall(p.gridUs)}${p.gridSynced ? '' : ' · 未确认校时'}${p.gridGap ? ' · 数据断点' : ''}`,
+      p.gridSignalSide && `该策略信号组命中 · ${p.gridSignalSide}（不代表账户可开仓）`,
+      ...(p.gridBook ? inputsText(p,p.gridBook).slice(1) : []), p.issue]);
     const label = {inventory_snapshot:'原始快照', research_grid:'研究决策帧', first_direction:'首次方向证据', paper_decision:'纸上决策证据'}[p.source];
     const inferred = p.inferred;
     const lines = [p.atUs && `直接记录 · ${wall(p.atUs)} · ${label || '纸上采样'}`, `阶段记录 · ${stageText(p.stage)}`];
@@ -147,6 +150,7 @@
     for (const block of item.liveBlocks || []) lines.push(`独立事件 · ${localBlock(block)}`);
     if (!item.live?.length) lines.push('当秒决策轨迹缺测，不代表未触发');
     for (const t of item.live || []) {
+      if (t.follow && root.ComparisonMarkets) lines.push(...root.ComparisonMarkets.followText(t.follow));
       const relation = {opposite:'反方向，仅供对照', unknown_side:'方向未记录', same_instant:'同向同刻'}[t.relation];
       lines.push([t.secondsOnly ? '旧事件 · 仅秒级' : `直接记录 · ${wall(t.atUs)}`, t.side, relation, phaseNames[t.stage], traceReason(t),
         t.probeAtUs && `首个 1U ${wall(t.probeAtUs)}`, t.probeQuotePassed === true ? '1U 报价通过' : t.probeQuotePassed === false ? '1U 深度不足' : '',
@@ -161,7 +165,7 @@
     if (!window?.seconds?.length) return '<p class="lc-caution">没有可归属的决策秒，不能推断漏单。</p>';
     const center = window.seconds.find(s => s.offset === 0), diff = center?.paperMinusLiveUs;
     const p = center?.paper || {}, stage = p.stage;
-    const summary = p.source === 'candle_ledger' ? '有订单记录，但没有完整的逐秒阶段和盘口。' : [stageText(stage), p.conflict,
+    const summary = p.source === 'candle_ledger' ? (p.gridUs ? '有共享研究帧，账户阶段仍须独立核对。' : '有订单记录，但没有完整的逐秒阶段和盘口。') : [stageText(stage), p.conflict,
       stage?.state !== 'observed' && !stage?.accountReason && '不能用首次或整场原因代替当秒结论'].filter(Boolean).join(' · ');
     const offset = window.basis === 'live' && finite(diff) ? ` · ${p.source === 'candle_ledger' ? '纸上决策' : '纸上采样'}${diff > 0 ? '晚' : diff < 0 ? '早' : '相差'} ${number(Math.abs(diff)/1000,3)} ms` : '';
     return `<section class="lc-seconds"><strong>${esc(window.basis === 'live' ? '实盘决策秒' : '仅纸上决策秒')} ${esc(instant(window.anchorUs))} · ${esc(window.side)}${esc(offset)}</strong>
@@ -456,6 +460,7 @@
     if (offline) {
       offline.hidden = !data.offline;
       UI.patch(offline, data.offline ? root.ComparisonClients.details(data) : '');
+      root.ComparisonMarkets?.bind(offline,data.marketAnalysis);
     }
     if (get('lc-rounds')) {
       const count = data.rounds?.length || 0;

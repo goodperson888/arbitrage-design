@@ -8,6 +8,7 @@ import sqlite3
 import time
 import zlib
 
+from .follow import TIMES, context, reason_evidence, valid
 from .order_evidence import LOCAL, event_reasons, project
 
 
@@ -41,9 +42,10 @@ def _evidence(value):
                               "budget", "step", "initialCapital", "decisionUs", "submittedUs",
                               "acknowledgedUs", "confirmedUs", "exchangeExecutionUs", "amountMode", "cap"))
     if isinstance(value, dict):
-        for key in ('comparisonContext', 'reasonEvidence'):
-            if isinstance(value.get(key), dict):
-                result[key] = value[key]
+        if ctx := context(value.get('comparisonContext')):
+            result['comparisonContext'] = ctx
+        if reason := reason_evidence(value.get('reasonEvidence')):
+            result['reasonEvidence'] = reason
     return result
 
 
@@ -61,6 +63,12 @@ def _entity(kind, value):
     if kind == "orders":
         result.update(market=_market(value.get("market")), comparisonEvidence=_evidence(value.get("comparisonEvidence")),
                       audit=project(value))
+        ev = result['comparisonEvidence']
+        if ctx := context(value.get('comparisonContext') or ev.get('comparisonContext'),
+                          result['market'].get('startUs'), ev.get('decisionUs')):
+            result['comparisonContext'] = ctx
+    if kind == 'positions':
+        result.update({k:value[k] for k in TIMES if valid(value.get(k))})
     return result
 
 
@@ -230,6 +238,8 @@ def _compact_account(account):
             out[key] = _scalars(value, ("side", "budget", "cap", "decisionUs", "dueUs", "executionUs", "decisionVwap",
                                        "vwap", "quantity", "cost", "fee", "step", "decisionId"))
             out[key].update(market=_market(value.get("market")), comparisonEvidence=_evidence(value.get("comparisonEvidence")))
+            if ctx := context(value.get('comparisonContext'), out[key]['market'].get('startUs'), value.get('decisionUs')):
+                out[key]['comparisonContext'] = ctx
     return out
 
 

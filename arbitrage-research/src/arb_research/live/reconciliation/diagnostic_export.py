@@ -13,6 +13,7 @@ from .order_evidence import LOCAL, MAX_REASONS, MOVES, REASONS, safe_details
 from .history import DecisionHistory, diagnostics_path
 from .matcher import DETAIL_LABELS, LABELS
 from .replay import PHASES, ROUND, SECOND, SIDES, paper_slot
+from .follow import TIMES, context, follow, reason_evidence, valid
 from .trace_evidence import TRACE_CODES, describe
 from .sources import MAX_BODY, ScanLimit, _decode, resolve_v2_path
 
@@ -89,8 +90,13 @@ def _fields(obj):
     result = {k: obj[k] for k in _NUMBERS if k in obj and _numeric(obj[k])}
     result.update({k: obj[k] for k in _BOOLS if type(obj.get(k)) is bool})
     result.update({k: obj[k] for k, choices in _ENUMS.items() if obj.get(k) in choices})
-    for key in ('book', 'decisionBook', 'executionBook', 'bookSummary', 'comparisonContext',
-                'reasonEvidence', 'decisionTrace'):
+    result.update({k:obj[k] for k in TIMES if valid(obj.get(k))})
+    if obj.get('riskStatus') in ('blocked','allowed','unknown'):
+        result['riskStatus'] = obj['riskStatus']
+    for key, project in [('comparisonContext',context),('reasonEvidence',reason_evidence),('follow',follow)]:
+        if clean := project(obj.get(key)):
+            result[key] = clean
+    for key in ('book', 'decisionBook', 'executionBook', 'bookSummary', 'decisionTrace'):
         if isinstance(obj.get(key), dict):
             result[key] = _optional_mapping(obj[key])
             if key in ('book', 'decisionBook', 'executionBook', 'bookSummary'):
@@ -221,7 +227,7 @@ def _read(path, targets):
                     if len(traces[key]) >= 900 and marker not in traces[key]:
                         raise ScanLimit('单场记录过多，无法导出')
                     saved = traces[key].setdefault(marker, _fields(trace))
-                    for field in TRACE_CODES:
+                    for field in (*TRACE_CODES, 'follow'):
                         if field in trace:
                             if saved.setdefault(field, trace[field]) != trace[field]:
                                 history.groups[(*key, 'live')]['conflict'] = True
@@ -266,7 +272,7 @@ def build(path, directory, selected, instances, *, evidence=None, paper_lookup=N
         groups, traces = evidence if evidence is not None else _read(path, {key: by_id[key[0]] for key in keys if key})
     except (sqlite3.Error, OSError, ScanLimit) as exc:
         raise ValueError('诊断读取失败或超出限额，请检查关联或缩小日期范围') from exc
-    wanted, specs = set(), {}
+    wanted, candle_wanted, specs = set(), set(), {}
     for row, key in zip(selected, keys):
         if key and not groups.get((*key, 'live'), {}).get('conflict'):
             if key[0] not in specs:
@@ -274,7 +280,11 @@ def build(path, directory, selected, instances, *, evidence=None, paper_lookup=N
             center = plan(row)
             if specs[key[0]] and center:
                 wanted.update(center[2])
+            elif center and row.get('source') == 't121-v1' and evidence is not None:
+                # Only verified client profiles enter by_id. Do not mix inventory and T121 frames.
+                candle_wanted.update(center[2])
     paper_samples = Samples(directory, wanted)
+    candle_samples = Samples(directory,candle_wanted,candle=True) if candle_wanted else None
     records, size = [], 0
     for n, (row, key) in enumerate(zip(selected, keys), 1):
         diagnostics = []
@@ -292,7 +302,8 @@ def build(path, directory, selected, instances, *, evidence=None, paper_lookup=N
                 timeline, same = _timeline(traces[key], anchor)
                 samples = slot.get('samples', 0)
                 blocks = [comparison[k] for k in ('priorLocalBlock', 'blocking') if comparison.get(k)]
-                paired = window(row, raw, specs[key[0]], paper_samples, traces[key], _fields, _BLOCKS, blocks=blocks)
+                frames = candle_samples if row.get('source') == 't121-v1' else paper_samples
+                paired = window(row, raw, specs[key[0]], frames, traces[key], _fields, _BLOCKS, blocks=blocks)
                 diagnostics.append(dict(paper=paper, anchorUs=anchor, traceTimeline=[describe(t) for t in timeline], decisionWindow=paired,
                     sameSecondSaved=same, observationSeconds=samples.bit_count(),
                     observationHoles=(samples.bit_length() - (samples & -samples).bit_length() + 1 - samples.bit_count()) if samples else None,

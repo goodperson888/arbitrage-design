@@ -7,6 +7,7 @@ import time
 
 from ..entry_records import BEIJING, SECOND, _finish, _read_day
 from .sources import _scalars
+from .follow import follow
 from .trace_evidence import TRACE_CODES, describe
 
 ROUND = 300 * SECOND
@@ -93,6 +94,8 @@ def decision(raw, start):
         if type(t.get(k)) is not bool:
             t.pop(k, None)
     t.update({k: raw[k] for k, choices in TRACE_CODES.items() if raw.get(k) in choices})
+    if info := follow(raw.get('follow'), start, at):
+        t['follow'] = info
     t['book'] = b = _scalars(raw.get('book'), BOOK_FIELDS)
     for key in ('source', 'received', 'rawSource', 'rawReceived', 'wsSource', 'wsReceived'):
         if _time(b.get(key + 'Us')):

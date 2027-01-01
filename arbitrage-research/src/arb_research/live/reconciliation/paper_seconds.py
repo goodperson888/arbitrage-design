@@ -31,13 +31,14 @@ def _plain(path):
 class Samples:
     """Share one bounded scan per UTC hour across all selected accounts/markets."""
 
-    def __init__(self, directory, seconds):
+    def __init__(self, directory, seconds, *, candle=False):
+        self.candle = candle
         self.rows, self.issues = {}, {}
         self.left, self.deadline = MAX_BYTES, time.monotonic() + 5
         if not directory or not seconds:
             return
         hours = defaultdict(set)
-        for sec in seconds:
+        for sec in (() if candle else seconds):
             hours[sec // 3600].add(sec)
         for hour, wanted in sorted(hours.items(), reverse=True):
             try:
@@ -125,7 +126,10 @@ class Samples:
     def _archive(self, directory, missing):
         # The ladder archive also contains delayed execution frames. Only a grid
         # capture can stand in for a missing decision sample, never a later quote.
-        from ..candidates.inventory import FINGERPRINT
+        if self.candle:
+            from ...portable_strategy.t121_bundle import FINGERPRINT
+        else:
+            from ..candidates.inventory import FINGERPRINT
         from ..ladder_lab.archive import FOLDER, DB
         path = directory / FOLDER / DB
         if not _plain(path.parent) or not _plain(path) or not path.is_file():
@@ -155,8 +159,10 @@ class Samples:
                 for frame in json.loads(raw):
                     at = frame.get('t') if isinstance(frame, dict) else None
                     if (type(at) is int and at//SECOND in missing and frame.get('grid') is True
-                            and frame.get('inventory') == FINGERPRINT and _market_ok(frame.get('m'), at)):
+                            and frame.get('candle' if self.candle else 'inventory') == FINGERPRINT and _market_ok(frame.get('m'), at)):
                         row = dict(atUs=at, market=frame['m'], books=frame.get('books'), probes=frame.get('probes'))
+                        if self.candle:
+                            row.update(hits=frame.get('hits'), synced=frame.get('synced') is True,gap=frame.get('gap') is True)
                         self._keep(at//SECOND, (row, 'research_grid'))
         finally:
             db.close()

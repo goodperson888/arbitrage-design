@@ -15,7 +15,8 @@ DELAY = 313_209
 
 def customer():
     p = packet()
-    b = t121_bundle.build_bundle(UID)
+    # Repeated exports of one instance reference the same immutable bundle, even across a second boundary.
+    b = t121_bundle.build_bundle(UID, created_at="2026-12-01T00:00:00Z")
     p['bundles'] = {b['contentHash']:b}
     p['instances'][IID].update(strategyId=UID,contentHash=b['contentHash'])
     trace = p['observations'][0]['decisionTrace']
@@ -198,6 +199,7 @@ def test_two_halves_of_same_market_cannot_bridge_missing_client_time(tmp_path,en
     svc.library.ingest(raw(after))
     view=svc.read(DEVICE,IID)
     assert len(view['offline']['spans'])==2 and view['differences']['paired']==0
+    assert view['marketAnalysis']['counts']=={'conflict':1}
     assert view['summary']['liveOnly']==view['summary']['paperOnly']==1
     assert view['summary']['settledComparable']==0
 
